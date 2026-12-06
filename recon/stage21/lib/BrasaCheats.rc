@@ -1,0 +1,3 @@
+#include "resource.h"
+IDR_BRASA_LOGO RCDATA "recon\\stage21\\lib\\brasa_cheats_logo.png"
+IDR_CHAR_IMAGE RCDATA "recon\\stage21\\lib\\robrun_char.png"

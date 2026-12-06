@@ -1,0 +1,28 @@
+# Local builds
+build_logs/
+recon/stage21/*.obj
+recon/stage21/*.res
+recon/stage21/*.pdb
+recon/stage21/*.ilk
+loader/*.obj
+loader/*.res
+loader/*.pdb
+*.tlog/
+*.ipch
+
+# Runtime state, logs, dumps, local credentials
+*.log
+crossfire_menu.ini
+recon/stage21/lib/RobRunESP.ini
+features.local.json
+*.dmp
+*.mem
+*.raw
+*.pfx
+*.p12
+*.key
+*.env
+.env.*
+KEY.txt
+sign.bat
+signtool.exe

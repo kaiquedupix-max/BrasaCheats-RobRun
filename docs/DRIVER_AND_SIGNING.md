@@ -1,0 +1,38 @@
+# ROB RUN driver and signing inventory
+
+## Runtime artifacts
+
+| Path | Bytes | SHA-256 | Source-machine signature state | Role |
+|---|---:|---|---|---|
+| `tools/loader/nvvhci.sys` | 28,408 | `70931510BED92E13BAB03F62857B679131BCF522E28D166C32E2D7514C73A5EF` | Valid | Current signed build-4079 image embedded as loader resource 110. |
+| `Assinatura Drivers/nvvhci.sys` | 23,376 | `C7E4BD904036C0D829DF0757C9D4563B3A5B387F8E64D982184E32E63B045C7C` | Valid | Older signed image, not the current loader payload. |
+| `Assinatura Drivers/kdrv4mc.sys` | 15,872 | `1F87A1D736B72E7B79CE28FAA80B131FADCDAB9BC73A041E77523F038CD54469` | Not signed | Unsigned build artifact despite filename. |
+| `Assinatura Drivers/kdrv4mc_unsigned.sys` | 15,872 | same | Not signed | Explicit unsigned copy. |
+
+Recheck after checkout:
+
+```powershell
+Get-AuthenticodeSignature .\tools\loader\nvvhci.sys | Format-List Status,StatusMessage,SignerCertificate
+Get-FileHash .\tools\loader\nvvhci.sys -Algorithm SHA256
+```
+
+A source-machine `Valid` result does not guarantee every machine accepts the image. The two `nvvhci.sys` files are not interchangeable; the loader embeds the 28,408-byte build-4079 image.
+
+## Source/protocol
+
+- `drivers/kdrv4-mouclass/driver4mc.c`: current MouClass fork; its WDK build output is unsigned.
+- `driver/driver.c`: related base driver source/project.
+- `shared/kdrv_shared.h`: protocol/build identity, currently `KDRV_BUILD_ID 4079u`.
+- `shared/kdrv4mc_shared.h`: mouse/diagnostic packets.
+- `loader/loader.rc`: resource 104 overlay, 110 driver, 120–122 public certificates.
+- `loadercf/trust.cpp`: certificate-resource and driver-verification implementation.
+
+Package build embeds an existing signed image; it does not recreate its signature.
+
+## Excluded secrets
+
+Public `.cer` files and `.sys` artifacts are included. Exportable keys/credentials are not: `current_cert.pfx`, `Guangzhou_Kingteller.pfx`, `KEY.txt`, `signtool.exe`, `sign.bat`, and `Assinatura Drivers/AGENTS.md`. A private GitHub repository is not a key vault. The existing signed driver is enough to build the user-mode package; future signing belongs in a protected offline environment. Rotate any key/password that was disclosed.
+
+## Kernel handling
+
+Kernel code can crash or compromise a machine. Use a disposable VM with snapshots and matching Windows/WDK. Do not replace/reload the service while the game is active or bypass the build identity check. The documented loader path uses a signed service and has no kdmapper fallback.

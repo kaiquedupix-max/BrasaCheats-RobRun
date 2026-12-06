@@ -1,0 +1,2418 @@
+// Brasa Cheats — RobRun Loader
+// Installs and starts the embedded signed nvvhci service, then embeds the
+// Discord-first overlay. No mapper, no pre-installed driver requirement.
+// Borderless ImGui window (WS_POPUP), draggable via header area.
+#define UNICODE
+#define _UNICODE
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#define _WIN32_WINNT 0x0A00
+#include <windows.h>
+#include <tlhelp32.h>
+#include <winsvc.h>
+#include <stdarg.h>
+#include <wincodec.h>
+#include <winhttp.h>
+#include <d3d11.h>
+#include <dxgi.h>
+#include <wintrust.h>
+#include <softpub.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <math.h>
+#include <time.h>
+#include <intrin.h>
+#include <shlobj.h>
+#include <vector>
+#include <string>
+#include "imgui.h"
+#include "backends/imgui_impl_win32.h"
+#include "backends/imgui_impl_dx11.h"
+#include "../shared/kdrv_shared.h"
+#include "../loadercf/trust.h"
+
+#pragma comment(lib, "d3d11.lib")
+#pragma comment(lib, "dxgi.lib")
+#pragma comment(lib, "windowscodecs.lib")
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "winhttp.lib")
+#pragma comment(lib, "wintrust.lib")
+#pragma comment(lib, "crypt32.lib")
+
+extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
+
+#define IDR_BRASA_LOGO   101
+#define IDR_OVERLAY      104
+
+#define LOADER_W         410
+#define LOADER_H         340
+#define DRAG_H           58
+#define GAME_EXE         L"ROB RUN.exe"
+#define DEVICE_NAME      L"\\\\.\\Kdrv4Mc"
+#define DRIVER_SERVICE   L"nvvhci"
+#define LOAD_TIMEOUT_MS  10000u
+#define REBOOT_SECS      10
+
+// Backend — HTTPS via nginx on port 443
+#define API_HOST          L"guerrafriarust.com.br"
+#define API_PORT          443
+#define API_PATH_VALIDATE L"/api/validate"
+#define API_PATH_LOGIN    L"/api/login"
+#define API_PATH_REGISTER L"/api/register"
+#define API_PATH_STATUS   L"/api/loader/status"
+#define API_PATH_VERSION  L"/api/version"
+#define LOADER_VERSION    "1.0.3"
+
+static const char *DISCORD_URL = "discord.gg/brasacheats";
+
+// ---------------------------------------------------------------------------
+// State machine
+// ---------------------------------------------------------------------------
+enum State {
+    S_STARTUP_CHECK, // checking server status + version before login
+    S_LOGIN,         // username + password login form
+    S_REGISTER,      // new account registration form
+    S_VALIDATING,    // HTTP POST running in thread
+    S_CONNECTED,     // show user info after login, before loading
+    S_UPDATING,      // downloading new loader version
+    S_LAUNCH_STATUS, // rechecking the current driver build before game startup
+    S_INIT,
+    S_GAME_RUNNING,
+    S_LOAD_DRIVER,
+    S_ERROR,
+    S_WAIT_GAME,
+    S_LAUNCHING,
+    S_RUNNING,
+    S_ASK_REBOOT,
+    S_BAN_WARN,
+    S_REBOOT_WARN,
+};
+
+// ---------------------------------------------------------------------------
+// Globals
+// ---------------------------------------------------------------------------
+static HWND                     g_hwnd      = nullptr;
+static ID3D11Device            *g_device    = nullptr;
+static ID3D11DeviceContext     *g_ctx       = nullptr;
+static IDXGISwapChain          *g_swapchain = nullptr;
+static ID3D11RenderTargetView  *g_rtv       = nullptr;
+static ID3D11ShaderResourceView*g_logo_srv  = nullptr;
+static UINT g_logo_w = 0, g_logo_h = 0;
+static ID3D11ShaderResourceView*g_avatar_srv = nullptr;
+static UINT g_avatar_w = 0, g_avatar_h = 0;
+
+static State    g_state          = S_STARTUP_CHECK;
+static uint64_t g_state_enter_ms = 0;
+
+// startup check
+static volatile bool g_startup_done      = false;
+static bool          g_have_saved_creds  = false;
+static char          g_startup_status[32]    = "unavailable";
+static char          g_startup_status_msg[256] = {};
+static volatile bool g_launch_status_done = false;
+static char          g_launch_status[32] = "unavailable";
+static char          g_launch_status_msg[256] = {};
+// auto-update
+static volatile bool g_update_needed  = false;
+static char          g_update_version[32]  = {};
+static wchar_t       g_update_url_w[512]   = {};
+static volatile bool g_update_done   = false;
+static char          g_update_err[256]     = {};
+static char          g_update_notice[160]  = {};
+
+static wchar_t g_temp_overlay[MAX_PATH] = {};
+static wchar_t g_temp_runtime_dir[MAX_PATH] = {};
+static wchar_t g_driver_log_path[MAX_PATH] = {};
+
+// driver loading
+static bool    g_driver_preloaded       = false;
+static bool    g_driver_start_requested = false;
+static DWORD   g_driver_service_error   = ERROR_SUCCESS;
+static uint64_t g_next_driver_probe_ms  = 0;
+static float   g_load_progress     = 0.0f;
+static std::vector<std::string> g_load_lines;
+static KDRV_VERSION_INFO g_last_driver_version = {};
+static DWORD   g_last_driver_version_error = 0;
+static DWORD   g_last_driver_version_bytes = 0;
+static bool    g_last_driver_version_responded = false;
+static bool    g_last_driver_device_opened = false;
+
+// auth — login form
+static char g_login_discord[64] = {};
+static char g_login_pass[64]    = {};
+// auth — register form
+static char g_reg_key[64]       = {};
+static char g_reg_pass[64]      = {};
+static char g_reg_discord[64]   = {};
+// shared auth state
+static char g_auth_err[256]    = {};
+static bool g_is_registering   = false;
+
+// results from server
+static char g_username[128]    = {};
+static char g_plan[64]         = {};
+static int  g_days             = 0;
+static char g_avatar_url[512]  = {};
+
+// validate thread comms (written by thread, read by tick)
+static volatile bool g_val_done = false;
+static volatile bool g_val_ok   = false;
+static char          g_val_err[256] = {};
+
+// error info
+static char g_error_title[80]     = {};
+static char g_error_code[64]      = {};
+static char g_error_desc[256]     = {};
+static char g_error_solution[512] = {};
+
+// monitoring
+static DWORD   g_game_pid       = 0;
+static HANDLE  g_game_handle    = nullptr;
+static HANDLE  g_overlay_proc   = nullptr;
+static DWORD   g_discord_pid    = 0;
+static HANDLE  g_discord_handle = nullptr;
+static uint64_t g_next_check_ms = 0;
+
+// reboot
+static uint64_t g_reboot_start_ms = 0;
+
+// prerequisites checklist (S_CONNECTED)
+struct PrereqResult {
+    bool vcrt;
+    bool defender;
+    bool game_closed;
+    uint64_t last_ms;
+};
+static PrereqResult g_prereq = {};
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+static uint64_t now_ms() { return GetTickCount64(); }
+template<class T> static void safe_release(T *&p) { if (p) { p->Release(); p = nullptr; } }
+static void set_state(State s) { g_state = s; g_state_enter_ms = now_ms(); }
+
+static bool parse_version_triplet(const std::string &text, unsigned int parts[3]) {
+    size_t pos=0;
+    for(int i=0;i<3;i++) {
+        if(pos>=text.size()||text[pos]<'0'||text[pos]>'9') return false;
+        unsigned int value=0;
+        while(pos<text.size()&&text[pos]>='0'&&text[pos]<='9') {
+            value=value*10u+(unsigned int)(text[pos]-'0');
+            if(value>65535u) return false;
+            pos++;
+        }
+        parts[i]=value;
+        if(i<2) {
+            if(pos>=text.size()||text[pos]!='.') return false;
+            pos++;
+        }
+    }
+    return pos==text.size();
+}
+
+static bool version_is_newer(const std::string &candidate, const char *current) {
+    unsigned int remote[3]={},local[3]={};
+    if(!current||!parse_version_triplet(candidate,remote)||
+        !parse_version_triplet(current,local)) return false;
+    for(int i=0;i<3;i++) {
+        if(remote[i]!=local[i]) return remote[i]>local[i];
+    }
+    return false;
+}
+
+static bool update_attempt_marker_path(wchar_t out[MAX_PATH]) {
+    wchar_t temp[MAX_PATH] = {};
+    const DWORD length = GetTempPathW(_countof(temp), temp);
+    if (!length || length >= _countof(temp)) return false;
+    return swprintf_s(out, MAX_PATH, L"%sbrasa_loader_update_attempted.txt",
+                      temp) >= 0;
+}
+
+static bool read_update_attempt_marker(char out[32]) {
+    wchar_t path[MAX_PATH] = {};
+    if (!update_attempt_marker_path(path)) return false;
+    HANDLE file = CreateFileW(path, GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    DWORD read = 0;
+    const BOOL ok = ReadFile(file, out, 31, &read, nullptr);
+    CloseHandle(file);
+    if (!ok || !read) return false;
+    out[read] = 0;
+    while (read && (out[read - 1] == '\r' || out[read - 1] == '\n'))
+        out[--read] = 0;
+    return read != 0;
+}
+
+static bool write_update_attempt_marker(const char *version) {
+    if (!version || !version[0] || strlen(version) >= 31) return false;
+    wchar_t path[MAX_PATH] = {};
+    if (!update_attempt_marker_path(path)) return false;
+    HANDLE file = CreateFileW(path, GENERIC_WRITE, 0, nullptr,
+        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    const DWORD size = (DWORD)strlen(version);
+    const BOOL ok = WriteFile(file, version, size, &written, nullptr);
+    const BOOL flushed = ok && written == size && FlushFileBuffers(file);
+    CloseHandle(file);
+    return flushed != FALSE;
+}
+
+static void clear_update_attempt_marker() {
+    wchar_t path[MAX_PATH] = {};
+    if (update_attempt_marker_path(path)) DeleteFileW(path);
+}
+
+static bool extract_resource(int id, const wchar_t *dest) {
+    HRSRC rsrc = FindResourceW(nullptr, MAKEINTRESOURCEW(id), MAKEINTRESOURCEW(10));
+    if (!rsrc) return false;
+    HGLOBAL h    = LoadResource(nullptr, rsrc);
+    if (!h) return false;
+    DWORD   sz   = SizeofResource(nullptr, rsrc);
+    const void *d = LockResource(h);
+    if (!d || !sz) {
+        SetLastError(ERROR_RESOURCE_DATA_NOT_FOUND);
+        return false;
+    }
+    HANDLE f = CreateFileW(dest, GENERIC_WRITE, 0, nullptr,
+                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    const BOOL ok = WriteFile(f, d, sz, &written, nullptr);
+    DWORD error = ok ? ERROR_SUCCESS : GetLastError();
+    CloseHandle(f);
+    if (!ok || written != sz) {
+        DeleteFileW(dest);
+        SetLastError(error == ERROR_SUCCESS ? ERROR_WRITE_FAULT : error);
+        return false;
+    }
+    return true;
+}
+
+static bool ensure_directory(const wchar_t *path) {
+    if (CreateDirectoryW(path, nullptr)) return true;
+    if (GetLastError() != ERROR_ALREADY_EXISTS) return false;
+    const DWORD attrs = GetFileAttributesW(path);
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+static void log_driver_identity(const char *fmt, ...) {
+    char line[1024] = {};
+    va_list args;
+    va_start(args, fmt);
+    _vsnprintf_s(line, sizeof(line), _TRUNCATE, fmt, args);
+    va_end(args);
+    OutputDebugStringA(line);
+    OutputDebugStringA("\n");
+    if (!g_driver_log_path[0]) return;
+    FILE *file = nullptr;
+    if (_wfopen_s(&file, g_driver_log_path, L"ab") != 0 || !file) return;
+    fwrite(line, 1, strlen(line), file);
+    fputc('\n', file);
+    fclose(file);
+}
+
+static bool init_driver_identity_log(void) {
+    if (g_driver_log_path[0]) return true;
+    wchar_t local[MAX_PATH] = {};
+    wchar_t directory[MAX_PATH] = {};
+    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr,
+            SHGFP_TYPE_CURRENT, local))) return false;
+    if (swprintf_s(directory, _countof(directory), L"%s\\BrasaCheats", local) < 0 ||
+        !ensure_directory(directory)) return false;
+    return swprintf_s(g_driver_log_path, _countof(g_driver_log_path),
+        L"%s\\loader_driver.log", directory) >= 0;
+}
+
+static bool query_driver_version(KDRV_VERSION_INFO *version,
+    DWORD *errorOut, DWORD *bytesOut) {
+    if (!version) return false;
+    g_last_driver_device_opened = false;
+    ZeroMemory(version, sizeof(*version));
+    version->struct_size = sizeof(*version);
+    if (errorOut) *errorOut = ERROR_SUCCESS;
+    if (bytesOut) *bytesOut = 0;
+    HANDLE device = CreateFileW(DEVICE_NAME, GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (device == INVALID_HANDLE_VALUE) {
+        if (errorOut) *errorOut = GetLastError();
+        return false;
+    }
+    g_last_driver_device_opened = true;
+    DWORD returned = 0;
+    const BOOL ok = DeviceIoControl(device, IOCTL_KDRV_GET_VERSION,
+        version, sizeof(*version), version, sizeof(*version), &returned, nullptr);
+    const DWORD error = ok ? ERROR_SUCCESS : GetLastError();
+    CloseHandle(device);
+    if (bytesOut) *bytesOut = returned;
+    if (errorOut) *errorOut = error;
+    version->text_sha256[sizeof(version->text_sha256) - 1] = '\0';
+    return ok && returned == sizeof(*version) &&
+        version->struct_size == sizeof(*version);
+}
+
+static bool driver_version_matches(void) {
+    KDRV_VERSION_INFO version = {};
+    DWORD error = ERROR_SUCCESS, returned = 0;
+    const bool responded = query_driver_version(&version, &error, &returned);
+    g_last_driver_version = version;
+    g_last_driver_version_error = error;
+    g_last_driver_version_bytes = returned;
+    g_last_driver_version_responded = responded;
+    if (!responded) {
+        log_driver_identity("[DRIVER] GET_VERSION failed expected_build=%u actual_build=unavailable win32=%lu bytes=%lu",
+            (unsigned)KDRV_BUILD_ID, error, returned);
+        return false;
+    }
+    const bool matches = version.build_id == KDRV_BUILD_ID;
+    log_driver_identity("[DRIVER] GET_VERSION expected_build=%u actual_build=%u text_sha256=%s match=%s",
+        (unsigned)KDRV_BUILD_ID, version.build_id, version.text_sha256,
+        matches ? "yes" : "no");
+    return matches;
+}
+
+// ---------------------------------------------------------------------------
+// Signed driver install + service lifecycle.
+// Same model as the CrossFire loader: the signed build-4079 nvvhci.sys is
+// embedded (resource 110) and installed as the demand-start nvvhci service.
+// The loader no longer depends on a driver somebody else already installed.
+// ---------------------------------------------------------------------------
+enum StopResult { STOP_OK, STOP_FAILED, STOP_NOT_ATTEMPTED };
+
+static DWORD find_process(const wchar_t *name);
+
+// 0 = running, 1 = stopped/other, 2 = absent, 3 = unknown
+static int query_service_state(const wchar_t *name) {
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm) return 3;
+    SC_HANDLE service = OpenServiceW(scm, name, SERVICE_QUERY_STATUS);
+    if (!service) {
+        const DWORD error = GetLastError();
+        CloseServiceHandle(scm);
+        return error == ERROR_SERVICE_DOES_NOT_EXIST ? 2 : 3;
+    }
+    SERVICE_STATUS status = {};
+    const BOOL ok = QueryServiceStatus(service, &status);
+    CloseServiceHandle(service);
+    CloseServiceHandle(scm);
+    if (!ok) return 3;
+    return status.dwCurrentState == SERVICE_RUNNING ? 0 : 1;
+}
+
+static StopResult stop_service_once(const wchar_t *name, DWORD *win32_out) {
+    if (win32_out) *win32_out = ERROR_SUCCESS;
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm) {
+        if (win32_out) *win32_out = GetLastError();
+        return STOP_NOT_ATTEMPTED;
+    }
+    SC_HANDLE service = OpenServiceW(scm, name,
+        SERVICE_STOP | SERVICE_QUERY_STATUS);
+    if (!service) {
+        if (win32_out) *win32_out = GetLastError();
+        CloseServiceHandle(scm);
+        return STOP_NOT_ATTEMPTED;
+    }
+
+    SERVICE_STATUS status = {};
+    BOOL ok = ControlService(service, SERVICE_CONTROL_STOP, &status);
+    DWORD error = ok ? ERROR_SUCCESS : GetLastError();
+    if (ok) {
+        const DWORD started = GetTickCount();
+        do {
+            if (!QueryServiceStatus(service, &status)) {
+                error = GetLastError();
+                ok = FALSE;
+                break;
+            }
+            if (status.dwCurrentState == SERVICE_STOPPED) break;
+            Sleep(100);
+        } while (GetTickCount() - started < 5000);
+        if (ok && status.dwCurrentState != SERVICE_STOPPED) {
+            error = ERROR_SERVICE_REQUEST_TIMEOUT;
+            ok = FALSE;
+        }
+    }
+    if (win32_out) *win32_out = error;
+    CloseServiceHandle(service);
+    CloseServiceHandle(scm);
+    return ok ? STOP_OK : STOP_FAILED;
+}
+
+static const char *stop_result_name(StopResult result) {
+    switch (result) {
+    case STOP_OK:     return "ok";
+    case STOP_FAILED: return "failed";
+    default:          return "not_attempted";
+    }
+}
+
+static LONG verify_driver_signature(const wchar_t *path) {
+    WINTRUST_FILE_INFO file_info = {};
+    file_info.cbStruct = sizeof(file_info);
+    file_info.pcwszFilePath = path;
+
+    WINTRUST_DATA trust_data = {};
+    trust_data.cbStruct = sizeof(trust_data);
+    trust_data.dwUIChoice = WTD_UI_NONE;
+    trust_data.fdwRevocationChecks = WTD_REVOKE_NONE;
+    trust_data.dwUnionChoice = WTD_CHOICE_FILE;
+    trust_data.pFile = &file_info;
+    trust_data.dwStateAction = WTD_STATEACTION_VERIFY;
+    trust_data.dwProvFlags = WTD_CACHE_ONLY_URL_RETRIEVAL;
+
+    GUID policy = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    const LONG result = WinVerifyTrust(nullptr, &policy, &trust_data);
+    trust_data.dwStateAction = WTD_STATEACTION_CLOSE;
+    WinVerifyTrust(nullptr, &policy, &trust_data);
+    return result;
+}
+
+// Replace the on-disk driver atomically, but only with a complete embedded
+// payload. A failed write leaves the current driver file untouched.
+static bool install_or_update_signed_driver(void) {
+    wchar_t sys_path[MAX_PATH] = {};
+    const UINT sys_len = GetSystemDirectoryW(sys_path, _countof(sys_path));
+    if (!sys_len || sys_len >= _countof(sys_path) ||
+        wcscat_s(sys_path, L"\\drivers\\nvvhci.sys") != 0) {
+        SetLastError(ERROR_INSUFFICIENT_BUFFER);
+        log_driver_identity("[DRIVER] cannot construct system driver path");
+        return false;
+    }
+
+    wchar_t temp_path[MAX_PATH] = {};
+    if (swprintf_s(temp_path, _countof(temp_path), L"%s.%lu.%lu.tmp",
+            sys_path, (unsigned long)GetCurrentProcessId(),
+            (unsigned long)GetTickCount()) < 0) {
+        SetLastError(ERROR_INSUFFICIENT_BUFFER);
+        log_driver_identity("[DRIVER] cannot construct staging path");
+        return false;
+    }
+
+    HRSRC resource = FindResourceW(nullptr, MAKEINTRESOURCEW(110), RT_RCDATA);
+    if (!resource) {
+        log_driver_identity("[DRIVER] signed driver resource 110 missing win32=%lu",
+            GetLastError());
+        return false;
+    }
+    HGLOBAL loaded = LoadResource(nullptr, resource);
+    const DWORD size = SizeofResource(nullptr, resource);
+    const void *data = loaded ? LockResource(loaded) : nullptr;
+    if (!data || !size) {
+        SetLastError(ERROR_RESOURCE_DATA_NOT_FOUND);
+        log_driver_identity("[DRIVER] signed driver resource 110 is empty");
+        return false;
+    }
+
+    HANDLE file = CreateFileW(temp_path, GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+        FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        log_driver_identity("[DRIVER] cannot stage driver %ls win32=%lu",
+            temp_path, GetLastError());
+        return false;
+    }
+
+    DWORD written = 0;
+    BOOL write_ok = WriteFile(file, data, size, &written, nullptr);
+    DWORD error = write_ok ? ERROR_SUCCESS : GetLastError();
+    if (write_ok && written != size) {
+        write_ok = FALSE;
+        error = ERROR_WRITE_FAULT;
+    }
+    if (write_ok && !FlushFileBuffers(file)) {
+        write_ok = FALSE;
+        error = GetLastError();
+    }
+    CloseHandle(file);
+    if (!write_ok) {
+        DeleteFileW(temp_path);
+        SetLastError(error);
+        log_driver_identity("[DRIVER] staging write failed win32=%lu", error);
+        return false;
+    }
+
+    {
+        char verify_msg[256] = {};
+        if (trust_verify(temp_path, verify_msg, sizeof(verify_msg))) {
+            log_driver_identity("[DRIVER] trust_verify OK for staged driver");
+        } else {
+            log_driver_identity(
+                "[DRIVER] trust_verify: %s; proceeding - Windows kernel enforces its own policy",
+                verify_msg[0] ? verify_msg : "unknown");
+        }
+    }
+
+    if (!MoveFileExW(temp_path, sys_path,
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        error = GetLastError();
+        DeleteFileW(temp_path);
+        SetLastError(error);
+        log_driver_identity("[DRIVER] atomic driver replacement failed win32=%lu",
+            error);
+        return false;
+    }
+    log_driver_identity("[DRIVER] installed signed nvvhci.sys (%lu bytes)", size);
+
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ALL_ACCESS);
+    if (!scm) {
+        log_driver_identity("[DRIVER] OpenSCManager for install failed win32=%lu",
+            GetLastError());
+        return false;
+    }
+    SC_HANDLE service = OpenServiceW(scm, DRIVER_SERVICE, SERVICE_QUERY_STATUS);
+    if (!service) {
+        const DWORD open_error = GetLastError();
+        if (open_error != ERROR_SERVICE_DOES_NOT_EXIST) {
+            log_driver_identity("[DRIVER] OpenService failed win32=%lu",
+                open_error);
+            CloseServiceHandle(scm);
+            return false;
+        }
+        service = CreateServiceW(scm, DRIVER_SERVICE, L"nvvhci",
+            SERVICE_ALL_ACCESS, SERVICE_KERNEL_DRIVER, SERVICE_DEMAND_START,
+            SERVICE_ERROR_NORMAL, sys_path, nullptr, nullptr, nullptr,
+            nullptr, nullptr);
+        if (!service) {
+            log_driver_identity("[DRIVER] CreateService failed win32=%lu",
+                GetLastError());
+            CloseServiceHandle(scm);
+            return false;
+        }
+        log_driver_identity("[DRIVER] created nvvhci service (demand-start)");
+    }
+    CloseServiceHandle(service);
+    CloseServiceHandle(scm);
+    return true;
+}
+
+// Install (or repair) the signed nvvhci driver and start its service. A
+// responding stale build is stopped before the signed replacement is written;
+// unknown active providers are refused. Never touches the driver while the
+// game is running.
+static bool start_signed_driver(void) {
+    if (!trust_install())
+        log_driver_identity("[DRIVER] trust_install failed; proceeding anyway");
+
+    if (find_process(GAME_EXE)) {
+        log_driver_identity(
+            "[DRIVER] refusing driver work: %ls is already running", GAME_EXE);
+        SetLastError(ERROR_BUSY);
+        return false;
+    }
+
+    const int service_state = query_service_state(DRIVER_SERVICE);
+    if (g_last_driver_version_responded) {
+        if (service_state != 0) {
+            log_driver_identity(
+                "[DRIVER] refusing stale-build repair: responding device without running nvvhci service state=%d",
+                service_state);
+            SetLastError(ERROR_SERVICE_NOT_ACTIVE);
+            return false;
+        }
+        DWORD stop_error = ERROR_SUCCESS;
+        const StopResult stopped = stop_service_once(DRIVER_SERVICE, &stop_error);
+        if (stopped != STOP_OK) {
+            log_driver_identity(
+                "[DRIVER] stale nvvhci stop failed result=%s win32=%lu",
+                stop_result_name(stopped), stop_error);
+            SetLastError(stop_error ? stop_error : ERROR_SERVICE_REQUEST_TIMEOUT);
+            return false;
+        }
+        driver_version_matches();
+        if (g_last_driver_device_opened) {
+            log_driver_identity(
+                "[DRIVER] stale driver still answers after service stop; refusing replacement");
+            SetLastError(ERROR_BUSY);
+            return false;
+        }
+    } else if (service_state == 0 || service_state == 3) {
+        log_driver_identity(
+            "[DRIVER] refusing replacement with unverified service state=%d",
+            service_state);
+        SetLastError(ERROR_ACCESS_DENIED);
+        return false;
+    }
+
+    if (!install_or_update_signed_driver()) {
+        const DWORD error = GetLastError();
+        log_driver_identity("[DRIVER] signed payload install/update failed win32=%lu",
+            error);
+        SetLastError(error);
+        return false;
+    }
+
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm) {
+        const DWORD error = GetLastError();
+        log_driver_identity("[DRIVER] signed path: OpenSCManager failed win32=%lu",
+            error);
+        SetLastError(error);
+        return false;
+    }
+    SC_HANDLE service = OpenServiceW(scm, DRIVER_SERVICE,
+        SERVICE_START | SERVICE_QUERY_STATUS);
+    if (!service) {
+        const DWORD error = GetLastError();
+        log_driver_identity("[DRIVER] signed path: service=%ls unavailable win32=%lu",
+            DRIVER_SERVICE, error);
+        CloseServiceHandle(scm);
+        SetLastError(error);
+        return false;
+    }
+
+    SERVICE_STATUS status = {};
+    QueryServiceStatus(service, &status);
+    const DWORD initial_state = status.dwCurrentState;
+    if (initial_state != SERVICE_RUNNING) {
+        if (find_process(GAME_EXE)) {
+            log_driver_identity(
+                "[DRIVER] refusing service start: %ls appeared before StartService",
+                GAME_EXE);
+            CloseServiceHandle(service);
+            CloseServiceHandle(scm);
+            SetLastError(ERROR_BUSY);
+            return false;
+        }
+        if (!StartServiceW(service, 0, nullptr)) {
+            const DWORD start_error = GetLastError();
+            if (start_error != ERROR_SERVICE_ALREADY_RUNNING) {
+                log_driver_identity(
+                    "[DRIVER] signed path: StartService=%ls failed win32=%lu",
+                    DRIVER_SERVICE, start_error);
+                CloseServiceHandle(service);
+                CloseServiceHandle(scm);
+                SetLastError(start_error);
+                return false;
+            }
+        }
+        const DWORD started = GetTickCount();
+        do {
+            if (!QueryServiceStatus(service, &status)) break;
+            if (status.dwCurrentState == SERVICE_RUNNING) break;
+            Sleep(100);
+        } while (GetTickCount() - started < 10000);
+    }
+    const bool service_running = status.dwCurrentState == SERVICE_RUNNING;
+    CloseServiceHandle(service);
+    CloseServiceHandle(scm);
+
+    if (!service_running) {
+        log_driver_identity(
+            "[DRIVER] signed path: service=%ls did not reach RUNNING state=%lu",
+            DRIVER_SERVICE, status.dwCurrentState);
+        SetLastError(ERROR_SERVICE_NOT_ACTIVE);
+        return false;
+    }
+    const bool match = driver_version_matches();
+    log_driver_identity(
+        "[DRIVER] signed path: service=%ls initial=%lu final=running device_match=%s",
+        DRIVER_SERVICE, (unsigned long)initial_state, match ? "yes" : "no");
+    if (!match) SetLastError(ERROR_REVISION_MISMATCH);
+    return match;
+}
+
+static DWORD find_process(const wchar_t *name);
+
+static bool process_is_elevated(DWORD pid) {
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!process) return false;
+
+    HANDLE token = nullptr;
+    const BOOL opened = OpenProcessToken(process, TOKEN_QUERY, &token);
+    CloseHandle(process);
+    if (!opened) return false;
+
+    TOKEN_ELEVATION elevation = {};
+    DWORD returned = 0;
+    const BOOL queried = GetTokenInformation(token, TokenElevation,
+        &elevation, sizeof(elevation), &returned);
+    CloseHandle(token);
+    return queried && elevation.TokenIsElevated != 0;
+}
+
+static bool is_discord_executable(const wchar_t *name) {
+    return _wcsicmp(name, L"Discord.exe") == 0 ||
+        _wcsicmp(name, L"DiscordPTB.exe") == 0 ||
+        _wcsicmp(name, L"DiscordCanary.exe") == 0;
+}
+
+static bool find_elevated_discord(DWORD *selected_pid, bool *any_running) {
+    if (selected_pid) *selected_pid = 0;
+    if (any_running) *any_running = false;
+
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) return false;
+
+    PROCESSENTRY32W entry = {};
+    entry.dwSize = sizeof(entry);
+    DWORD first_pid = 0;
+    DWORD elevated_pid = 0;
+    if (Process32FirstW(snapshot, &entry)) {
+        do {
+            if (!is_discord_executable(entry.szExeFile)) continue;
+            if (any_running) *any_running = true;
+            if (!first_pid) first_pid = entry.th32ProcessID;
+            if (process_is_elevated(entry.th32ProcessID) &&
+                (!elevated_pid || entry.th32ProcessID < elevated_pid))
+                elevated_pid = entry.th32ProcessID;
+        } while (Process32NextW(snapshot, &entry));
+    }
+    CloseHandle(snapshot);
+
+    if (selected_pid) *selected_pid = elevated_pid ? elevated_pid : first_pid;
+    return elevated_pid != 0;
+}
+
+static bool request_signed_driver_start(DWORD *error_out) {
+    if (error_out) *error_out = ERROR_SUCCESS;
+    if (find_process(GAME_EXE)) {
+        if (error_out) *error_out = ERROR_BUSY;
+        return false;
+    }
+    const bool ok = start_signed_driver();
+    if (error_out) *error_out = ok ? ERROR_SUCCESS : GetLastError();
+    return ok;
+}
+
+static bool prepare_runtime_payloads() {
+    wchar_t temp[MAX_PATH] = {};
+    const DWORD temp_len = GetTempPathW(_countof(temp), temp);
+    if (!temp_len || temp_len >= _countof(temp)) {
+        SetLastError(ERROR_PATH_NOT_FOUND);
+        return false;
+    }
+
+    // GetTempFileName supplies a unique per-run path. Replace the empty file
+    // with a directory so all embedded payloads stay outside the install folder.
+    wchar_t unique_dir[MAX_PATH] = {};
+    if (!GetTempFileNameW(temp, L"BCS", 0, unique_dir)) return false;
+    if (!DeleteFileW(unique_dir) || !CreateDirectoryW(unique_dir, nullptr))
+        return false;
+    if (wcscpy_s(g_temp_runtime_dir, _countof(g_temp_runtime_dir), unique_dir) != 0) {
+        RemoveDirectoryW(unique_dir);
+        SetLastError(ERROR_INSUFFICIENT_BUFFER);
+        return false;
+    }
+
+    wchar_t recon_dir[MAX_PATH] = {};
+    wchar_t stage_dir[MAX_PATH] = {};
+    if (swprintf_s(recon_dir, _countof(recon_dir), L"%s\\recon", g_temp_runtime_dir) < 0 ||
+        swprintf_s(stage_dir, _countof(stage_dir), L"%s\\recon\\stage21", g_temp_runtime_dir) < 0 ||
+        swprintf_s(g_temp_overlay, _countof(g_temp_overlay),
+                   L"%s\\brasamain.exe", stage_dir) < 0) {
+        SetLastError(ERROR_INSUFFICIENT_BUFFER);
+        return false;
+    }
+    if (!ensure_directory(recon_dir) || !ensure_directory(stage_dir)) return false;
+
+    if (!extract_resource(IDR_OVERLAY, g_temp_overlay))
+        return false;
+    return true;
+}
+
+static void cleanup_temp_payloads(bool keep_overlay_runtime) {
+    if (keep_overlay_runtime || !g_temp_runtime_dir[0]) return;
+
+    if (g_temp_overlay[0]) DeleteFileW(g_temp_overlay);
+    wchar_t recon_dir[MAX_PATH] = {};
+    wchar_t stage_dir[MAX_PATH] = {};
+    wchar_t log_path[MAX_PATH] = {};
+    if (swprintf_s(recon_dir, _countof(recon_dir), L"%s\\recon", g_temp_runtime_dir) >= 0 &&
+        swprintf_s(stage_dir, _countof(stage_dir), L"%s\\recon\\stage21", g_temp_runtime_dir) >= 0 &&
+        swprintf_s(log_path, _countof(log_path), L"%s\\recon\\stage21\\overlay.log", g_temp_runtime_dir) >= 0) {
+        DeleteFileW(log_path);
+        RemoveDirectoryW(stage_dir);
+        RemoveDirectoryW(recon_dir);
+    }
+    RemoveDirectoryW(g_temp_runtime_dir);
+}
+
+static DWORD find_process(const wchar_t *name) {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return 0;
+    PROCESSENTRY32W e{}; e.dwSize = sizeof(e);
+    DWORD pid = 0;
+    if (Process32FirstW(snap, &e)) do {
+        if (_wcsicmp(e.szExeFile, name) == 0) { pid = e.th32ProcessID; break; }
+    } while (Process32NextW(snap, &e));
+    CloseHandle(snap);
+    return pid;
+}
+
+static void refresh_prereqs() {
+    PrereqResult p = {};
+    // Visual C++ 2015-2022 x64 runtime
+    { HMODULE h = LoadLibraryW(L"vcruntime140.dll"); p.vcrt = h != nullptr; if (h) FreeLibrary(h); }
+    // Windows Defender real-time protection disabled
+    { DWORD v=0,cb=sizeof(v);
+      p.defender = RegGetValueW(HKEY_LOCAL_MACHINE,
+        L"SOFTWARE\\Microsoft\\Windows Defender\\Real-Time Protection",
+        L"DisableRealtimeMonitoring",RRF_RT_REG_DWORD,nullptr,&v,&cb)==ERROR_SUCCESS && v==1; }
+    // Game not running
+    p.game_closed = find_process(GAME_EXE) == 0;
+    p.last_ms = GetTickCount64();
+    g_prereq = p;
+}
+
+static bool launch_overlay() {
+    // write user data to a temp file so overlay can read it
+    wchar_t tmp[MAX_PATH]; GetTempPathW(MAX_PATH, tmp);
+    wchar_t udat[MAX_PATH]; swprintf_s(udat, L"%sbrasa_user.dat", tmp);
+    char buf[1024];
+    snprintf(buf, sizeof(buf), "%s\n%s\n%d\n%s\n",
+             g_username, g_plan, g_days, g_avatar_url);
+    HANDLE f = CreateFileW(udat, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f != INVALID_HANDLE_VALUE) {
+        DWORD wr = 0; WriteFile(f, buf, (DWORD)strlen(buf), &wr, nullptr);
+        CloseHandle(f);
+    }
+
+    STARTUPINFOW si{}; si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(g_temp_overlay, nullptr, nullptr, nullptr, FALSE,
+                        0, nullptr, g_temp_runtime_dir, &si, &pi))
+        return false;
+    CloseHandle(pi.hThread);
+    g_overlay_proc = pi.hProcess;
+    return true;
+}
+
+static void set_error(const char *title, const char *code,
+                      const char *desc, const char *solution) {
+    strcpy_s(g_error_title,    title);
+    strcpy_s(g_error_code,     code);
+    strcpy_s(g_error_desc,     desc);
+    strcpy_s(g_error_solution, solution);
+}
+
+static void set_driver_identity_error(DWORD serviceError) {
+    char code[48] = {};
+    char desc[256] = {};
+    char solution[512] = {};
+    if (g_last_driver_version_responded) {
+        sprintf_s(code, "BUILD_ID_%08X", g_last_driver_version.build_id);
+        sprintf_s(desc,
+            "Signed driver identity mismatch: expected build %u, actual build %u; loaded .text SHA-256=%s; service error=%lu.",
+            (unsigned)KDRV_BUILD_ID, g_last_driver_version.build_id,
+            g_last_driver_version.text_sha256, serviceError);
+        sprintf_s(solution,
+            "Registration is blocked. Inspect %ls and confirm the installed nvvhci service provides the expected Kdrv4Mc build.",
+            g_driver_log_path);
+        log_driver_identity("[DRIVER] identity mismatch expected_build=%u actual_build=%u text_sha256=%s service_error=%lu",
+            (unsigned)KDRV_BUILD_ID, g_last_driver_version.build_id,
+            g_last_driver_version.text_sha256, serviceError);
+    } else {
+        sprintf_s(code, "GET_VERSION_%08lX", g_last_driver_version_error);
+        sprintf_s(desc,
+            "Signed driver unavailable: Kdrv4Mc did not answer GET_VERSION; expected build %u; Win32=%lu bytes=%lu; service error=%lu.",
+            (unsigned)KDRV_BUILD_ID, g_last_driver_version_error,
+            g_last_driver_version_bytes, serviceError);
+        sprintf_s(solution,
+            "The loader could not install or start its embedded signed nvvhci driver. Inspect %ls; no unsigned driver is mapped.",
+            g_driver_log_path);
+        log_driver_identity("[DRIVER] unavailable expected_build=%u actual_build=unavailable get_version_win32=%lu bytes=%lu service_error=%lu",
+            (unsigned)KDRV_BUILD_ID, g_last_driver_version_error,
+            g_last_driver_version_bytes, serviceError);
+    }
+    set_error(g_last_driver_version_responded ? "Driver identity mismatch" :
+        "Driver unavailable", code, desc, solution);
+}
+
+static void enable_shutdown_privilege() {
+    HANDLE token;
+    if (!OpenProcessToken(GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token)) return;
+    TOKEN_PRIVILEGES tp{}; tp.PrivilegeCount = 1;
+    LookupPrivilegeValueW(nullptr, L"SeShutdownPrivilege",
+                          &tp.Privileges[0].Luid);
+    tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+    AdjustTokenPrivileges(token, FALSE, &tp, 0, nullptr, nullptr);
+    CloseHandle(token);
+}
+
+// ---------------------------------------------------------------------------
+// HWID
+// ---------------------------------------------------------------------------
+static void compute_hwid(char *out, int len) {
+    wchar_t comp[MAX_COMPUTERNAME_LENGTH + 1] = {};
+    DWORD sz = MAX_COMPUTERNAME_LENGTH + 1;
+    GetComputerNameW(comp, &sz);
+    DWORD vol = 0;
+    GetVolumeInformationW(L"C:\\", nullptr, 0, &vol, nullptr, nullptr, nullptr, 0);
+    int cpu[4] = {};
+    __cpuid(cpu, 1);
+    uint64_t h = 0x1337BABE4206969ULL;
+    for (auto *p = comp; *p; ++p) h = h * 31ULL + (unsigned short)*p;
+    h = h * 1000003ULL + vol;
+    h = h * 999983ULL + (unsigned)cpu[0];
+    snprintf(out, len, "%016llX", (unsigned long long)h);
+}
+
+// ---------------------------------------------------------------------------
+// Credential storage (%APPDATA%\BrasaCheats\creds.bin  format: "user\npass")
+// ---------------------------------------------------------------------------
+static void get_creds_path(wchar_t *out, int len) {
+    wchar_t appdata[MAX_PATH] = {};
+    SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, appdata);
+    wchar_t dir[MAX_PATH];
+    swprintf_s(dir, L"%s\\BrasaCheats", appdata);
+    CreateDirectoryW(dir, nullptr);
+    swprintf_s(out, len, L"%s\\creds.bin", dir);
+}
+
+static bool load_saved_creds(char *user, int ulen, char *pass, int plen) {
+    wchar_t path[MAX_PATH]; get_creds_path(path, MAX_PATH);
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    char buf[256] = {}; DWORD rd = 0;
+    ReadFile(f, buf, sizeof(buf)-1, &rd, nullptr);
+    CloseHandle(f); buf[rd] = 0;
+    char *nl = strchr(buf, '\n');
+    if (!nl) return false;
+    *nl = 0;
+    strncpy_s(user, ulen, buf, _TRUNCATE);
+    strncpy_s(pass, plen, nl+1, _TRUNCATE);
+    // strip trailing whitespace from pass
+    for (int i = (int)strlen(pass)-1; i >= 0 && (pass[i]=='\r'||pass[i]=='\n'); --i) pass[i]=0;
+    return user[0] && pass[0];
+}
+
+static void save_creds(const char *user, const char *pass) {
+    wchar_t path[MAX_PATH]; get_creds_path(path, MAX_PATH);
+    HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, nullptr,
+                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return;
+    char buf[256]; int n = snprintf(buf, sizeof(buf), "%s\n%s", user, pass);
+    DWORD wr = 0; WriteFile(f, buf, (DWORD)n, &wr, nullptr);
+    CloseHandle(f);
+}
+
+// ---------------------------------------------------------------------------
+// JSON helpers (no external lib)
+// ---------------------------------------------------------------------------
+static std::string jstr(const std::string &j, const char *k) {
+    std::string key = std::string("\"") + k + "\":\"";
+    auto p = j.find(key); if (p == std::string::npos) return {};
+    p += key.size(); auto e = j.find('"', p);
+    return e == std::string::npos ? std::string() : j.substr(p, e - p);
+}
+static int jint(const std::string &j, const char *k) {
+    std::string key = std::string("\"") + k + "\":";
+    auto p = j.find(key); if (p == std::string::npos) return 0;
+    return atoi(j.c_str() + p + key.size());
+}
+static bool jbool(const std::string &j, const char *k) {
+    return j.find(std::string("\"") + k + "\":true") != std::string::npos;
+}
+
+// ---------------------------------------------------------------------------
+// WinHTTP helpers
+// ---------------------------------------------------------------------------
+static std::string http_post_body(const wchar_t *host, INTERNET_PORT port,
+                                  const wchar_t *path, const std::string &body) {
+    HINTERNET s = WinHttpOpen(L"BrasaLoader/1.0",
+        WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, 0, 0, 0);
+    if (!s) return {};
+    HINTERNET c = WinHttpConnect(s, host, port, 0);
+    std::string result;
+    if (c) {
+        HINTERNET q = WinHttpOpenRequest(c, L"POST", path, nullptr,
+            WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+        if (q) {
+            WinHttpAddRequestHeaders(q, L"Content-Type: application/json\r\n",
+                                     (DWORD)-1L, WINHTTP_ADDREQ_FLAG_ADD);
+            if (WinHttpSendRequest(q, 0, 0, (LPVOID)body.c_str(),
+                                   (DWORD)body.size(), (DWORD)body.size(), 0) &&
+                WinHttpReceiveResponse(q, nullptr)) {
+                DWORD av = 0;
+                while (WinHttpQueryDataAvailable(q, &av) && av > 0) {
+                    std::string chunk(av, 0); DWORD rd = 0;
+                    WinHttpReadData(q, (LPVOID)chunk.data(), av, &rd);
+                    result.append(chunk.data(), rd);
+                }
+            }
+            WinHttpCloseHandle(q);
+        }
+        WinHttpCloseHandle(c);
+    }
+    WinHttpCloseHandle(s);
+    return result;
+}
+
+static std::vector<BYTE> http_get_bytes(const std::wstring &url) {
+    std::vector<BYTE> data;
+    HINTERNET s = WinHttpOpen(L"BrasaLoader/1.0",
+        WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, 0, 0, 0);
+    if (!s) return data;
+    URL_COMPONENTS uc{}; uc.dwStructSize = sizeof(uc);
+    wchar_t host[128] = {}, path[512] = {};
+    uc.lpszHostName = host; uc.dwHostNameLength = _countof(host);
+    uc.lpszUrlPath  = path; uc.dwUrlPathLength  = _countof(path);
+    WinHttpCrackUrl(url.c_str(), 0, 0, &uc);
+    HINTERNET c = WinHttpConnect(s, host, INTERNET_DEFAULT_HTTPS_PORT, 0);
+    if (c) {
+        HINTERNET q = WinHttpOpenRequest(c, L"GET", path, nullptr, 0,
+            WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+        if (q && WinHttpSendRequest(q,0,0,nullptr,0,0,0) && WinHttpReceiveResponse(q,nullptr)) {
+            DWORD av = 0;
+            while (WinHttpQueryDataAvailable(q, &av) && av > 0) {
+                DWORD rd = 0; size_t off = data.size(); data.resize(off + av);
+                WinHttpReadData(q, data.data() + off, av, &rd); data.resize(off + rd);
+            }
+        }
+        if (q) WinHttpCloseHandle(q);
+        WinHttpCloseHandle(c);
+    }
+    WinHttpCloseHandle(s);
+    return data;
+}
+
+// Simple HTTPS GET to API_HOST
+static std::string http_get_api(const wchar_t *path) {
+    HINTERNET s = WinHttpOpen(L"BrasaLoader/1.0",
+        WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, 0, 0, 0);
+    if (!s) return {};
+    WinHttpSetTimeouts(s, 3000, 3000, 5000, 5000);
+    HINTERNET c = WinHttpConnect(s, API_HOST, API_PORT, 0);
+    std::string result;
+    if (c) {
+        HINTERNET q = WinHttpOpenRequest(c, L"GET", path, nullptr, 0,
+            WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+        if (q && WinHttpSendRequest(q,0,0,nullptr,0,0,0) && WinHttpReceiveResponse(q,nullptr)) {
+            DWORD av = 0;
+            while (WinHttpQueryDataAvailable(q, &av) && av > 0) {
+                std::string chunk(av, 0); DWORD rd = 0;
+                WinHttpReadData(q, (LPVOID)chunk.data(), av, &rd);
+                result.append(chunk.data(), rd);
+            }
+        }
+        if (q) WinHttpCloseHandle(q);
+        WinHttpCloseHandle(c);
+    }
+    WinHttpCloseHandle(s);
+    return result;
+}
+
+// ---------------------------------------------------------------------------
+// WIC PNG → D3D11 SRV
+// ---------------------------------------------------------------------------
+static ID3D11ShaderResourceView *wic_to_srv(const std::vector<BYTE> &bytes,
+                                            UINT &out_w, UINT &out_h) {
+    if (bytes.empty()) return nullptr;
+    HGLOBAL hm = GlobalAlloc(GMEM_MOVEABLE, bytes.size());
+    if (!hm) return nullptr;
+    memcpy(GlobalLock(hm), bytes.data(), bytes.size()); GlobalUnlock(hm);
+    IStream *stream = nullptr;
+    if (FAILED(CreateStreamOnHGlobal(hm, TRUE, &stream))) return nullptr;
+    IWICImagingFactory    *fac = nullptr;
+    IWICBitmapDecoder     *dec = nullptr;
+    IWICBitmapFrameDecode *frm = nullptr;
+    IWICFormatConverter   *cnv = nullptr;
+    ID3D11Texture2D       *tex = nullptr;
+    ID3D11ShaderResourceView *srv = nullptr;
+    CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&fac));
+    if (fac) {
+        fac->CreateDecoderFromStream(stream, nullptr, WICDecodeMetadataCacheOnLoad, &dec);
+        if (dec) dec->GetFrame(0, &frm);
+        if (frm) {
+            frm->GetSize(&out_w, &out_h);
+            fac->CreateFormatConverter(&cnv);
+            if (cnv) cnv->Initialize(frm, GUID_WICPixelFormat32bppRGBA,
+                WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom);
+        }
+    }
+    if (cnv && out_w && out_h) {
+        std::vector<BYTE> px((size_t)out_w * out_h * 4);
+        if (SUCCEEDED(cnv->CopyPixels(nullptr, out_w * 4, (UINT)px.size(), px.data()))) {
+            D3D11_TEXTURE2D_DESC d{};
+            d.Width = out_w; d.Height = out_h;
+            d.MipLevels = 1; d.ArraySize = 1;
+            d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            d.SampleDesc.Count = 1; d.Usage = D3D11_USAGE_DEFAULT;
+            d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            D3D11_SUBRESOURCE_DATA init{}; init.pSysMem = px.data(); init.SysMemPitch = out_w * 4;
+            if (g_device && SUCCEEDED(g_device->CreateTexture2D(&d, &init, &tex)))
+                g_device->CreateShaderResourceView(tex, nullptr, &srv);
+        }
+    }
+    if (tex) tex->Release();
+    if (cnv) cnv->Release();
+    if (frm) frm->Release();
+    if (dec) dec->Release();
+    if (fac) fac->Release();
+    if (stream) stream->Release();
+    return srv;
+}
+
+// ---------------------------------------------------------------------------
+// Auth thread (login or register)
+// ---------------------------------------------------------------------------
+static void parse_login_response(const std::string &resp) {
+    std::string un = jstr(resp, "username");
+    std::string pl = jstr(resp, "plan");
+    std::string av = jstr(resp, "avatar");
+    int days = jint(resp, "days_remaining");
+    if (un.size() < sizeof(g_username))   strcpy_s(g_username,   un.c_str());
+    if (pl.size() < sizeof(g_plan))       strcpy_s(g_plan,       pl.c_str());
+    if (av.size() < sizeof(g_avatar_url)) strcpy_s(g_avatar_url, av.c_str());
+    g_days = days;
+    if (g_avatar_url[0]) {
+        std::wstring wurl(g_avatar_url, g_avatar_url + strlen(g_avatar_url));
+        auto png = http_get_bytes(wurl);
+        if (!png.empty()) {
+            auto *heap = new std::vector<BYTE>(std::move(png));
+            PostMessageW(g_hwnd, WM_USER + 2, 0, (LPARAM)heap);
+        }
+    }
+}
+
+static const char *login_error_msg(const std::string &reason) {
+    if (reason == "user_not_found")        return "Usuario nao encontrado.";
+    if (reason == "wrong_password")        return "Senha incorreta.";
+    if (reason == "banned")                return "Conta banida. Contate o suporte.";
+    if (reason == "expired")               return "Acesso expirado. Renove no Discord.";
+    if (reason == "hwid_mismatch")         return "Maquina diferente. Contate o suporte.";
+    if (reason == "missing_fields")        return "Preencha todos os campos.";
+    return "Erro de autenticacao.";
+}
+
+static const char *register_error_msg(const std::string &reason) {
+    if (reason == "key_not_found")         return "Chave nao encontrada.";
+    if (reason == "banned")                return "Esta chave foi banida.";
+    if (reason == "expired")               return "Chave expirada.";
+    if (reason == "key_already_registered")return "Chave ja possui uma conta.";
+    if (reason == "username_taken")        return "Nome de usuario ja em uso.";
+    if (reason == "missing_fields")        return "Preencha todos os campos.";
+    return "Erro no cadastro.";
+}
+
+// ---------------------------------------------------------------------------
+// Startup check thread: status + version
+// ---------------------------------------------------------------------------
+static DWORD WINAPI startup_check_thread(LPVOID) {
+    // Check cheat status
+    auto sj = http_get_api(API_PATH_STATUS);
+    if (!sj.empty()) {
+        auto st  = jstr(sj, "status");
+        auto msg = jstr(sj, "message");
+        if (!st.empty()) strncpy_s(g_startup_status, st.c_str(), _TRUNCATE);
+        else strcpy_s(g_startup_status, "unavailable");
+        if (!msg.empty()) strncpy_s(g_startup_status_msg, msg.c_str(), _TRUNCATE);
+    } else strcpy_s(g_startup_status, "unavailable");
+    // Check version
+    auto vj = http_get_api(API_PATH_VERSION);
+    if (!vj.empty()) {
+        auto ver = jstr(vj, "version");
+        auto url = jstr(vj, "download_url");
+        if (!ver.empty() && version_is_newer(ver, LOADER_VERSION) && !url.empty()) {
+            char attempted_version[32] = {};
+            if (read_update_attempt_marker(attempted_version) &&
+                ver == attempted_version) {
+                _snprintf_s(g_update_notice, sizeof(g_update_notice), _TRUNCATE,
+                    "Atualizacao v%s ja tentada; reinicio repetido bloqueado.",
+                    ver.c_str());
+            } else {
+                strncpy_s(g_update_version, ver.c_str(), _TRUNCATE);
+                MultiByteToWideChar(CP_UTF8, 0, url.c_str(), -1,
+                    g_update_url_w, _countof(g_update_url_w));
+                g_update_needed = true;
+            }
+        }
+    }
+    g_startup_done = true;
+    return 0;
+}
+
+static DWORD WINAPI launch_status_check_thread(LPVOID) {
+    const std::string response = http_get_api(API_PATH_STATUS);
+    const std::string status = jstr(response, "status");
+    const std::string message = jstr(response, "message");
+    if (!status.empty()) strncpy_s(g_launch_status, status.c_str(), _TRUNCATE);
+    else strcpy_s(g_launch_status, "unavailable");
+    if (!message.empty()) strncpy_s(g_launch_status_msg, message.c_str(), _TRUNCATE);
+    else if (response.empty())
+        strcpy_s(g_launch_status_msg, "Nao foi possivel consultar o status do servico.");
+    else
+        strcpy_s(g_launch_status_msg, "A API de status retornou uma resposta invalida.");
+    g_launch_status_done = true;
+    return 0;
+}
+
+static void begin_launch_status_check() {
+    g_launch_status_done = false;
+    strcpy_s(g_launch_status, "unavailable");
+    g_launch_status_msg[0] = '\0';
+    set_state(S_LAUNCH_STATUS);
+    HANDLE thread = CreateThread(nullptr, 0, launch_status_check_thread, nullptr, 0, nullptr);
+    if (thread) CloseHandle(thread);
+    else {
+        strcpy_s(g_launch_status_msg, "Nao foi possivel iniciar a verificacao de status.");
+        g_launch_status_done = true;
+    }
+}
+
+// Auto-update: download new exe, write restart batch, launch, quit
+static DWORD WINAPI update_thread(LPVOID) {
+    auto bytes = http_get_bytes(std::wstring(g_update_url_w));
+    if (bytes.size() < 2 || bytes.size() > MAXDWORD || bytes[0] != 'M' || bytes[1] != 'Z') {
+        strcpy_s(g_update_err, "Falha ao baixar atualização. Continuando...");
+        g_update_done = true;
+        return 0;
+    }
+    wchar_t tmp[MAX_PATH] = {};
+    const DWORD temp_len = GetTempPathW(_countof(tmp), tmp);
+    if (!temp_len || temp_len >= _countof(tmp)) {
+        strcpy_s(g_update_err, "Pasta temporaria indisponivel. Continuando...");
+        g_update_done = true;
+        return 0;
+    }
+    const DWORD pid = GetCurrentProcessId();
+    wchar_t newExe[MAX_PATH] = {}; swprintf_s(newExe, L"%sbrasa_new_%lu.exe", tmp, pid);
+    HANDLE fh = CreateFileW(newExe, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                            FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (fh == INVALID_HANDLE_VALUE) {
+        strcpy_s(g_update_err, "Falha ao salvar arquivo.");
+        g_update_done = true;
+        return 0;
+    }
+    DWORD wr = 0;
+    const BOOL new_written = WriteFile(fh, bytes.data(), (DWORD)bytes.size(), &wr, nullptr);
+    CloseHandle(fh);
+    if (!new_written || wr != bytes.size()) {
+        DeleteFileW(newExe);
+        strcpy_s(g_update_err, "Falha ao gravar atualizacao. Continuando...");
+        g_update_done = true;
+        return 0;
+    }
+
+    wchar_t selfExe[MAX_PATH] = {};
+    if (!GetModuleFileNameW(nullptr, selfExe, _countof(selfExe))) {
+        DeleteFileW(newExe);
+        strcpy_s(g_update_err, "Nao foi possivel localizar o loader atual.");
+        g_update_done = true;
+        return 0;
+    }
+    wchar_t batPath[MAX_PATH] = {}; swprintf_s(batPath, L"%sbrasa_upd_%lu.cmd", tmp, pid);
+
+    // Wait for the old process to exit, delete its image, then install and relaunch.
+    char bat[4096] = {}; char s[MAX_PATH] = {}, n[MAX_PATH] = {}, b[MAX_PATH] = {};
+    WideCharToMultiByte(CP_ACP,0,selfExe,-1,s,MAX_PATH,nullptr,nullptr);
+    WideCharToMultiByte(CP_ACP,0,newExe, -1,n,MAX_PATH,nullptr,nullptr);
+    WideCharToMultiByte(CP_ACP,0,batPath,-1,b,MAX_PATH,nullptr,nullptr);
+    const int bat_len = snprintf(bat, sizeof(bat),
+        "@echo off\r\nsetlocal\r\n"
+        "for /L %%%%i in (1,1,60) do (\r\n"
+        "  tasklist /FI \"PID eq %lu\" /NH | findstr /C:\"%lu\" >nul\r\n"
+        "  if errorlevel 1 goto replace\r\n"
+        "  ping 127.0.0.1 -n 2 >nul\r\n"
+        ")\r\n"
+        "del /f /q \"%s\" >nul 2>&1\r\n"
+        "del /f /q \"%s\" >nul 2>&1\r\n"
+        "exit /b 1\r\n"
+        ":replace\r\n"
+        "move /y \"%s\" \"%s\" >nul\r\n"
+        "if errorlevel 1 goto failed\r\n"
+        "start \"\" \"%s\"\r\n"
+        "del /f /q \"%s\" >nul 2>&1\r\n"
+        "exit /b 0\r\n"
+        ":failed\r\n"
+        "if exist \"%s\" start \"\" \"%s\"\r\n"
+        "del /f /q \"%s\" >nul 2>&1\r\n"
+        "del /f /q \"%s\" >nul 2>&1\r\n"
+        "exit /b 1\r\n",
+        pid, pid, n, b, n, s, s, b, s, s, n, b);
+    if (bat_len <= 0 || (size_t)bat_len >= sizeof(bat)) {
+        DeleteFileW(newExe);
+        strcpy_s(g_update_err, "Falha ao preparar a troca do loader.");
+        g_update_done = true;
+        return 0;
+    }
+
+    HANDLE fb = CreateFileW(batPath, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                            FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (fb == INVALID_HANDLE_VALUE) {
+        DeleteFileW(newExe);
+        strcpy_s(g_update_err, "Falha ao preparar o reinicio do loader.");
+        g_update_done = true;
+        return 0;
+    }
+    const BOOL batch_written = WriteFile(fb, bat, (DWORD)bat_len, &wr, nullptr);
+    CloseHandle(fb);
+    if (!batch_written || wr != (DWORD)bat_len) {
+        DeleteFileW(newExe);
+        DeleteFileW(batPath);
+        strcpy_s(g_update_err, "Falha ao gravar o reinicio do loader.");
+        g_update_done = true;
+        return 0;
+    }
+
+    wchar_t system_dir[MAX_PATH] = {};
+    const UINT system_len = GetSystemDirectoryW(system_dir, _countof(system_dir));
+    wchar_t cmd_exe[MAX_PATH] = {};
+    wchar_t cmd_line[MAX_PATH * 3] = {};
+    if (!system_len || system_len >= _countof(system_dir) ||
+        swprintf_s(cmd_exe, _countof(cmd_exe), L"%s\\cmd.exe", system_dir) < 0 ||
+        swprintf_s(cmd_line, _countof(cmd_line), L"\"%s\" /D /S /C \"\"%s\"\"", cmd_exe, batPath) < 0) {
+        DeleteFileW(newExe);
+        DeleteFileW(batPath);
+        strcpy_s(g_update_err, "Nao foi possivel iniciar o atualizador.");
+        g_update_done = true;
+        return 0;
+    }
+    if (!write_update_attempt_marker(g_update_version)) {
+        DeleteFileW(newExe);
+        DeleteFileW(batPath);
+        strcpy_s(g_update_err, "Nao foi possivel proteger contra repeticao da atualizacao.");
+        g_update_done = true;
+        return 0;
+    }
+    STARTUPINFOW si{}; si.cb=sizeof(si);
+    si.dwFlags=STARTF_USESHOWWINDOW; si.wShowWindow=SW_HIDE;
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(cmd_exe, cmd_line, nullptr, nullptr, FALSE,
+                        CREATE_NO_WINDOW, nullptr, tmp, &si, &pi)) {
+        clear_update_attempt_marker();
+        DeleteFileW(newExe);
+        DeleteFileW(batPath);
+        strcpy_s(g_update_err, "Nao foi possivel iniciar o atualizador.");
+        g_update_done = true;
+        return 0;
+    }
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+
+    g_update_done = true;
+    return 0;
+}
+
+static DWORD WINAPI auth_thread(LPVOID) {
+    char hwid[64]; compute_hwid(hwid, sizeof(hwid));
+
+    if (g_is_registering) {
+        // --- register ---
+        char body[512];
+        snprintf(body, sizeof(body),
+            "{\"key\":\"%s\",\"discord_id\":\"%s\",\"password\":\"%s\"}",
+            g_reg_key, g_reg_discord, g_reg_pass);
+        std::string resp = http_post_body(API_HOST, API_PORT, API_PATH_REGISTER, body);
+        if (resp.empty()) {
+            strcpy_s(g_val_err, "Sem conexao com o servidor.");
+            g_val_ok = false; g_val_done = true; return 0;
+        }
+        if (!jbool(resp, "success")) {
+            std::string reason = jstr(resp, "reason");
+            strcpy_s(g_val_err, register_error_msg(reason));
+            g_val_ok = false; g_val_done = true; return 0;
+        }
+        // registration succeeded — now auto-login
+        strcpy_s(g_login_discord, g_reg_discord);
+        strcpy_s(g_login_pass, g_reg_pass);
+        g_is_registering = false;
+    }
+
+    // --- login ---
+    char body[256];
+    snprintf(body, sizeof(body),
+        "{\"discord_id\":\"%s\",\"password\":\"%s\",\"hwid\":\"%s\"}",
+        g_login_discord, g_login_pass, hwid);
+    std::string resp = http_post_body(API_HOST, API_PORT, API_PATH_LOGIN, body);
+    if (resp.empty()) {
+        strcpy_s(g_val_err, "Sem conexao com o servidor. Verifique sua internet.");
+        g_val_ok = false; g_val_done = true; return 0;
+    }
+    if (!jbool(resp, "valid")) {
+        std::string reason = jstr(resp, "reason");
+        strcpy_s(g_val_err, login_error_msg(reason));
+        g_val_ok = false; g_val_done = true; return 0;
+    }
+    parse_login_response(resp);
+    save_creds(g_login_discord, g_login_pass);
+    g_val_ok = true; g_val_done = true;
+    return 0;
+}
+
+static void start_login() {
+    g_val_done = false; g_val_ok = false; g_val_err[0] = 0; g_auth_err[0] = 0;
+    g_is_registering = false;
+    set_state(S_VALIDATING);
+    CloseHandle(CreateThread(nullptr, 0, auth_thread, nullptr, 0, nullptr));
+}
+
+static void start_register() {
+    // uppercase key
+    for (char *p = g_reg_key; *p; ++p) *p = (char)toupper((unsigned char)*p);
+    g_val_done = false; g_val_ok = false; g_val_err[0] = 0; g_auth_err[0] = 0;
+    g_is_registering = true;
+    set_state(S_VALIDATING);
+    CloseHandle(CreateThread(nullptr, 0, auth_thread, nullptr, 0, nullptr));
+}
+
+// ---------------------------------------------------------------------------
+// Logo loading
+// ---------------------------------------------------------------------------
+static bool load_logo() {
+    HRSRC rsrc = FindResourceW(GetModuleHandleW(nullptr),
+        MAKEINTRESOURCEW(IDR_BRASA_LOGO), MAKEINTRESOURCEW(10));
+    HGLOBAL loaded = rsrc ? LoadResource(GetModuleHandleW(nullptr), rsrc) : nullptr;
+    DWORD   bytes  = rsrc ? SizeofResource(GetModuleHandleW(nullptr), rsrc) : 0;
+    const void *data = loaded ? LockResource(loaded) : nullptr;
+    if (!data || !bytes) return false;
+    std::vector<BYTE> raw(bytes);
+    memcpy(raw.data(), data, bytes);
+    g_logo_srv = wic_to_srv(raw, g_logo_w, g_logo_h);
+    return g_logo_srv != nullptr;
+}
+
+// ---------------------------------------------------------------------------
+// Theme
+// ---------------------------------------------------------------------------
+static void set_red_theme() {
+    ImGuiStyle &s = ImGui::GetStyle();
+    s.WindowRounding    = 10.0f; s.ChildRounding   = 8.0f;
+    s.FrameRounding     =  5.0f; s.PopupRounding   = 7.0f;
+    s.ScrollbarRounding =  5.0f; s.GrabRounding    = 5.0f;
+    s.WindowPadding     = ImVec2(13, 11);
+    s.FramePadding      = ImVec2(8, 5);
+    s.ItemSpacing       = ImVec2(8, 6);
+    s.WindowBorderSize  = 1.0f;
+    ImVec4 *c = s.Colors;
+    c[ImGuiCol_Text]             = ImVec4(0.94f,0.93f,0.92f,1.00f);
+    c[ImGuiCol_TextDisabled]     = ImVec4(0.55f,0.53f,0.54f,1.00f);
+    c[ImGuiCol_WindowBg]         = ImVec4(0.055f,0.055f,0.065f,1.00f);
+    c[ImGuiCol_ChildBg]          = ImVec4(0.085f,0.085f,0.10f, 1.00f);
+    c[ImGuiCol_PopupBg]          = ImVec4(0.09f, 0.085f,0.095f,1.00f);
+    c[ImGuiCol_Border]           = ImVec4(0.78f,0.06f,0.12f,0.92f);
+    c[ImGuiCol_FrameBg]          = ImVec4(0.14f,0.14f,0.16f,1.00f);
+    c[ImGuiCol_FrameBgHovered]   = ImVec4(0.25f,0.10f,0.12f,1.00f);
+    c[ImGuiCol_FrameBgActive]    = ImVec4(0.34f,0.08f,0.12f,1.00f);
+    c[ImGuiCol_CheckMark]        = ImVec4(1.00f,0.10f,0.18f,1.00f);
+    c[ImGuiCol_SliderGrab]       = ImVec4(0.83f,0.08f,0.15f,1.00f);
+    c[ImGuiCol_SliderGrabActive] = ImVec4(1.00f,0.16f,0.23f,1.00f);
+    c[ImGuiCol_Button]           = ImVec4(0.18f,0.17f,0.19f,1.00f);
+    c[ImGuiCol_ButtonHovered]    = ImVec4(0.38f,0.07f,0.12f,1.00f);
+    c[ImGuiCol_ButtonActive]     = ImVec4(0.65f,0.04f,0.10f,1.00f);
+    c[ImGuiCol_Header]           = ImVec4(0.32f,0.06f,0.10f,0.72f);
+    c[ImGuiCol_HeaderHovered]    = ImVec4(0.48f,0.07f,0.12f,0.90f);
+    c[ImGuiCol_HeaderActive]     = ImVec4(0.68f,0.04f,0.11f,0.95f);
+    c[ImGuiCol_TitleBg]          = ImVec4(0.075f,0.075f,0.085f,1.00f);
+    c[ImGuiCol_TitleBgActive]    = ImVec4(0.11f, 0.085f,0.095f,1.00f);
+    c[ImGuiCol_TitleBgCollapsed] = ImVec4(0.075f,0.075f,0.085f,0.85f);
+    c[ImGuiCol_ScrollbarBg]      = ImVec4(0.055f,0.055f,0.065f,1.00f);
+    c[ImGuiCol_ScrollbarGrab]    = ImVec4(0.30f,0.06f,0.10f,1.00f);
+    c[ImGuiCol_Separator]        = ImVec4(0.78f,0.06f,0.12f,0.60f);
+    c[ImGuiCol_SeparatorHovered] = ImVec4(0.78f,0.06f,0.12f,0.90f);
+    c[ImGuiCol_SeparatorActive]  = ImVec4(0.90f,0.08f,0.14f,1.00f);
+}
+
+// ---------------------------------------------------------------------------
+// Render helpers
+// ---------------------------------------------------------------------------
+static void render_logo_centered(float target_h = 44.0f) {
+    if (!g_logo_srv || !g_logo_w || !g_logo_h) return;
+    float scale = target_h / (float)g_logo_h;
+    float w = (float)g_logo_w * scale;
+    float avail = ImGui::GetContentRegionAvail().x;
+    ImGui::SetCursorPosX(ImGui::GetStyle().WindowPadding.x + (avail - w) * 0.5f);
+    ImGui::Image((ImTextureID)(intptr_t)g_logo_srv, ImVec2(w, target_h));
+}
+
+static const char *animated_dots() {
+    static const char *d[] = {"", ".", "..", "..."};
+    return d[(int)(now_ms() / 400) % 4];
+}
+
+static bool render_close_button() {
+    ImGuiIO &io   = ImGui::GetIO();
+    float btn_sz  = 18.0f;
+    float pad     = 8.0f;
+    ImVec2 pos    = ImVec2(io.DisplaySize.x - btn_sz - pad, pad);
+    ImGui::SetCursorPos(pos);
+    ImGui::PushStyleColor(ImGuiCol_Button,        ImVec4(0,0,0,0));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.70f,0.06f,0.12f,0.80f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive,  ImVec4(0.90f,0.06f,0.12f,1.00f));
+    bool clicked = ImGui::Button("x##close", ImVec2(btn_sz, btn_sz));
+    ImGui::PopStyleColor(3);
+    return clicked;
+}
+
+// Draw avatar + username + days when logged in (shown in states after validation)
+static void render_user_banner() {
+    if (!g_username[0]) return;
+    ImGui::Spacing();
+    float avail = ImGui::GetContentRegionAvail().x;
+    float avatar_sz = 44.0f;
+    // avatar on left
+    ImGui::BeginGroup();
+    if (g_avatar_srv && g_avatar_w && g_avatar_h) {
+        // circular clip via invisible button overlay trick — just show square for now
+        ImGui::Image((ImTextureID)(intptr_t)g_avatar_srv, ImVec2(avatar_sz, avatar_sz));
+    } else {
+        // placeholder circle-ish square
+        ImVec2 p = ImGui::GetCursorScreenPos();
+        ImGui::GetWindowDrawList()->AddRectFilled(p,
+            ImVec2(p.x + avatar_sz, p.y + avatar_sz),
+            IM_COL32(140, 20, 30, 255), avatar_sz * 0.5f);
+        char init[3] = {g_username[0], 0};
+        ImVec2 ts = ImGui::CalcTextSize(init);
+        ImGui::GetWindowDrawList()->AddText(
+            ImVec2(p.x + (avatar_sz - ts.x) * 0.5f, p.y + (avatar_sz - ts.y) * 0.5f),
+            IM_COL32(255,255,255,255), init);
+        ImGui::Dummy(ImVec2(avatar_sz, avatar_sz));
+    }
+    ImGui::EndGroup();
+    ImGui::SameLine(0, 10);
+    ImGui::BeginGroup();
+    ImGui::TextColored(ImVec4(0.95f, 0.92f, 0.90f, 1.0f), "%s", g_username);
+    if (g_plan[0])
+        ImGui::TextDisabled("%s", g_plan);
+    ImGui::TextColored(ImVec4(0.30f, 0.95f, 0.45f, 1.0f),
+        "%d dia%s restante%s", g_days, g_days == 1 ? "" : "s", g_days == 1 ? "" : "s");
+    ImGui::EndGroup();
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Spacing();
+}
+
+// ---------------------------------------------------------------------------
+// Render frame
+// ---------------------------------------------------------------------------
+static void render_frame() {
+    ImGuiIO &io = ImGui::GetIO();
+    ImGui::SetNextWindowPos(ImVec2(0, 0));
+    ImGui::SetNextWindowSize(io.DisplaySize);
+    ImGui::Begin("##root", nullptr,
+        ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+        ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoScrollbar);
+
+    // gradient top bar
+    {
+        ImDrawList *dl = ImGui::GetWindowDrawList();
+        ImVec2 wpos   = ImGui::GetWindowPos();
+        dl->AddRectFilledMultiColor(
+            wpos, ImVec2(wpos.x + LOADER_W, wpos.y + 2),
+            IM_COL32(200,20,35,255), IM_COL32(200,20,35,255),
+            IM_COL32(0,0,0,0),       IM_COL32(0,0,0,0));
+    }
+
+    // fade-in alpha per state
+    float fade_t = (float)(now_ms() - g_state_enter_ms) / 280.0f;
+    if (fade_t > 1.0f) fade_t = 1.0f;
+    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, fade_t);
+
+    if (g_state != S_LOAD_DRIVER && g_state != S_LAUNCHING  &&
+        g_state != S_RUNNING     && g_state != S_ASK_REBOOT) {
+        if (render_close_button()) PostQuitMessage(0);
+        ImGui::SetCursorPos(ImVec2(ImGui::GetStyle().WindowPadding.x,
+                                   ImGui::GetStyle().WindowPadding.y));
+    }
+
+    render_logo_centered(40.0f);
+    ImGui::Dummy(ImVec2(0, 1));
+    {
+        const char *t = (g_state == S_REGISTER) ? "Criar Conta" : "Brasa Cheats";
+        float tx = ImGui::GetStyle().WindowPadding.x +
+            (ImGui::GetContentRegionAvail().x - ImGui::CalcTextSize(t).x) * 0.5f;
+        ImGui::SetCursorPosX(tx);
+        ImGui::TextColored(ImVec4(0.95f, 0.10f, 0.18f, 1.0f), "%s", t);
+    }
+    ImGui::Separator();
+    ImGui::Spacing();
+
+    switch (g_state) {
+
+    // ---- startup check ---------------------------------------------------
+    case S_STARTUP_CHECK:
+        ImGui::Spacing();
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.70f, 0.70f, 0.72f, 1.0f));
+        ImGui::Text("Verificando servidor%s", animated_dots());
+        ImGui::PopStyleColor();
+        ImGui::Spacing();
+        ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ImVec4(0.83f, 0.08f, 0.15f, 1.0f));
+        ImGui::ProgressBar(-1.0f * (float)(now_ms() % 2000) / 2000.0f, ImVec2(-1, 8));
+        ImGui::PopStyleColor();
+        break;
+
+    // ---- connected -------------------------------------------------------
+    case S_CONNECTED: {
+        render_user_banner();
+        // refresh prereqs every 1500ms
+        if (!g_prereq.last_ms || now_ms()-g_prereq.last_ms>1500) refresh_prereqs();
+        const PrereqResult &p = g_prereq;
+        bool all_ok = p.vcrt && p.defender && p.game_closed;
+
+        // helper: one checklist row
+        auto chk_row = [](const char *label, bool ok) {
+            ImGui::PushStyleColor(ImGuiCol_Text,
+                ok ? ImVec4(0.30f,0.95f,0.45f,1.0f) : ImVec4(0.95f,0.25f,0.25f,1.0f));
+            ImGui::Text("%s  %s", ok ? "[OK]" : "[!!]", label);
+            ImGui::PopStyleColor();
+        };
+
+        chk_row("Visual C++ instalado",         p.vcrt);
+        chk_row("Windows Defender desativado",   p.defender);
+
+        chk_row("Jogo fechado",                  p.game_closed);
+
+        ImGui::Spacing();
+        if (all_ok) {
+            ImGui::PushStyleColor(ImGuiCol_Button,        ImVec4(0.68f,0.06f,0.12f,1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.88f,0.09f,0.16f,1.0f));
+            if (ImGui::Button("INICIAR", ImVec2(-1, 36))) begin_launch_status_check();
+            ImGui::PopStyleColor(2);
+        } else {
+            ImGui::BeginDisabled(true);
+            ImGui::Button("INICIAR", ImVec2(-1, 36));
+            ImGui::EndDisabled();
+        }
+        break;
+    }
+
+    case S_LAUNCH_STATUS:
+        render_user_banner();
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.70f, 0.70f, 0.72f, 1.0f));
+        ImGui::Text("Verificando disponibilidade%s", animated_dots());
+        ImGui::PopStyleColor();
+        if (g_launch_status_done && strcmp(g_launch_status, "online") != 0) {
+            ImGui::Spacing();
+            ImGui::TextWrapped("O servico esta offline ou indisponivel. O loader foi bloqueado.");
+            if (g_launch_status_msg[0]) ImGui::TextWrapped("%s", g_launch_status_msg);
+        }
+        break;
+
+    // ---- updating --------------------------------------------------------
+    case S_UPDATING:
+        ImGui::Spacing();
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.85f, 0.1f, 1.0f));
+        ImGui::Text("Atualizando para v%s%s", g_update_version, animated_dots());
+        ImGui::PopStyleColor();
+        ImGui::Spacing();
+        ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ImVec4(0.83f, 0.08f, 0.15f, 1.0f));
+        ImGui::ProgressBar(-1.0f * (float)(now_ms() % 2000) / 2000.0f, ImVec2(-1, 18));
+        ImGui::PopStyleColor();
+        if (g_update_err[0]) {
+            ImGui::Spacing();
+            ImGui::TextColored(ImVec4(1.0f, 0.30f, 0.30f, 1.0f), "%s", g_update_err);
+        }
+        break;
+
+    // ---- login -----------------------------------------------------------
+    case S_LOGIN: {
+        // pulsing red button color
+        float pulse = 0.5f + 0.5f * sinf((float)now_ms() * 0.0025f);
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.60f, 0.60f, 0.62f, 1.0f));
+        ImGui::Text("DISCORD ID");
+        ImGui::PopStyleColor();
+        ImGui::SetNextItemWidth(-1);
+        bool eu = ImGui::InputText("##lu", g_login_discord, sizeof(g_login_discord),
+            ImGuiInputTextFlags_EnterReturnsTrue);
+        ImGui::Spacing();
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.60f, 0.60f, 0.62f, 1.0f));
+        ImGui::Text("SENHA");
+        ImGui::PopStyleColor();
+        ImGui::SetNextItemWidth(-1);
+        bool ep = ImGui::InputText("##lp", g_login_pass, sizeof(g_login_pass),
+            ImGuiInputTextFlags_Password | ImGuiInputTextFlags_EnterReturnsTrue);
+        ImGui::Spacing();
+        // main ENTRAR button with pulse glow
+        float r = 0.72f + pulse * 0.12f;
+        ImGui::PushStyleColor(ImGuiCol_Button,        ImVec4(r, 0.06f, 0.12f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.92f, 0.09f, 0.16f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive,  ImVec4(1.0f,  0.04f, 0.10f, 1.0f));
+        bool login_ok = ImGui::Button("ENTRAR", ImVec2(-1, 36));
+        ImGui::PopStyleColor(3);
+        if ((login_ok || eu || ep) && g_login_discord[0] && g_login_pass[0]) start_login();
+        if (g_auth_err[0]) {
+            ImGui::Spacing();
+            ImGui::TextColored(ImVec4(1.0f, 0.30f, 0.30f, 1.0f), "%s", g_auth_err);
+        }
+        if (g_update_notice[0]) {
+            ImGui::Spacing();
+            ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.20f, 1.0f), "%s",
+                g_update_notice);
+        }
+        ImGui::Spacing(); ImGui::Separator(); ImGui::Spacing();
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.48f, 0.48f, 0.50f, 1.0f));
+        ImGui::Text("Nao tem conta?");
+        ImGui::PopStyleColor();
+        ImGui::SameLine();
+        ImGui::PushStyleColor(ImGuiCol_Button,        ImVec4(0,0,0,0));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0,0,0,0));
+        ImGui::PushStyleColor(ImGuiCol_Text,          ImVec4(0.4f, 0.7f, 1.0f, 1.0f));
+        if (ImGui::SmallButton("Criar conta")) {
+            g_auth_err[0] = 0;
+            set_state(S_REGISTER);
+        }
+        ImGui::PopStyleColor(3);
+        break;
+    }
+
+    // ---- register --------------------------------------------------------
+    case S_REGISTER: {
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.60f, 0.60f, 0.62f, 1.0f));
+        ImGui::Text("CHAVE DE ACESSO");
+        ImGui::PopStyleColor();
+        ImGui::SetNextItemWidth(-1);
+        ImGui::InputText("##rk", g_reg_key, sizeof(g_reg_key));
+        ImGui::Spacing();
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.60f, 0.60f, 0.62f, 1.0f));
+        ImGui::Text("DISCORD ID");
+        ImGui::PopStyleColor();
+        ImGui::SetNextItemWidth(-1);
+        ImGui::InputText("##rd", g_reg_discord, sizeof(g_reg_discord));
+        ImGui::Spacing();
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.60f, 0.60f, 0.62f, 1.0f));
+        ImGui::Text("SENHA");
+        ImGui::PopStyleColor();
+        ImGui::SetNextItemWidth(-1);
+        bool ep2 = ImGui::InputText("##rp", g_reg_pass, sizeof(g_reg_pass),
+            ImGuiInputTextFlags_Password | ImGuiInputTextFlags_EnterReturnsTrue);
+        ImGui::Spacing();
+        ImGui::PushStyleColor(ImGuiCol_Button,        ImVec4(0.68f, 0.06f, 0.12f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.88f, 0.09f, 0.16f, 1.0f));
+        bool reg_ok = ImGui::Button("CADASTRAR", ImVec2(-1, 34));
+        ImGui::PopStyleColor(2);
+        if ((reg_ok || ep2) && g_reg_key[0] && g_reg_discord[0] && g_reg_pass[0])
+            start_register();
+        if (g_auth_err[0]) {
+            ImGui::Spacing();
+            ImGui::TextColored(ImVec4(1.0f, 0.30f, 0.30f, 1.0f), "%s", g_auth_err);
+        }
+        ImGui::Spacing(); ImGui::Separator(); ImGui::Spacing();
+        ImGui::PushStyleColor(ImGuiCol_Button,        ImVec4(0,0,0,0));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0,0,0,0));
+        ImGui::PushStyleColor(ImGuiCol_Text,          ImVec4(0.48f, 0.48f, 0.50f, 1.0f));
+        if (ImGui::SmallButton("< Voltar")) {
+            g_auth_err[0] = 0;
+            set_state(S_LOGIN);
+        }
+        ImGui::PopStyleColor(3);
+        break;
+    }
+
+    // ---- validating ------------------------------------------------------
+    case S_VALIDATING: {
+        ImGui::Spacing();
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.70f, 0.70f, 0.72f, 1.0f));
+        const char *vtxt = g_is_registering ? "Criando conta" : "Autenticando";
+        ImGui::Text("%s%s", vtxt, animated_dots());
+        ImGui::PopStyleColor();
+        ImGui::Spacing();
+        ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ImVec4(0.83f, 0.08f, 0.15f, 1.0f));
+        ImGui::ProgressBar(-1.0f * (float)(now_ms() % 2000) / 2000.0f, ImVec2(-1, 8));
+        ImGui::PopStyleColor();
+        break;
+    }
+
+    // ---- game already open -----------------------------------------------
+    case S_GAME_RUNNING:
+        render_user_banner();
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.85f, 0.1f, 1.0f));
+        ImGui::TextWrapped("ROB RUN ja esta aberto.");
+        ImGui::PopStyleColor();
+        ImGui::Spacing();
+        ImGui::TextWrapped("Feche o jogo e execute o loader novamente.");
+        ImGui::Spacing(); ImGui::Separator(); ImGui::Spacing();
+        if (ImGui::Button("Fechar", ImVec2(-1, 0))) PostQuitMessage(0);
+        break;
+
+    // ---- loading driver --------------------------------------------------
+    case S_LOAD_DRIVER:
+        render_user_banner();
+        ImGui::Text("Carregando driver%s", animated_dots());
+        ImGui::Spacing();
+        ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ImVec4(0.83f, 0.08f, 0.15f, 1.0f));
+        ImGui::ProgressBar(g_load_progress, ImVec2(-1, 18));
+        ImGui::PopStyleColor();
+        ImGui::Spacing();
+        {
+            float list_h = ImGui::GetContentRegionAvail().y - ImGui::GetStyle().WindowPadding.y;
+            if (list_h < 60.0f) list_h = 60.0f;
+            ImGui::BeginChild("##loadlist", ImVec2(-1, list_h), false,
+                ImGuiWindowFlags_NoScrollbar);
+            for (auto &ln : g_load_lines) {
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.60f, 0.70f, 0.62f, 1.0f));
+                ImGui::Text("> %s", ln.c_str());
+                ImGui::PopStyleColor();
+            }
+            ImGui::SetScrollHereY(1.0f);
+            ImGui::EndChild();
+        }
+        break;
+
+    // ---- error -----------------------------------------------------------
+    case S_ERROR:
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.30f, 0.30f, 1.0f));
+        ImGui::TextWrapped("%s", g_error_title[0] ? g_error_title : "Erro");
+        ImGui::PopStyleColor();
+        if (g_error_code[0]) { ImGui::Spacing(); ImGui::Text("Codigo: %s", g_error_code); }
+        if (g_error_desc[0]) {
+            ImGui::Spacing();
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.85f, 0.75f, 0.75f, 1.0f));
+            ImGui::TextWrapped("%s", g_error_desc);
+            ImGui::PopStyleColor();
+        }
+        ImGui::Spacing(); ImGui::Separator(); ImGui::Spacing();
+        ImGui::TextColored(ImVec4(0.90f, 0.85f, 0.40f, 1.0f), "Solucao:");
+        ImGui::Spacing();
+        ImGui::TextWrapped("%s", g_error_solution);
+        ImGui::Spacing(); ImGui::Separator(); ImGui::Spacing();
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.55f, 0.53f, 0.54f, 1.0f));
+        ImGui::TextWrapped("Nao conseguiu? Abra um ticket em:");
+        ImGui::PopStyleColor();
+        ImGui::SameLine();
+        ImGui::TextColored(ImVec4(0.4f, 0.7f, 1.0f, 1.0f), "%s", DISCORD_URL);
+        ImGui::Spacing();
+        if (ImGui::Button("Fechar", ImVec2(-1, 0))) PostQuitMessage(0);
+        break;
+
+    // ---- waiting for game ------------------------------------------------
+    case S_WAIT_GAME:
+        render_user_banner();
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.70f, 0.70f, 0.72f, 1.0f));
+        ImGui::Text("Aguardando ROB RUN iniciar%s", animated_dots());
+        ImGui::PopStyleColor();
+        break;
+
+    // ---- launching -------------------------------------------------------
+    case S_LAUNCHING:
+        render_user_banner();
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.70f, 0.70f, 0.72f, 1.0f));
+        ImGui::Text("Iniciando Brasa Cheats%s", animated_dots());
+        ImGui::PopStyleColor();
+        break;
+
+    // ---- ask reboot ------------------------------------------------------
+    case S_ASK_REBOOT:
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.85f, 0.1f, 1.0f));
+        ImGui::TextWrapped("ROB RUN foi encerrado.");
+        ImGui::PopStyleColor();
+        ImGui::Spacing();
+        ImGui::TextWrapped("Deseja limpar o driver de kernel e reiniciar o PC?");
+        ImGui::Spacing();
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.70f, 0.70f, 0.72f, 1.0f));
+        ImGui::TextWrapped(
+            "Recomendado: manter o driver carregado pode causar ban "
+            "em outros jogos com anti-cheat.");
+        ImGui::PopStyleColor();
+        ImGui::Spacing(); ImGui::Separator(); ImGui::Spacing();
+        {
+            float btn_w = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+            if (ImGui::Button("Aceitar (reiniciar)", ImVec2(btn_w, 0))) {
+                g_reboot_start_ms = now_ms();
+                set_state(S_REBOOT_WARN);
+            }
+            ImGui::SameLine();
+            ImGui::PushStyleColor(ImGuiCol_Button,        ImVec4(0.22f,0.10f,0.10f,1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.40f,0.08f,0.08f,1.0f));
+            if (ImGui::Button("Rejeitar", ImVec2(btn_w, 0))) set_state(S_BAN_WARN);
+            ImGui::PopStyleColor(2);
+        }
+        break;
+
+    // ---- ban warning -----------------------------------------------------
+    case S_BAN_WARN:
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.30f, 0.30f, 1.0f));
+        ImGui::TextWrapped("ATENCAO: Risco de ban!");
+        ImGui::PopStyleColor();
+        ImGui::Spacing();
+        ImGui::TextWrapped(
+            "O driver de kernel continua carregado. Se voce abrir outros "
+            "jogos com anti-cheat ativo (EAC, BattlEye, Vanguard, etc.) "
+            "voce pode ser banido permanentemente.");
+        ImGui::Spacing();
+        ImGui::TextWrapped("Para remover o driver com seguranca, reinicie o PC.");
+        ImGui::Spacing(); ImGui::Separator(); ImGui::Spacing();
+        if (ImGui::Button("Entendido, fechar", ImVec2(-1, 0))) PostQuitMessage(0);
+        break;
+
+    // ---- reboot warning (countdown) --------------------------------------
+    case S_REBOOT_WARN: {
+        uint64_t elapsed   = (now_ms() - g_reboot_start_ms) / 1000;
+        int      remaining = REBOOT_SECS - (int)elapsed;
+        if (remaining < 0) remaining = 0;
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.30f, 0.30f, 1.0f));
+        ImGui::TextWrapped("Limpando kernel%s", animated_dots());
+        ImGui::PopStyleColor();
+        ImGui::Spacing();
+        ImGui::TextWrapped("O computador sera reiniciado para remover o driver com seguranca.");
+        ImGui::Spacing(); ImGui::Separator(); ImGui::Spacing();
+        ImGui::TextColored(ImVec4(1.0f, 0.60f, 0.10f, 1.0f),
+            "Reiniciando em %d segundo%s...", remaining, remaining == 1 ? "" : "s");
+        ImGui::Spacing();
+        if (ImGui::Button("Reiniciar agora", ImVec2(-1, 0))) {
+            enable_shutdown_privilege();
+            ExitWindowsEx(EWX_REBOOT | EWX_FORCE,
+                SHTDN_REASON_MAJOR_OTHER | SHTDN_REASON_FLAG_PLANNED);
+        }
+        break;
+    }
+
+    default: break;
+    }
+
+    ImGui::PopStyleVar(); // fade alpha
+    ImGui::End();
+}
+
+// ---------------------------------------------------------------------------
+// State machine tick
+// ---------------------------------------------------------------------------
+static void state_tick() {
+    const uint64_t ms      = now_ms();
+    const uint64_t elapsed = ms - g_state_enter_ms;
+
+    if (g_discord_handle &&
+        WaitForSingleObject(g_discord_handle, 0) == WAIT_OBJECT_0) {
+        log_driver_identity("[LIFECYCLE] elevated Discord process exited");
+        if (g_overlay_proc &&
+            WaitForSingleObject(g_overlay_proc, 0) == WAIT_TIMEOUT)
+            TerminateProcess(g_overlay_proc, ERROR_PROCESS_ABORTED);
+        PostQuitMessage(0);
+        return;
+    }
+
+    switch (g_state) {
+
+    case S_STARTUP_CHECK:
+        if (!g_startup_done) break;
+        // only proceed when admin panel explicitly reports "online"
+        if (strcmp(g_startup_status, "online") != 0) {
+            const char *title =
+                strcmp(g_startup_status, "maintenance") == 0 ? "Em Manutencao" :
+                strcmp(g_startup_status, "offline")     == 0 ? "Cheat Offline"  :
+                g_startup_status[0]                          ? "Servico Indisponivel" :
+                                                               "Sem Conexao";
+            set_error(title, g_startup_status[0] ? g_startup_status : "offline",
+                g_startup_status_msg[0] ? g_startup_status_msg
+                    : "O painel de administracao nao esta online.",
+                "Fique atento ao nosso Discord para atualizacoes.");
+            set_state(S_ERROR);
+            break;
+        }
+        // update available?
+        if (g_update_needed && g_update_url_w[0]) {
+            set_state(S_UPDATING);
+            CloseHandle(CreateThread(nullptr, 0, update_thread, nullptr, 0, nullptr));
+            break;
+        }
+        // proceed to login
+        if (g_have_saved_creds) start_login();
+        else                    set_state(S_LOGIN);
+        break;
+
+    case S_CONNECTED:
+        break; // user must press INICIAR to transition to S_INIT
+
+    case S_LAUNCH_STATUS:
+        if (!g_launch_status_done) break;
+        if (strcmp(g_launch_status, "online") != 0) {
+            const char *title =
+                strcmp(g_launch_status, "maintenance") == 0 ? "Em Manutencao" :
+                strcmp(g_launch_status, "offline") == 0 ? "Cheat Offline" :
+                "Servico Indisponivel";
+            set_error(title,
+                g_launch_status[0] ? g_launch_status : "unavailable",
+                g_launch_status_msg[0] ? g_launch_status_msg :
+                    "O painel nao confirmou que o servico esta online.",
+                "Tente novamente quando o status estiver online.");
+            set_state(S_ERROR);
+            break;
+        }
+        set_state(S_INIT);
+        break;
+
+    case S_UPDATING:
+        if (!g_update_done) break;
+        if (!g_update_err[0]) {
+            // batch launched — quit so we get replaced
+            PostQuitMessage(0);
+        }
+        // on error: fall through to login after a moment
+        if (elapsed > 3000) {
+            if (g_have_saved_creds) start_login();
+            else                    set_state(S_LOGIN);
+        }
+        break;
+
+    case S_LOGIN:
+    case S_REGISTER:
+        break;
+
+    case S_VALIDATING:
+        if (!g_val_done) break;
+        if (!g_val_ok) {
+            strcpy_s(g_auth_err, g_val_err);
+            // go back to whichever form was active before
+            set_state(g_is_registering ? S_REGISTER : S_LOGIN);
+        } else {
+            set_state(S_CONNECTED);
+        }
+        break;
+
+    case S_INIT: {
+        DWORD pid = find_process(GAME_EXE);
+        g_driver_preloaded = driver_version_matches();
+        if (pid) {
+            if (g_driver_preloaded) {
+                g_game_pid    = pid;
+                g_game_handle = OpenProcess(SYNCHRONIZE, FALSE, pid);
+                set_state(S_LAUNCHING);
+            } else {
+                log_driver_identity("[DRIVER] refused service start: %ls is already running",
+                    GAME_EXE);
+                set_state(S_GAME_RUNNING);
+            }
+        } else {
+            g_load_lines.clear();
+            g_load_lines.push_back("Validating the signed nvvhci driver...");
+            g_driver_start_requested = false;
+            g_driver_service_error = ERROR_SUCCESS;
+            g_next_driver_probe_ms = ms;
+            g_load_progress = 0.0f;
+            set_state(S_LOAD_DRIVER);
+        }
+        break;
+    }
+
+    case S_GAME_RUNNING:
+        break;
+
+    case S_LOAD_DRIVER: {
+        g_load_progress = (float)elapsed / (float)LOAD_TIMEOUT_MS;
+        if (g_load_progress > 1.0f) g_load_progress = 1.0f;
+
+        if (find_process(GAME_EXE)) {
+            log_driver_identity("[DRIVER] stopped startup flow because %ls appeared before validation",
+                GAME_EXE);
+            set_state(S_GAME_RUNNING);
+            break;
+        }
+
+        if (!g_driver_start_requested && elapsed >= 500) {
+            g_driver_start_requested = true;
+            g_load_lines.push_back("Installing and starting the signed nvvhci service...");
+            if (!request_signed_driver_start(&g_driver_service_error)) {
+                set_driver_identity_error(g_driver_service_error);
+                set_state(S_ERROR);
+                break;
+            }
+            // Install/start can take longer than the probe budget; restart the
+            // clock so the ±10 s window applies to the device probe only.
+            g_state_enter_ms = ms;
+            g_next_driver_probe_ms = ms;
+        }
+
+        if (g_driver_start_requested && ms >= g_next_driver_probe_ms) {
+            g_next_driver_probe_ms = ms + 500;
+            if (driver_version_matches()) {
+                g_driver_preloaded = true;
+                g_load_lines.push_back("Signed driver build validated.");
+                log_driver_identity("[DRIVER] signed service build=%u active",
+                    (unsigned)KDRV_BUILD_ID);
+                set_state(S_WAIT_GAME);
+                break;
+            }
+        }
+        if (elapsed >= LOAD_TIMEOUT_MS) {
+            set_driver_identity_error(g_driver_service_error == ERROR_SUCCESS
+                ? ERROR_TIMEOUT : g_driver_service_error);
+            set_state(S_ERROR);
+        }
+        break;
+    }
+
+    case S_ERROR:
+        break;
+
+    case S_WAIT_GAME:
+        if (ms < g_next_check_ms) break;
+        g_next_check_ms = ms + 1000;
+        {
+            DWORD pid = find_process(GAME_EXE);
+            if (pid) {
+                g_game_pid    = pid;
+                g_game_handle = OpenProcess(SYNCHRONIZE, FALSE, pid);
+                set_state(S_LAUNCHING);
+            }
+        }
+        break;
+
+    case S_LAUNCHING:
+        if (elapsed < 3000) break;
+        if (!launch_overlay()) {
+            char code[32]; sprintf_s(code, "0x%08lX", GetLastError());
+            set_error("Erro ao iniciar overlay", code,
+                "Nao foi possivel iniciar brasamain.exe.",
+                "Driver carregado mas overlay nao encontrado.");
+            set_state(S_ERROR); break;
+        }
+        SetWindowLongW(g_hwnd, GWL_EXSTYLE,
+            (GetWindowLongW(g_hwnd, GWL_EXSTYLE) & ~WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW);
+        ShowWindow(g_hwnd, SW_HIDE);
+        set_state(S_RUNNING);
+        break;
+
+    case S_RUNNING:
+        if (ms < g_next_check_ms) break;
+        g_next_check_ms = ms + 500;
+        {
+            bool game_dead    = g_game_handle  &&
+                WaitForSingleObject(g_game_handle,  0) == WAIT_OBJECT_0;
+            bool overlay_dead = g_overlay_proc &&
+                WaitForSingleObject(g_overlay_proc, 0) == WAIT_OBJECT_0;
+            if (game_dead || overlay_dead) {
+                if (g_game_handle)  { CloseHandle(g_game_handle);  g_game_handle  = nullptr; }
+                if (g_overlay_proc) { CloseHandle(g_overlay_proc); g_overlay_proc = nullptr; }
+                SetWindowLongW(g_hwnd, GWL_EXSTYLE,
+                    (GetWindowLongW(g_hwnd, GWL_EXSTYLE) & ~WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW);
+                ShowWindow(g_hwnd, SW_SHOW);
+                SetForegroundWindow(g_hwnd);
+#if defined(BRASA_DIAGNOSTIC_LOADER)
+                PostQuitMessage(0);
+#else
+                set_state(S_ASK_REBOOT);
+#endif
+            }
+        }
+        break;
+
+    case S_REBOOT_WARN:
+#if defined(BRASA_DIAGNOSTIC_LOADER)
+        PostQuitMessage(0);
+#else
+        if ((now_ms() - g_reboot_start_ms) / 1000 >= (uint64_t)REBOOT_SECS) {
+            enable_shutdown_privilege();
+            ExitWindowsEx(EWX_REBOOT | EWX_FORCE,
+                SHTDN_REASON_MAJOR_OTHER | SHTDN_REASON_FLAG_PLANNED);
+        }
+#endif
+        break;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// D3D11
+// ---------------------------------------------------------------------------
+static bool init_d3d() {
+    DXGI_SWAP_CHAIN_DESC scd{};
+    scd.BufferDesc.Width  = LOADER_W;
+    scd.BufferDesc.Height = LOADER_H;
+    scd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    scd.SampleDesc.Count  = 1;
+    scd.BufferUsage       = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    scd.BufferCount       = 2;
+    scd.OutputWindow      = g_hwnd;
+    scd.Windowed          = TRUE;
+    scd.SwapEffect        = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_0 };
+    D3D_FEATURE_LEVEL fl;
+    return SUCCEEDED(D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE,
+        nullptr, 0, levels, 1, D3D11_SDK_VERSION, &scd,
+        &g_swapchain, &g_device, &fl, &g_ctx));
+}
+
+static bool init_rtv() {
+    ID3D11Texture2D *back = nullptr;
+    if (FAILED(g_swapchain->GetBuffer(0, IID_PPV_ARGS(&back)))) return false;
+    bool ok = SUCCEEDED(g_device->CreateRenderTargetView(back, nullptr, &g_rtv));
+    back->Release();
+    return ok;
+}
+
+static LRESULT CALLBACK wnd_proc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
+    if (ImGui_ImplWin32_WndProcHandler(hw, msg, wp, lp)) return 1;
+    switch (msg) {
+    case WM_DESTROY:
+        PostQuitMessage(0); return 0;
+    case WM_SIZE:
+        if (g_swapchain && wp != SIZE_MINIMIZED) {
+            safe_release(g_rtv);
+            g_swapchain->ResizeBuffers(0, LOWORD(lp), HIWORD(lp),
+                DXGI_FORMAT_UNKNOWN, 0);
+            init_rtv();
+        }
+        return 0;
+    case WM_NCHITTEST: {
+        POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
+        ScreenToClient(hw, &pt);
+        // exclude close button area (top-right 36px) from drag zone
+        if (pt.y >= 0 && pt.y < DRAG_H && pt.x < LOADER_W - 36) return HTCAPTION;
+        return HTCLIENT;
+    }
+    case WM_GETMINMAXINFO: {
+        MINMAXINFO *m = (MINMAXINFO*)lp;
+        m->ptMinTrackSize = { LOADER_W, LOADER_H };
+        m->ptMaxTrackSize = { LOADER_W, LOADER_H };
+        return 0;
+    }
+    case WM_USER + 2: {
+        // avatar PNG bytes from validate thread
+        auto *heap = reinterpret_cast<std::vector<BYTE>*>(lp);
+        if (heap) {
+            safe_release(g_avatar_srv);
+            g_avatar_srv = wic_to_srv(*heap, g_avatar_w, g_avatar_h);
+            delete heap;
+        }
+        return 0;
+    }
+    }
+    return DefWindowProcW(hw, msg, wp, lp);
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
+    if (!process_is_elevated(GetCurrentProcessId())) {
+        MessageBoxW(nullptr, L"Run this loader as Administrator.",
+            L"Brasa Cheats | RobRun", MB_OK | MB_ICONERROR);
+        return 1;
+    }
+
+    bool discord_running = false;
+    if (!find_elevated_discord(&g_discord_pid, &discord_running)) {
+        MessageBoxW(nullptr,
+            discord_running
+                ? L"Discord is open, but not as Administrator.\n"
+                  L"Close it, reopen it as Administrator, and try again."
+                : L"Discord must be running as Administrator.\n"
+                  L"Start Discord as Administrator and try again.",
+            L"Brasa Cheats | RobRun", MB_OK | MB_ICONWARNING);
+        return 1;
+    }
+    g_discord_handle = OpenProcess(SYNCHRONIZE, FALSE, g_discord_pid);
+    if (!g_discord_handle) {
+        MessageBoxW(nullptr,
+            L"Could not monitor the elevated Discord process.\n"
+            L"Reopen Discord as Administrator and try again.",
+            L"Brasa Cheats | RobRun", MB_OK | MB_ICONWARNING);
+        return 1;
+    }
+
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+
+    if (!prepare_runtime_payloads()) {
+        const DWORD code = GetLastError();
+        wchar_t message[256] = {};
+        swprintf_s(message, _countof(message),
+                   L"Nao foi possivel preparar os arquivos em %%TEMP%%. Codigo: 0x%08lX",
+                   code);
+        cleanup_temp_payloads(false);
+        MessageBoxW(nullptr, message, L"Brasa Cheats | RobRun", MB_OK | MB_ICONERROR);
+        CloseHandle(g_discord_handle);
+        g_discord_handle = nullptr;
+        CoUninitialize();
+        return 1;
+    }
+
+    init_driver_identity_log();
+    log_driver_identity("[STARTUP] elevated Discord pid=%lu; expected signed driver build=%u",
+        (unsigned long)g_discord_pid, (unsigned)KDRV_BUILD_ID);
+    g_driver_preloaded = driver_version_matches();
+
+    // try to load saved credentials (don't start login yet — wait for startup check)
+    g_have_saved_creds = load_saved_creds(g_login_discord, sizeof(g_login_discord),
+                                          g_login_pass, sizeof(g_login_pass));
+
+    WNDCLASSEXW wc{}; wc.cbSize = sizeof(wc);
+    wc.style = CS_CLASSDC; wc.lpfnWndProc = wnd_proc;
+    wc.hInstance = hInst; wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.lpszClassName = L"BrasaCheatsLoader";
+    RegisterClassExW(&wc);
+
+    const int cx = (GetSystemMetrics(SM_CXSCREEN) - LOADER_W) / 2;
+    const int cy = (GetSystemMetrics(SM_CYSCREEN) - LOADER_H) / 2;
+#if defined(BRASA_DIAGNOSTIC_LOADER)
+    const wchar_t *window_title = L"Brasa Cheats - Reader Diagnostic";
+#else
+    const wchar_t *window_title = L"Brasa Cheats";
+#endif
+    g_hwnd = CreateWindowExW(WS_EX_APPWINDOW, L"BrasaCheatsLoader", window_title,
+        WS_POPUP, cx, cy, LOADER_W, LOADER_H,
+        nullptr, nullptr, hInst, nullptr);
+    if (!g_hwnd) {
+        cleanup_temp_payloads(false);
+        CloseHandle(g_discord_handle);
+        g_discord_handle = nullptr;
+        CoUninitialize();
+        return 1;
+    }
+
+    if (!init_d3d() || !init_rtv()) {
+        DestroyWindow(g_hwnd);
+        g_hwnd = nullptr;
+        cleanup_temp_payloads(false);
+        CloseHandle(g_discord_handle);
+        g_discord_handle = nullptr;
+        CoUninitialize();
+        return 1;
+    }
+
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    ImGuiIO &io = ImGui::GetIO(); io.IniFilename = nullptr;
+    ImGui_ImplWin32_Init(g_hwnd);
+    ImGui_ImplDX11_Init(g_device, g_ctx);
+    set_red_theme();
+    load_logo();
+
+    ShowWindow(g_hwnd, SW_SHOW);
+    UpdateWindow(g_hwnd);
+
+    // launch startup check thread (checks server status + version before login)
+    CloseHandle(CreateThread(nullptr, 0, startup_check_thread, nullptr, 0, nullptr));
+
+    static const float CLEAR[4] = { 0.055f, 0.055f, 0.065f, 1.0f };
+    MSG msg{};
+    while (true) {
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) goto cleanup;
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        state_tick();
+
+        if (!IsIconic(g_hwnd) && IsWindowVisible(g_hwnd)) {
+            ImGui_ImplDX11_NewFrame();
+            ImGui_ImplWin32_NewFrame();
+            ImGui::NewFrame();
+            render_frame();
+            ImGui::Render();
+            g_ctx->OMSetRenderTargets(1, &g_rtv, nullptr);
+            g_ctx->ClearRenderTargetView(g_rtv, CLEAR);
+            ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+            g_swapchain->Present(1, 0);
+        } else {
+            Sleep(50);
+        }
+    }
+
+cleanup:
+    {
+        const bool overlay_still_running = g_overlay_proc &&
+            WaitForSingleObject(g_overlay_proc, 0) == WAIT_TIMEOUT;
+        if (g_overlay_proc)  CloseHandle(g_overlay_proc);
+        if (g_game_handle)   CloseHandle(g_game_handle);
+        if (g_discord_handle) CloseHandle(g_discord_handle);
+        cleanup_temp_payloads(overlay_still_running);
+    }
+    safe_release(g_avatar_srv);
+    safe_release(g_logo_srv);
+    ImGui_ImplDX11_Shutdown();
+    ImGui_ImplWin32_Shutdown();
+    ImGui::DestroyContext();
+    safe_release(g_rtv);
+    safe_release(g_swapchain);
+    safe_release(g_ctx);
+    safe_release(g_device);
+    CoUninitialize();
+    return 0;
+}
