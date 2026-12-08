@@ -22,7 +22,7 @@ Private source and build repository for the Stage 21 external overlay and its Wi
 - `drivers/kdrv4-mouclass/` and `driver/`: current MouClass driver source plus related base-driver source/project.
 - `shared/`: driver/user-mode packet definitions and build identity.
 - `tools/loader/` and `Assinatura Drivers/`: signed `.sys` artifacts and public certificate files. No exportable signing keys or passwords are committed.
-- `artifacts/`: packaged binaries; build from source for fresh local outputs.
+- `artifacts/`: packaged binaries, including a version-marked `BrasaCheats_Loader_v<version>.exe` for site uploads; build from source for fresh local outputs.
 
 ## Runtime architecture
 

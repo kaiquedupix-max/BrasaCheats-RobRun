@@ -45,6 +45,8 @@ if not exist "%ROOT%\artifacts" mkdir "%ROOT%\artifacts"
 copy /y "%ROOT%\loader\BrasaCheats_Loader.exe" "%ROOT%\artifacts\BrasaCheats_Loader.exe" >> "%LOG%"
 copy /y "%ROOT%\loader\brasamain.exe" "%ROOT%\artifacts\brasamain.exe" >> "%LOG%"
 copy /y "%STAGE21%" "%ROOT%\artifacts\BrasaCheats_RobRun_Stage21_loader.exe" >> "%LOG%"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\tools\package_versioned_loader.ps1" -LoaderPath "%ROOT%\loader\BrasaCheats_Loader.exe" -SourcePath "%ROOT%\loader\loader.cpp" -ArtifactsPath "%ROOT%\artifacts" >> "%LOG%" 2>&1
+if errorlevel 1 goto :fail
 echo [+] Build complete. Outputs are in loader\, recon\stage21\, and artifacts\.
 echo [+] Build complete.>> "%LOG%"
 exit /b 0

@@ -25,6 +25,7 @@ Primary outputs:
 - `recon/stage21/BrasaCheats_RobRun_Stage21_loader.exe`
 - `loader/brasamain.exe`
 - `loader/BrasaCheats_Loader.exe`
+- `artifacts/BrasaCheats_Loader_v<version>.exe` (version-marker-checked loader package for site uploads)
 - matching copies under `artifacts/`
 - `build_logs/build_loader.log` and `build_logs/embedded_resources.log`
 

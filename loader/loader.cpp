@@ -83,7 +83,7 @@ static_assert(sizeof(RTCIO_VERSION_INFO) == 73, "RtcIo version struct drift");
 #define API_PATH_REGISTER L"/api/register"
 #define API_PATH_STATUS   L"/api/loader/status"
 #define API_PATH_VERSION  L"/api/version"
-#define LOADER_VERSION    "1.0.30"
+#define LOADER_VERSION    "1.0.31"
 #define LOADER_VERSION_MARKER "BRASA_LOADER_VERSION=" LOADER_VERSION
 static const char kLoaderVersionMarker[] = LOADER_VERSION_MARKER;
 
@@ -1727,9 +1727,9 @@ static DWORD WINAPI update_thread(LPVOID) {
         log_driver_identity(
             "[UPDATE] rejected package: advertised_version=%s embedded_version_mismatch",
             g_update_version);
-        if (!write_update_attempt_marker(g_update_version))
-            log_driver_identity(
-                "[UPDATE] could not persist stale-package retry marker");
+        // No handoff or restart happens on this failure. Leave the marker
+        // untouched so a corrected package can be retried immediately, even
+        // when the site keeps the same advertised version.
         g_update_done = true;
         return 0;
     }
