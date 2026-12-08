@@ -11,6 +11,7 @@
 #include <tlhelp32.h>
 #include <winsvc.h>
 #include <stdarg.h>
+#include <stdlib.h>
 #include <wincodec.h>
 #include <winhttp.h>
 #include <d3d11.h>
@@ -54,6 +55,26 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM,
 #define LOAD_TIMEOUT_MS  10000u
 #define REBOOT_SECS      10
 
+// ---- RtcIo ABI mirror -----------------------------------------------------
+// The nvvhci image embedded in resource 110 is the RtcIo build: it exposes
+// \\.\RtcIo and the RTCIO_IOCTL set, not the old Kdrv4Mc one. rtcio/rtcio_abi.h
+// is kernel-only (#include <ntifs.h>), so the two values the loader needs are
+// mirrored here. Keep them in sync with that header.
+#define RTCIO_DEVICE_NAME L"\\\\.\\RtcIo"
+#define RTCIO_IOCTL(Function) \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, (Function), METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_RTCIO_GET_VERSION RTCIO_IOCTL(0x845)
+#define RTCIO_BUILD_ID 4082u
+#pragma pack(push, 1)
+typedef struct _RTCIO_VERSION_INFO {
+    ULONG struct_size;
+    ULONG build_id;
+    CHAR text_sha256[65];
+} RTCIO_VERSION_INFO;
+#pragma pack(pop)
+static_assert(sizeof(RTCIO_VERSION_INFO) == 73, "RtcIo version struct drift");
+#define WM_APP_DRIVER_LOG (WM_APP + 0x41)
+
 // Backend — HTTPS via nginx on port 443
 #define API_HOST          L"guerrafriarust.com.br"
 #define API_PORT          443
@@ -62,7 +83,9 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM,
 #define API_PATH_REGISTER L"/api/register"
 #define API_PATH_STATUS   L"/api/loader/status"
 #define API_PATH_VERSION  L"/api/version"
-#define LOADER_VERSION    "1.0.3"
+#define LOADER_VERSION    "1.0.30"
+#define LOADER_VERSION_MARKER "BRASA_LOADER_VERSION=" LOADER_VERSION
+static const char kLoaderVersionMarker[] = LOADER_VERSION_MARKER;
 
 static const char *DISCORD_URL = "discord.gg/brasacheats";
 
@@ -116,7 +139,7 @@ static char          g_launch_status_msg[256] = {};
 // auto-update
 static volatile bool g_update_needed  = false;
 static char          g_update_version[32]  = {};
-static wchar_t       g_update_url_w[512]   = {};
+static wchar_t       g_update_url_w[2048]  = {};
 static volatile bool g_update_done   = false;
 static char          g_update_err[256]     = {};
 static char          g_update_notice[160]  = {};
@@ -128,15 +151,22 @@ static wchar_t g_driver_log_path[MAX_PATH] = {};
 // driver loading
 static bool    g_driver_preloaded       = false;
 static bool    g_driver_start_requested = false;
+static bool    g_driver_start_blocked = false;
+static bool    g_driver_ready = false;
+static bool    g_driver_error_reported = false;
+static volatile LONG g_driver_start_result = 0;
+static HANDLE  g_driver_start_thread = nullptr;
 static DWORD   g_driver_service_error   = ERROR_SUCCESS;
 static uint64_t g_next_driver_probe_ms  = 0;
 static float   g_load_progress     = 0.0f;
+static int     g_load_phase = 0;
 static std::vector<std::string> g_load_lines;
 static KDRV_VERSION_INFO g_last_driver_version = {};
 static DWORD   g_last_driver_version_error = 0;
 static DWORD   g_last_driver_version_bytes = 0;
 static bool    g_last_driver_version_responded = false;
 static bool    g_last_driver_device_opened = false;
+static bool    g_last_driver_abi_rtcio = false;
 
 // auth — login form
 static char g_login_discord[64] = {};
@@ -193,6 +223,16 @@ static uint64_t now_ms() { return GetTickCount64(); }
 template<class T> static void safe_release(T *&p) { if (p) { p->Release(); p = nullptr; } }
 static void set_state(State s) { g_state = s; g_state_enter_ms = now_ms(); }
 
+static void post_driver_log(const char *line) {
+    if (!g_hwnd || !line || !line[0]) return;
+    const size_t length = strlen(line);
+    char *copy = (char *)malloc(length + 1);
+    if (!copy) return;
+    memcpy(copy, line, length + 1);
+    if (!PostMessageW(g_hwnd, WM_APP_DRIVER_LOG, 0, (LPARAM)copy))
+        free(copy);
+}
+
 static bool parse_version_triplet(const std::string &text, unsigned int parts[3]) {
     size_t pos=0;
     for(int i=0;i<3;i++) {
@@ -222,6 +262,10 @@ static bool version_is_newer(const std::string &candidate, const char *current) 
     return false;
 }
 
+// How long a recorded update attempt blocks a retry. Short enough that a
+// broken download does not strand the user, long enough to stop a restart loop.
+static const ULONGLONG kUpdateMarkerMaxAgeMs = 5ull * 60ull * 1000ull;
+
 static bool update_attempt_marker_path(wchar_t out[MAX_PATH]) {
     wchar_t temp[MAX_PATH] = {};
     const DWORD length = GetTempPathW(_countof(temp), temp);
@@ -233,6 +277,28 @@ static bool update_attempt_marker_path(wchar_t out[MAX_PATH]) {
 static bool read_update_attempt_marker(char out[32]) {
     wchar_t path[MAX_PATH] = {};
     if (!update_attempt_marker_path(path)) return false;
+
+    // The marker only guards against a tight retry loop. If it is older than a
+    // few minutes the previous attempt is dead (failed move, crash, reboot) and
+    // blocking updates forever would strand the user on a stale loader.
+    WIN32_FILE_ATTRIBUTE_DATA attributes = {};
+    if (GetFileAttributesExW(path, GetFileExInfoStandard, &attributes)) {
+        FILETIME now_file = {};
+        GetSystemTimeAsFileTime(&now_file);
+        ULARGE_INTEGER now = {};
+        now.LowPart = now_file.dwLowDateTime;
+        now.HighPart = now_file.dwHighDateTime;
+        ULARGE_INTEGER written = {};
+        written.LowPart = attributes.ftLastWriteTime.dwLowDateTime;
+        written.HighPart = attributes.ftLastWriteTime.dwHighDateTime;
+        const ULONGLONG age_ms = now.QuadPart > written.QuadPart
+            ? (now.QuadPart - written.QuadPart) / 10000ull : 0ull;
+        if (age_ms > kUpdateMarkerMaxAgeMs) {
+            DeleteFileW(path);
+            return false;
+        }
+    }
+
     HANDLE file = CreateFileW(path, GENERIC_READ,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -332,28 +398,61 @@ static bool query_driver_version(KDRV_VERSION_INFO *version,
     DWORD *errorOut, DWORD *bytesOut) {
     if (!version) return false;
     g_last_driver_device_opened = false;
+    g_last_driver_abi_rtcio = false;
     ZeroMemory(version, sizeof(*version));
     version->struct_size = sizeof(*version);
     if (errorOut) *errorOut = ERROR_SUCCESS;
     if (bytesOut) *bytesOut = 0;
-    HANDLE device = CreateFileW(DEVICE_NAME, GENERIC_READ | GENERIC_WRITE,
-        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (device == INVALID_HANDLE_VALUE) {
-        if (errorOut) *errorOut = GetLastError();
-        return false;
+
+    // Probe order matters: the image embedded in resource 110 is the RtcIo
+    // build, so try that ABI first and only fall back to the legacy Kdrv4Mc
+    // one. Both drivers answer with the same 73-byte version layout.
+    struct Probe { const wchar_t *path; DWORD ioctl; bool rtcio; };
+    static const Probe probes[] = {
+        { RTCIO_DEVICE_NAME, IOCTL_RTCIO_GET_VERSION, true },
+        { DEVICE_NAME,       IOCTL_KDRV_GET_VERSION,  false },
+    };
+
+    DWORD last_error = ERROR_FILE_NOT_FOUND;
+    DWORD last_bytes = 0;
+    for (const Probe &probe : probes) {
+        HANDLE device = CreateFileW(probe.path, GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (device == INVALID_HANDLE_VALUE) {
+            last_error = GetLastError();
+            continue;
+        }
+        g_last_driver_device_opened = true;
+
+        RTCIO_VERSION_INFO raw = {};
+        raw.struct_size = sizeof(raw);
+        DWORD returned = 0;
+        const BOOL ok = DeviceIoControl(device, probe.ioctl,
+            &raw, sizeof(raw), &raw, sizeof(raw), &returned, nullptr);
+        const DWORD error = ok ? ERROR_SUCCESS : GetLastError();
+        CloseHandle(device);
+
+        last_error = error;
+        last_bytes = returned;
+        if (!ok || returned != sizeof(raw) || raw.struct_size != sizeof(raw))
+            continue;
+
+        version->struct_size = raw.struct_size;
+        version->build_id = raw.build_id;
+        static_assert(sizeof(version->text_sha256) == sizeof(raw.text_sha256),
+            "version text hash size drift");
+        memcpy(version->text_sha256, raw.text_sha256, sizeof(raw.text_sha256));
+        version->text_sha256[sizeof(version->text_sha256) - 1] = '\0';
+        g_last_driver_abi_rtcio = probe.rtcio;
+        if (errorOut) *errorOut = ERROR_SUCCESS;
+        if (bytesOut) *bytesOut = returned;
+        return true;
     }
-    g_last_driver_device_opened = true;
-    DWORD returned = 0;
-    const BOOL ok = DeviceIoControl(device, IOCTL_KDRV_GET_VERSION,
-        version, sizeof(*version), version, sizeof(*version), &returned, nullptr);
-    const DWORD error = ok ? ERROR_SUCCESS : GetLastError();
-    CloseHandle(device);
-    if (bytesOut) *bytesOut = returned;
-    if (errorOut) *errorOut = error;
-    version->text_sha256[sizeof(version->text_sha256) - 1] = '\0';
-    return ok && returned == sizeof(*version) &&
-        version->struct_size == sizeof(*version);
+
+    if (bytesOut) *bytesOut = last_bytes;
+    if (errorOut) *errorOut = last_error;
+    return false;
 }
 
 static bool driver_version_matches(void) {
@@ -365,21 +464,23 @@ static bool driver_version_matches(void) {
     g_last_driver_version_bytes = returned;
     g_last_driver_version_responded = responded;
     if (!responded) {
-        log_driver_identity("[DRIVER] GET_VERSION failed expected_build=%u actual_build=unavailable win32=%lu bytes=%lu",
+        log_driver_identity("[DRIVER] GET_VERSION failed expected_build=%u actual_build=unavailable win32=%lu bytes=%lu paths=RtcIo,Kdrv4Mc",
             (unsigned)KDRV_BUILD_ID, error, returned);
         return false;
     }
-    const bool matches = version.build_id == KDRV_BUILD_ID;
-    log_driver_identity("[DRIVER] GET_VERSION expected_build=%u actual_build=%u text_sha256=%s match=%s",
-        (unsigned)KDRV_BUILD_ID, version.build_id, version.text_sha256,
-        matches ? "yes" : "no");
+    const unsigned expected = g_last_driver_abi_rtcio
+        ? (unsigned)RTCIO_BUILD_ID : (unsigned)KDRV_BUILD_ID;
+    const bool matches = version.build_id == expected;
+    log_driver_identity("[DRIVER] GET_VERSION abi=%s expected_build=%u actual_build=%u text_sha256=%s match=%s",
+        g_last_driver_abi_rtcio ? "rtcio" : "kdrv4mc", expected,
+        version.build_id, version.text_sha256, matches ? "yes" : "no");
     return matches;
 }
 
 // ---------------------------------------------------------------------------
 // Signed driver install + service lifecycle.
-// Same model as the CrossFire loader: the signed build-4079 nvvhci.sys is
-// embedded (resource 110) and installed as the demand-start nvvhci service.
+// The signed RtcIo build-4082 nvvhci.sys is embedded (resource 110) and
+// installed as the demand-start nvvhci service.
 // The loader no longer depends on a driver somebody else already installed.
 // ---------------------------------------------------------------------------
 enum StopResult { STOP_OK, STOP_FAILED, STOP_NOT_ATTEMPTED };
@@ -476,6 +577,7 @@ static LONG verify_driver_signature(const wchar_t *path) {
 // Replace the on-disk driver atomically, but only with a complete embedded
 // payload. A failed write leaves the current driver file untouched.
 static bool install_or_update_signed_driver(void) {
+    post_driver_log("Preparing driver package...");
     wchar_t sys_path[MAX_PATH] = {};
     const UINT sys_len = GetSystemDirectoryW(sys_path, _countof(sys_path));
     if (!sys_len || sys_len >= _countof(sys_path) ||
@@ -537,16 +639,39 @@ static bool install_or_update_signed_driver(void) {
     }
 
     {
+        post_driver_log("Installing certificate chain...");
+        if (!trust_install()) {
+            const DWORD trust_error = GetLastError();
+            log_driver_identity("[DRIVER] trust_install failed before driver install win32=%lu",
+                trust_error);
+            DeleteFileW(temp_path);
+            SetLastError(trust_error ? trust_error : ERROR_ACCESS_DENIED);
+            return false;
+        }
+        if (!trust_install_chain_from_image(temp_path)) {
+            const DWORD trust_error = GetLastError();
+            log_driver_identity("[DRIVER] embedded certificate chain install failed win32=%lu",
+                trust_error);
+            DeleteFileW(temp_path);
+            SetLastError(trust_error ? trust_error : ERROR_INVALID_DATA);
+            return false;
+        }
+
+        post_driver_log("Verifying signed driver...");
         char verify_msg[256] = {};
         if (trust_verify(temp_path, verify_msg, sizeof(verify_msg))) {
             log_driver_identity("[DRIVER] trust_verify OK for staged driver");
         } else {
             log_driver_identity(
-                "[DRIVER] trust_verify: %s; proceeding - Windows kernel enforces its own policy",
+                "[DRIVER] trust_verify failed: %s",
                 verify_msg[0] ? verify_msg : "unknown");
+            DeleteFileW(temp_path);
+            SetLastError(TRUST_E_SUBJECT_NOT_TRUSTED);
+            return false;
         }
     }
 
+    post_driver_log("Installing signed driver...");
     if (!MoveFileExW(temp_path, sys_path,
             MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         error = GetLastError();
@@ -590,13 +715,64 @@ static bool install_or_update_signed_driver(void) {
     return true;
 }
 
+// ------------------------------------------------------- stale device alias
+// Stopping nvvhci leaves \DosDevices\RtcIo behind, still pointing at the dead
+// \Device\RtcIo. Every later StartService then fails with 183
+// (ERROR_ALREADY_EXISTS) until somebody deletes the orphan link by hand.
+static void clear_stale_device_symlink(void) {
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (!ntdll) return;
+
+    typedef LONG (NTAPI *PFN_NtOpenSymbolicLinkObject)(PHANDLE, ACCESS_MASK, PVOID);
+    typedef LONG (NTAPI *PFN_NtMakeTemporaryObject)(HANDLE);
+    typedef LONG (NTAPI *PFN_NtClose)(HANDLE);
+    const auto pOpen = (PFN_NtOpenSymbolicLinkObject)
+        GetProcAddress(ntdll, "NtOpenSymbolicLinkObject");
+    const auto pTemp = (PFN_NtMakeTemporaryObject)
+        GetProcAddress(ntdll, "NtMakeTemporaryObject");
+    const auto pClose = (PFN_NtClose)GetProcAddress(ntdll, "NtClose");
+    if (!pOpen || !pTemp || !pClose) return;
+
+    struct LinkName { USHORT Length; USHORT MaximumLength; PWSTR Buffer; };
+    struct LinkAttributes {
+        ULONG Length; HANDLE RootDirectory; LinkName *ObjectName;
+        ULONG Attributes; PVOID SecurityDescriptor; PVOID SecurityQoS;
+    };
+
+    wchar_t name[] = L"\\DosDevices\\RtcIo";
+    LinkName link_name = {};
+    link_name.Length = (USHORT)(wcslen(name) * sizeof(wchar_t));
+    link_name.MaximumLength = (USHORT)(link_name.Length + sizeof(wchar_t));
+    link_name.Buffer = name;
+
+    LinkAttributes attributes = {};
+    attributes.Length = sizeof(attributes);
+    attributes.ObjectName = &link_name;
+    attributes.Attributes = 0x40; // OBJ_CASE_INSENSITIVE
+
+    HANDLE link = nullptr;
+    const LONG open_status = pOpen(&link, 0x00010000u /* DELETE */, &attributes);
+    if (open_status != 0) return; // absent or already cleaned: nothing to do
+
+    const LONG delete_status = pTemp(link);
+    pClose(link);
+    log_driver_identity(
+        "[DRIVER] stale \\DosDevices\\RtcIo alias removed status=0x%08lX",
+        (unsigned long)delete_status);
+}
+
 // Install (or repair) the signed nvvhci driver and start its service. A
 // responding stale build is stopped before the signed replacement is written;
 // unknown active providers are refused. Never touches the driver while the
 // game is running.
 static bool start_signed_driver(void) {
-    if (!trust_install())
-        log_driver_identity("[DRIVER] trust_install failed; proceeding anyway");
+    post_driver_log("Checking certificate chain...");
+    if (!trust_install()) {
+        const DWORD error = GetLastError();
+        log_driver_identity("[DRIVER] trust_install failed win32=%lu", error);
+        SetLastError(error ? error : ERROR_ACCESS_DENIED);
+        return false;
+    }
 
     if (find_process(GAME_EXE)) {
         log_driver_identity(
@@ -678,6 +854,8 @@ static bool start_signed_driver(void) {
             SetLastError(ERROR_BUSY);
             return false;
         }
+        post_driver_log("Starting driver service...");
+        clear_stale_device_symlink();
         if (!StartServiceW(service, 0, nullptr)) {
             const DWORD start_error = GetLastError();
             if (start_error != ERROR_SERVICE_ALREADY_RUNNING) {
@@ -777,6 +955,22 @@ static bool request_signed_driver_start(DWORD *error_out) {
     const bool ok = start_signed_driver();
     if (error_out) *error_out = ok ? ERROR_SUCCESS : GetLastError();
     return ok;
+}
+
+static DWORD WINAPI driver_start_worker(LPVOID) {
+    trust_set_stage_logger(post_driver_log);
+    post_driver_log("Initializing driver components...");
+
+    DWORD error = ERROR_SUCCESS;
+    const bool ok = request_signed_driver_start(&error);
+    if (!ok && error == ERROR_SUCCESS) error = GetLastError();
+
+    g_driver_service_error = error;
+    InterlockedExchange(&g_driver_start_result, ok ? 1 : -1);
+    post_driver_log(ok ? "Driver service started successfully"
+                       : "Driver startup reported an error");
+    trust_set_stage_logger(nullptr);
+    return 0;
 }
 
 static bool prepare_runtime_payloads() {
@@ -895,29 +1089,32 @@ static void set_driver_identity_error(DWORD serviceError) {
     char code[48] = {};
     char desc[256] = {};
     char solution[512] = {};
+    const unsigned expected_build = g_last_driver_abi_rtcio
+        ? (unsigned)RTCIO_BUILD_ID : (unsigned)KDRV_BUILD_ID;
+    const char *device_name = g_last_driver_abi_rtcio ? "RtcIo" : "Kdrv4Mc";
     if (g_last_driver_version_responded) {
         sprintf_s(code, "BUILD_ID_%08X", g_last_driver_version.build_id);
         sprintf_s(desc,
             "Signed driver identity mismatch: expected build %u, actual build %u; loaded .text SHA-256=%s; service error=%lu.",
-            (unsigned)KDRV_BUILD_ID, g_last_driver_version.build_id,
+            expected_build, g_last_driver_version.build_id,
             g_last_driver_version.text_sha256, serviceError);
         sprintf_s(solution,
-            "Registration is blocked. Inspect %ls and confirm the installed nvvhci service provides the expected Kdrv4Mc build.",
-            g_driver_log_path);
+            "Registration is blocked. Inspect %ls and confirm the nvvhci service exposes the expected %s build.",
+            g_driver_log_path, device_name);
         log_driver_identity("[DRIVER] identity mismatch expected_build=%u actual_build=%u text_sha256=%s service_error=%lu",
-            (unsigned)KDRV_BUILD_ID, g_last_driver_version.build_id,
+            expected_build, g_last_driver_version.build_id,
             g_last_driver_version.text_sha256, serviceError);
     } else {
         sprintf_s(code, "GET_VERSION_%08lX", g_last_driver_version_error);
         sprintf_s(desc,
-            "Signed driver unavailable: Kdrv4Mc did not answer GET_VERSION; expected build %u; Win32=%lu bytes=%lu; service error=%lu.",
-            (unsigned)KDRV_BUILD_ID, g_last_driver_version_error,
+            "Signed driver unavailable: neither RtcIo nor Kdrv4Mc answered GET_VERSION; expected build %u; Win32=%lu bytes=%lu; service error=%lu.",
+            expected_build, g_last_driver_version_error,
             g_last_driver_version_bytes, serviceError);
         sprintf_s(solution,
             "The loader could not install or start its embedded signed nvvhci driver. Inspect %ls; no unsigned driver is mapped.",
             g_driver_log_path);
         log_driver_identity("[DRIVER] unavailable expected_build=%u actual_build=unavailable get_version_win32=%lu bytes=%lu service_error=%lu",
-            (unsigned)KDRV_BUILD_ID, g_last_driver_version_error,
+            expected_build, g_last_driver_version_error,
             g_last_driver_version_bytes, serviceError);
     }
     set_error(g_last_driver_version_responded ? "Driver identity mismatch" :
@@ -998,18 +1195,110 @@ static void save_creds(const char *user, const char *pass) {
 // JSON helpers (no external lib)
 // ---------------------------------------------------------------------------
 static std::string jstr(const std::string &j, const char *k) {
-    std::string key = std::string("\"") + k + "\":\"";
-    auto p = j.find(key); if (p == std::string::npos) return {};
-    p += key.size(); auto e = j.find('"', p);
-    return e == std::string::npos ? std::string() : j.substr(p, e - p);
+    if (!k) return {};
+    const std::string key = std::string("\"") + k + "\"";
+    size_t p = j.find(key);
+    if (p == std::string::npos) return {};
+    p += key.size();
+    while (p < j.size() && (j[p] == ' ' || j[p] == '\t' ||
+        j[p] == '\r' || j[p] == '\n')) ++p;
+    if (p >= j.size() || j[p++] != ':') return {};
+    while (p < j.size() && (j[p] == ' ' || j[p] == '\t' ||
+        j[p] == '\r' || j[p] == '\n')) ++p;
+    if (p >= j.size() || j[p++] != '"') return {};
+
+    std::string out;
+    while (p < j.size()) {
+        const unsigned char c = (unsigned char)j[p++];
+        if (c == '"') return out;
+        if (c != '\\') {
+            out.push_back((char)c);
+            continue;
+        }
+        if (p >= j.size()) return {};
+        const char escape = j[p++];
+        switch (escape) {
+        case '"': out.push_back('"'); break;
+        case '\\': out.push_back('\\'); break;
+        case '/': out.push_back('/'); break;
+        case 'b': out.push_back('\b'); break;
+        case 'f': out.push_back('\f'); break;
+        case 'n': out.push_back('\n'); break;
+        case 'r': out.push_back('\r'); break;
+        case 't': out.push_back('\t'); break;
+        case 'u': {
+            if (p + 4 > j.size()) return {};
+            unsigned int codepoint = 0;
+            for (int i = 0; i < 4; ++i) {
+                const char h = j[p++];
+                codepoint <<= 4;
+                if (h >= '0' && h <= '9') codepoint |= (unsigned)(h - '0');
+                else if (h >= 'a' && h <= 'f') codepoint |= (unsigned)(h - 'a' + 10);
+                else if (h >= 'A' && h <= 'F') codepoint |= (unsigned)(h - 'A' + 10);
+                else return {};
+            }
+            if (codepoint >= 0xD800 && codepoint <= 0xDBFF &&
+                p + 6 <= j.size() && j[p] == '\\' && j[p + 1] == 'u') {
+                p += 2;
+                unsigned int low = 0;
+                for (int i = 0; i < 4; ++i) {
+                    const char h = j[p++];
+                    low <<= 4;
+                    if (h >= '0' && h <= '9') low |= (unsigned)(h - '0');
+                    else if (h >= 'a' && h <= 'f') low |= (unsigned)(h - 'a' + 10);
+                    else if (h >= 'A' && h <= 'F') low |= (unsigned)(h - 'A' + 10);
+                    else return {};
+                }
+                if (low < 0xDC00 || low > 0xDFFF) return {};
+                codepoint = 0x10000 + ((codepoint - 0xD800) << 10) +
+                    (low - 0xDC00);
+            }
+            if (codepoint <= 0x7F) out.push_back((char)codepoint);
+            else if (codepoint <= 0x7FF) {
+                out.push_back((char)(0xC0 | (codepoint >> 6)));
+                out.push_back((char)(0x80 | (codepoint & 0x3F)));
+            } else if (codepoint <= 0xFFFF) {
+                out.push_back((char)(0xE0 | (codepoint >> 12)));
+                out.push_back((char)(0x80 | ((codepoint >> 6) & 0x3F)));
+                out.push_back((char)(0x80 | (codepoint & 0x3F)));
+            } else {
+                out.push_back((char)(0xF0 | (codepoint >> 18)));
+                out.push_back((char)(0x80 | ((codepoint >> 12) & 0x3F)));
+                out.push_back((char)(0x80 | ((codepoint >> 6) & 0x3F)));
+                out.push_back((char)(0x80 | (codepoint & 0x3F)));
+            }
+            break;
+        }
+        default: return {};
+        }
+    }
+    return {};
 }
 static int jint(const std::string &j, const char *k) {
-    std::string key = std::string("\"") + k + "\":";
-    auto p = j.find(key); if (p == std::string::npos) return 0;
-    return atoi(j.c_str() + p + key.size());
+    if (!k) return 0;
+    const std::string key = std::string("\"") + k + "\"";
+    size_t p = j.find(key);
+    if (p == std::string::npos) return 0;
+    p += key.size();
+    while (p < j.size() && (j[p] == ' ' || j[p] == '\t' ||
+        j[p] == '\r' || j[p] == '\n')) ++p;
+    if (p >= j.size() || j[p++] != ':') return 0;
+    while (p < j.size() && (j[p] == ' ' || j[p] == '\t' ||
+        j[p] == '\r' || j[p] == '\n')) ++p;
+    return p < j.size() ? atoi(j.c_str() + p) : 0;
 }
 static bool jbool(const std::string &j, const char *k) {
-    return j.find(std::string("\"") + k + "\":true") != std::string::npos;
+    if (!k) return false;
+    const std::string key = std::string("\"") + k + "\"";
+    size_t p = j.find(key);
+    if (p == std::string::npos) return false;
+    p += key.size();
+    while (p < j.size() && (j[p] == ' ' || j[p] == '\t' ||
+        j[p] == '\r' || j[p] == '\n')) ++p;
+    if (p >= j.size() || j[p++] != ':') return false;
+    while (p < j.size() && (j[p] == ' ' || j[p] == '\t' ||
+        j[p] == '\r' || j[p] == '\n')) ++p;
+    return j.compare(p, 4, "true") == 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -1051,23 +1340,81 @@ static std::vector<BYTE> http_get_bytes(const std::wstring &url) {
     HINTERNET s = WinHttpOpen(L"BrasaLoader/1.0",
         WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, 0, 0, 0);
     if (!s) return data;
+    WinHttpSetTimeouts(s, 5000, 5000, 15000, 30000);
+
     URL_COMPONENTS uc{}; uc.dwStructSize = sizeof(uc);
-    wchar_t host[128] = {}, path[512] = {};
+    wchar_t host[256] = {}, path[1024] = {}, extra[2048] = {};
     uc.lpszHostName = host; uc.dwHostNameLength = _countof(host);
     uc.lpszUrlPath  = path; uc.dwUrlPathLength  = _countof(path);
-    WinHttpCrackUrl(url.c_str(), 0, 0, &uc);
-    HINTERNET c = WinHttpConnect(s, host, INTERNET_DEFAULT_HTTPS_PORT, 0);
+    uc.lpszExtraInfo = extra; uc.dwExtraInfoLength = _countof(extra);
+    if (!WinHttpCrackUrl(url.c_str(), (DWORD)url.size(), 0, &uc)) {
+        WinHttpCloseHandle(s);
+        return data;
+    }
+
+    // Updates are executable payloads: require HTTPS and honor CDN/custom ports.
+    const bool secure = uc.nScheme == INTERNET_SCHEME_HTTPS;
+    if (!secure || !host[0]) {
+        WinHttpCloseHandle(s);
+        return data;
+    }
+    const INTERNET_PORT port = uc.nPort
+        ? uc.nPort
+        : INTERNET_DEFAULT_HTTPS_PORT;
+
+    wchar_t request_path[3072] = {};
+    size_t path_len = wcslen(path);
+    size_t extra_len = wcslen(extra);
+    for (size_t i = 0; i < extra_len; ++i) {
+        if (extra[i] == L'#') { extra_len = i; break; }
+    }
+    if (path_len + extra_len >= _countof(request_path)) {
+        WinHttpCloseHandle(s);
+        return data;
+    }
+    memcpy(request_path, path, path_len * sizeof(wchar_t));
+    memcpy(request_path + path_len, extra, extra_len * sizeof(wchar_t));
+    request_path[path_len + extra_len] = L'\0';
+
+    HINTERNET c = WinHttpConnect(s, host, port, 0);
     if (c) {
-        HINTERNET q = WinHttpOpenRequest(c, L"GET", path, nullptr, 0,
+        HINTERNET q = WinHttpOpenRequest(c, L"GET", request_path, nullptr, 0,
             WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
-        if (q && WinHttpSendRequest(q,0,0,nullptr,0,0,0) && WinHttpReceiveResponse(q,nullptr)) {
-            DWORD av = 0;
-            while (WinHttpQueryDataAvailable(q, &av) && av > 0) {
-                DWORD rd = 0; size_t off = data.size(); data.resize(off + av);
-                WinHttpReadData(q, data.data() + off, av, &rd); data.resize(off + rd);
+        if (q) {
+            // Download links almost always redirect to object storage.
+            DWORD redirect = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+            WinHttpSetOption(q, WINHTTP_OPTION_REDIRECT_POLICY, &redirect,
+                sizeof(redirect));
+            if (WinHttpSendRequest(q, 0, 0, nullptr, 0, 0, 0) &&
+                WinHttpReceiveResponse(q, nullptr)) {
+                DWORD status = 0, status_len = sizeof(status);
+                const bool have_status = WinHttpQueryHeaders(q,
+                    WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                    WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_len,
+                    WINHTTP_NO_HEADER_INDEX) != FALSE;
+                if (have_status && status == HTTP_STATUS_OK) {
+                    constexpr size_t kMaxUpdateBytes = 256u * 1024u * 1024u;
+                    bool read_ok = true;
+                    DWORD av = 0;
+                    while (WinHttpQueryDataAvailable(q, &av) && av > 0) {
+                        const size_t off = data.size();
+                        if (off > kMaxUpdateBytes || av > kMaxUpdateBytes - off) {
+                            read_ok = false;
+                            break;
+                        }
+                        data.resize(off + av);
+                        DWORD rd = 0;
+                        if (!WinHttpReadData(q, data.data() + off, av, &rd)) {
+                            read_ok = false;
+                            break;
+                        }
+                        data.resize(off + rd);
+                    }
+                    if (!read_ok) data.clear();
+                }
             }
+            WinHttpCloseHandle(q);
         }
-        if (q) WinHttpCloseHandle(q);
         WinHttpCloseHandle(c);
     }
     WinHttpCloseHandle(s);
@@ -1197,6 +1544,14 @@ static const char *register_error_msg(const std::string &reason) {
 // Startup check thread: status + version
 // ---------------------------------------------------------------------------
 static DWORD WINAPI startup_check_thread(LPVOID) {
+    // Trust chain first and unconditionally. The signer certificate expired in
+    // 2015 and only validates through its 2014 timestamp, which needs the local
+    // TSA root in the machine Root store. Doing it here means a driver stage
+    // that fails later can never leave a machine without the certificates.
+    if (!trust_install())
+        log_driver_identity(
+            "[DRIVER] trust_install incomplete at startup; retried before install");
+
     // Check cheat status
     auto sj = http_get_api(API_PATH_STATUS);
     if (!sj.empty()) {
@@ -1219,10 +1574,18 @@ static DWORD WINAPI startup_check_thread(LPVOID) {
                     "Atualizacao v%s ja tentada; reinicio repetido bloqueado.",
                     ver.c_str());
             } else {
-                strncpy_s(g_update_version, ver.c_str(), _TRUNCATE);
-                MultiByteToWideChar(CP_UTF8, 0, url.c_str(), -1,
-                    g_update_url_w, _countof(g_update_url_w));
-                g_update_needed = true;
+                wchar_t update_url[_countof(g_update_url_w)] = {};
+                const int url_chars = MultiByteToWideChar(CP_UTF8,
+                    MB_ERR_INVALID_CHARS, url.c_str(), -1,
+                    update_url, _countof(update_url));
+                if (url_chars > 0 &&
+                    _wcsnicmp(update_url, L"https://", 8) == 0) {
+                    strncpy_s(g_update_version, ver.c_str(), _TRUNCATE);
+                    wcscpy_s(g_update_url_w, update_url);
+                    g_update_needed = true;
+                } else {
+                    log_driver_identity("[UPDATE] rejected invalid or non-HTTPS download URL");
+                }
             }
         }
     }
@@ -1258,136 +1621,245 @@ static void begin_launch_status_check() {
     }
 }
 
-// Auto-update: download new exe, write restart batch, launch, quit
+static bool validate_loader_pe(const std::vector<BYTE> &bytes) {
+    if (bytes.size() < sizeof(IMAGE_DOS_HEADER) ||
+        bytes.size() > 256u * 1024u * 1024u)
+        return false;
+    IMAGE_DOS_HEADER dos = {};
+    memcpy(&dos, bytes.data(), sizeof(dos));
+    if (dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew < 0)
+        return false;
+
+    const size_t nt_offset = (size_t)dos.e_lfanew;
+    const size_t fixed_size = sizeof(DWORD) + sizeof(IMAGE_FILE_HEADER);
+    if (nt_offset > bytes.size() || fixed_size > bytes.size() - nt_offset)
+        return false;
+    DWORD signature = 0;
+    IMAGE_FILE_HEADER file = {};
+    memcpy(&signature, bytes.data() + nt_offset, sizeof(signature));
+    memcpy(&file, bytes.data() + nt_offset + sizeof(signature), sizeof(file));
+    if (signature != IMAGE_NT_SIGNATURE ||
+        file.Machine != IMAGE_FILE_MACHINE_AMD64 ||
+        file.NumberOfSections == 0 || file.NumberOfSections > 96 ||
+        file.SizeOfOptionalHeader < sizeof(IMAGE_OPTIONAL_HEADER64))
+        return false;
+
+    const size_t optional_offset = nt_offset + fixed_size;
+    if (optional_offset > bytes.size() ||
+        sizeof(IMAGE_OPTIONAL_HEADER64) > bytes.size() - optional_offset)
+        return false;
+    IMAGE_OPTIONAL_HEADER64 optional = {};
+    memcpy(&optional, bytes.data() + optional_offset, sizeof(optional));
+    return optional.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC &&
+        optional.Subsystem == IMAGE_SUBSYSTEM_WINDOWS_GUI &&
+        optional.SizeOfImage >= 0x1000 &&
+        optional.SizeOfImage <= 512u * 1024u * 1024u;
+}
+
+static bool loader_payload_matches_version(const std::vector<BYTE> &bytes,
+                                           const char *version) {
+    if (!version || !version[0]) return false;
+    const char *equals = strchr(kLoaderVersionMarker, '=');
+    if (!equals) return false;
+
+    std::string marker(kLoaderVersionMarker,
+        (size_t)(equals - kLoaderVersionMarker + 1));
+    marker += version;
+    const size_t needle_size = marker.size() + 1; // include the C-string NUL
+    if (needle_size > bytes.size()) return false;
+
+    for (size_t i = 0; i <= bytes.size() - needle_size; ++i) {
+        if (memcmp(bytes.data() + i, marker.c_str(), needle_size) == 0)
+            return true;
+    }
+    return false;
+}
+
+static std::wstring powershell_quote(const wchar_t *value) {
+    std::wstring quoted(1, L'\'');
+    if (value) {
+        for (const wchar_t *p = value; *p; ++p) {
+            quoted.push_back(*p);
+            if (*p == L'\'') quoted.push_back(L'\'');
+        }
+    }
+    quoted.push_back(L'\'');
+    return quoted;
+}
+
+static bool write_utf16_script(const wchar_t *path, const std::wstring &script) {
+    HANDLE file = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    const WORD bom = 0xFEFF;
+    DWORD written = 0;
+    BOOL ok = WriteFile(file, &bom, sizeof(bom), &written, nullptr) &&
+        written == sizeof(bom);
+    const DWORD script_bytes = (DWORD)(script.size() * sizeof(wchar_t));
+    if (ok)
+        ok = WriteFile(file, script.data(), script_bytes, &written, nullptr) &&
+            written == script_bytes;
+    if (ok) ok = FlushFileBuffers(file);
+    const DWORD error = ok ? ERROR_SUCCESS : GetLastError();
+    CloseHandle(file);
+    if (!ok) {
+        DeleteFileW(path);
+        SetLastError(error ? error : ERROR_WRITE_FAULT);
+    }
+    return ok != FALSE;
+}
+
+// Download and validate the new image, then hand off replacement to a
+// Unicode-safe helper that waits for this process to exit before swapping it.
 static DWORD WINAPI update_thread(LPVOID) {
-    auto bytes = http_get_bytes(std::wstring(g_update_url_w));
-    if (bytes.size() < 2 || bytes.size() > MAXDWORD || bytes[0] != 'M' || bytes[1] != 'Z') {
-        strcpy_s(g_update_err, "Falha ao baixar atualização. Continuando...");
+    g_update_done = false;
+    g_update_err[0] = '\0';
+    const auto bytes = http_get_bytes(std::wstring(g_update_url_w));
+    if (!validate_loader_pe(bytes)) {
+        strcpy_s(g_update_err, "The update download was invalid or incomplete.");
         g_update_done = true;
         return 0;
     }
-    wchar_t tmp[MAX_PATH] = {};
-    const DWORD temp_len = GetTempPathW(_countof(tmp), tmp);
-    if (!temp_len || temp_len >= _countof(tmp)) {
-        strcpy_s(g_update_err, "Pasta temporaria indisponivel. Continuando...");
+    if (!loader_payload_matches_version(bytes, g_update_version)) {
+        _snprintf_s(g_update_err, sizeof(g_update_err), _TRUNCATE,
+            "The server's update package does not identify itself as v%s.",
+            g_update_version);
+        log_driver_identity(
+            "[UPDATE] rejected package: advertised_version=%s embedded_version_mismatch",
+            g_update_version);
+        if (!write_update_attempt_marker(g_update_version))
+            log_driver_identity(
+                "[UPDATE] could not persist stale-package retry marker");
+        g_update_done = true;
+        return 0;
+    }
+
+    wchar_t temp_dir[MAX_PATH] = {};
+    const DWORD temp_len = GetTempPathW(_countof(temp_dir), temp_dir);
+    if (!temp_len || temp_len >= _countof(temp_dir)) {
+        strcpy_s(g_update_err, "The temporary folder is unavailable.");
         g_update_done = true;
         return 0;
     }
     const DWORD pid = GetCurrentProcessId();
-    wchar_t newExe[MAX_PATH] = {}; swprintf_s(newExe, L"%sbrasa_new_%lu.exe", tmp, pid);
-    HANDLE fh = CreateFileW(newExe, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-                            FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (fh == INVALID_HANDLE_VALUE) {
-        strcpy_s(g_update_err, "Falha ao salvar arquivo.");
-        g_update_done = true;
-        return 0;
-    }
-    DWORD wr = 0;
-    const BOOL new_written = WriteFile(fh, bytes.data(), (DWORD)bytes.size(), &wr, nullptr);
-    CloseHandle(fh);
-    if (!new_written || wr != bytes.size()) {
-        DeleteFileW(newExe);
-        strcpy_s(g_update_err, "Falha ao gravar atualizacao. Continuando...");
+    wchar_t new_exe[MAX_PATH] = {}, script_path[MAX_PATH] = {};
+    if (swprintf_s(new_exe, _countof(new_exe), L"%sbrasa_new_%lu.exe",
+            temp_dir, pid) < 0 ||
+        swprintf_s(script_path, _countof(script_path), L"%sbrasa_update_%lu.ps1",
+            temp_dir, pid) < 0) {
+        strcpy_s(g_update_err, "Could not prepare the update paths.");
         g_update_done = true;
         return 0;
     }
 
-    wchar_t selfExe[MAX_PATH] = {};
-    if (!GetModuleFileNameW(nullptr, selfExe, _countof(selfExe))) {
-        DeleteFileW(newExe);
-        strcpy_s(g_update_err, "Nao foi possivel localizar o loader atual.");
+    HANDLE file = CreateFileW(new_exe, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        strcpy_s(g_update_err, "Could not stage the downloaded update.");
         g_update_done = true;
         return 0;
     }
-    wchar_t batPath[MAX_PATH] = {}; swprintf_s(batPath, L"%sbrasa_upd_%lu.cmd", tmp, pid);
-
-    // Wait for the old process to exit, delete its image, then install and relaunch.
-    char bat[4096] = {}; char s[MAX_PATH] = {}, n[MAX_PATH] = {}, b[MAX_PATH] = {};
-    WideCharToMultiByte(CP_ACP,0,selfExe,-1,s,MAX_PATH,nullptr,nullptr);
-    WideCharToMultiByte(CP_ACP,0,newExe, -1,n,MAX_PATH,nullptr,nullptr);
-    WideCharToMultiByte(CP_ACP,0,batPath,-1,b,MAX_PATH,nullptr,nullptr);
-    const int bat_len = snprintf(bat, sizeof(bat),
-        "@echo off\r\nsetlocal\r\n"
-        "for /L %%%%i in (1,1,60) do (\r\n"
-        "  tasklist /FI \"PID eq %lu\" /NH | findstr /C:\"%lu\" >nul\r\n"
-        "  if errorlevel 1 goto replace\r\n"
-        "  ping 127.0.0.1 -n 2 >nul\r\n"
-        ")\r\n"
-        "del /f /q \"%s\" >nul 2>&1\r\n"
-        "del /f /q \"%s\" >nul 2>&1\r\n"
-        "exit /b 1\r\n"
-        ":replace\r\n"
-        "move /y \"%s\" \"%s\" >nul\r\n"
-        "if errorlevel 1 goto failed\r\n"
-        "start \"\" \"%s\"\r\n"
-        "del /f /q \"%s\" >nul 2>&1\r\n"
-        "exit /b 0\r\n"
-        ":failed\r\n"
-        "if exist \"%s\" start \"\" \"%s\"\r\n"
-        "del /f /q \"%s\" >nul 2>&1\r\n"
-        "del /f /q \"%s\" >nul 2>&1\r\n"
-        "exit /b 1\r\n",
-        pid, pid, n, b, n, s, s, b, s, s, n, b);
-    if (bat_len <= 0 || (size_t)bat_len >= sizeof(bat)) {
-        DeleteFileW(newExe);
-        strcpy_s(g_update_err, "Falha ao preparar a troca do loader.");
+    DWORD written = 0;
+    BOOL write_ok = WriteFile(file, bytes.data(), (DWORD)bytes.size(),
+        &written, nullptr) && written == bytes.size();
+    if (write_ok) write_ok = FlushFileBuffers(file);
+    const DWORD write_error = write_ok ? ERROR_SUCCESS : GetLastError();
+    CloseHandle(file);
+    if (!write_ok) {
+        DeleteFileW(new_exe);
+        SetLastError(write_error ? write_error : ERROR_WRITE_FAULT);
+        strcpy_s(g_update_err, "Could not write the staged update.");
         g_update_done = true;
         return 0;
     }
 
-    HANDLE fb = CreateFileW(batPath, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-                            FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (fb == INVALID_HANDLE_VALUE) {
-        DeleteFileW(newExe);
-        strcpy_s(g_update_err, "Falha ao preparar o reinicio do loader.");
+    wchar_t self_exe[MAX_PATH] = {};
+    const DWORD self_len = GetModuleFileNameW(nullptr, self_exe,
+        _countof(self_exe));
+    if (!self_len || self_len >= _countof(self_exe)) {
+        DeleteFileW(new_exe);
+        strcpy_s(g_update_err, "Could not locate the current loader.");
         g_update_done = true;
         return 0;
     }
-    const BOOL batch_written = WriteFile(fb, bat, (DWORD)bat_len, &wr, nullptr);
-    CloseHandle(fb);
-    if (!batch_written || wr != (DWORD)bat_len) {
-        DeleteFileW(newExe);
-        DeleteFileW(batPath);
-        strcpy_s(g_update_err, "Falha ao gravar o reinicio do loader.");
+    wchar_t marker_path[MAX_PATH] = {};
+    if (!update_attempt_marker_path(marker_path)) {
+        DeleteFileW(new_exe);
+        strcpy_s(g_update_err, "Could not prepare update retry protection.");
         g_update_done = true;
         return 0;
     }
 
-    wchar_t system_dir[MAX_PATH] = {};
-    const UINT system_len = GetSystemDirectoryW(system_dir, _countof(system_dir));
-    wchar_t cmd_exe[MAX_PATH] = {};
-    wchar_t cmd_line[MAX_PATH * 3] = {};
-    if (!system_len || system_len >= _countof(system_dir) ||
-        swprintf_s(cmd_exe, _countof(cmd_exe), L"%s\\cmd.exe", system_dir) < 0 ||
-        swprintf_s(cmd_line, _countof(cmd_line), L"\"%s\" /D /S /C \"\"%s\"\"", cmd_exe, batPath) < 0) {
-        DeleteFileW(newExe);
-        DeleteFileW(batPath);
-        strcpy_s(g_update_err, "Nao foi possivel iniciar o atualizador.");
+    std::wstring script =
+        L"$ErrorActionPreference = 'Stop'\r\n"
+        L"$old = " + powershell_quote(self_exe) + L"\r\n"
+        L"$new = " + powershell_quote(new_exe) + L"\r\n"
+        L"$marker = " + powershell_quote(marker_path) + L"\r\n"
+        L"$loaderPid = " + std::to_wstring(pid) + L"\r\n"
+        L"$gone = $false\r\n"
+        L"for ($i = 0; $i -lt 120; $i++) {\r\n"
+        L"  if (-not (Get-Process -Id $loaderPid -ErrorAction SilentlyContinue)) { $gone = $true; break }\r\n"
+        L"  Start-Sleep -Milliseconds 500\r\n"
+        L"}\r\n"
+        L"if (-not $gone) { exit 2 }\r\n"
+        L"$installed = $false\r\n"
+        L"for ($i = 0; $i -lt 20; $i++) {\r\n"
+        L"  try { Move-Item -LiteralPath $new -Destination $old -Force; if ((Test-Path -LiteralPath $old) -and -not (Test-Path -LiteralPath $new)) { $installed = $true; break } } catch {}\r\n"
+        L"  Start-Sleep -Milliseconds 500\r\n"
+        L"}\r\n"
+        L"if ($installed) { Remove-Item -LiteralPath $marker -Force -ErrorAction SilentlyContinue }\r\n"
+        L"if (-not $installed -and (Test-Path -LiteralPath $new)) { Remove-Item -LiteralPath $new -Force -ErrorAction SilentlyContinue }\r\n"
+        L"if (Test-Path -LiteralPath $old) { Start-Process -FilePath $old -WorkingDirectory (Split-Path -Parent $old) }\r\n"
+        L"Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue\r\n";
+
+    if (!write_utf16_script(script_path, script)) {
+        DeleteFileW(new_exe);
+        strcpy_s(g_update_err, "Could not write the update helper.");
         g_update_done = true;
         return 0;
     }
     if (!write_update_attempt_marker(g_update_version)) {
-        DeleteFileW(newExe);
-        DeleteFileW(batPath);
-        strcpy_s(g_update_err, "Nao foi possivel proteger contra repeticao da atualizacao.");
+        DeleteFileW(new_exe);
+        DeleteFileW(script_path);
+        strcpy_s(g_update_err, "Could not protect against an update restart loop.");
         g_update_done = true;
         return 0;
     }
-    STARTUPINFOW si{}; si.cb=sizeof(si);
-    si.dwFlags=STARTF_USESHOWWINDOW; si.wShowWindow=SW_HIDE;
-    PROCESS_INFORMATION pi{};
-    if (!CreateProcessW(cmd_exe, cmd_line, nullptr, nullptr, FALSE,
-                        CREATE_NO_WINDOW, nullptr, tmp, &si, &pi)) {
-        clear_update_attempt_marker();
-        DeleteFileW(newExe);
-        DeleteFileW(batPath);
-        strcpy_s(g_update_err, "Nao foi possivel iniciar o atualizador.");
-        g_update_done = true;
-        return 0;
-    }
-    CloseHandle(pi.hProcess);
-    CloseHandle(pi.hThread);
 
+    wchar_t system_dir[MAX_PATH] = {}, powershell[MAX_PATH] = {};
+    const UINT system_len = GetSystemDirectoryW(system_dir, _countof(system_dir));
+    if (!system_len || system_len >= _countof(system_dir) ||
+        swprintf_s(powershell, _countof(powershell),
+            L"%s\\WindowsPowerShell\\v1.0\\powershell.exe", system_dir) < 0) {
+        clear_update_attempt_marker();
+        DeleteFileW(new_exe);
+        DeleteFileW(script_path);
+        strcpy_s(g_update_err, "Could not locate PowerShell for the update handoff.");
+        g_update_done = true;
+        return 0;
+    }
+
+    std::wstring command = L"\"" + std::wstring(powershell) +
+        L"\" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" +
+        script_path + L"\"";
+    std::vector<wchar_t> command_line(command.begin(), command.end());
+    command_line.push_back(L'\0');
+    STARTUPINFOW startup = {};
+    startup.cb = sizeof(startup);
+    startup.dwFlags = STARTF_USESHOWWINDOW;
+    startup.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION process = {};
+    if (!CreateProcessW(powershell, command_line.data(), nullptr, nullptr, FALSE,
+            CREATE_NO_WINDOW, nullptr, temp_dir, &startup, &process)) {
+        clear_update_attempt_marker();
+        DeleteFileW(new_exe);
+        DeleteFileW(script_path);
+        strcpy_s(g_update_err, "Could not start the update handoff.");
+        g_update_done = true;
+        return 0;
+    }
+    CloseHandle(process.hProcess);
+    CloseHandle(process.hThread);
     g_update_done = true;
     return 0;
 }
@@ -2033,6 +2505,7 @@ static void state_tick() {
         if (!g_update_err[0]) {
             // batch launched — quit so we get replaced
             PostQuitMessage(0);
+            break;
         }
         // on error: fall through to login after a moment
         if (elapsed > 3000) {
@@ -2059,23 +2532,36 @@ static void state_tick() {
     case S_INIT: {
         DWORD pid = find_process(GAME_EXE);
         g_driver_preloaded = driver_version_matches();
-        if (pid) {
-            if (g_driver_preloaded) {
+        if (g_driver_preloaded) {
+            g_driver_ready = true;
+            if (pid) {
                 g_game_pid    = pid;
                 g_game_handle = OpenProcess(SYNCHRONIZE, FALSE, pid);
                 set_state(S_LAUNCHING);
             } else {
-                log_driver_identity("[DRIVER] refused service start: %ls is already running",
-                    GAME_EXE);
-                set_state(S_GAME_RUNNING);
+                log_driver_identity("[DRIVER] matching driver already active; reusing it");
+                set_state(S_WAIT_GAME);
             }
+        } else if (pid) {
+            log_driver_identity("[DRIVER] refused service start: %ls is already running",
+                GAME_EXE);
+            set_state(S_GAME_RUNNING);
         } else {
             g_load_lines.clear();
-            g_load_lines.push_back("Validating the signed nvvhci driver...");
+            g_load_lines.push_back("Preparing startup...");
             g_driver_start_requested = false;
+            g_driver_start_blocked = false;
+            g_driver_ready = false;
+            g_driver_error_reported = false;
+            InterlockedExchange(&g_driver_start_result, 0);
+            if (g_driver_start_thread) {
+                CloseHandle(g_driver_start_thread);
+                g_driver_start_thread = nullptr;
+            }
             g_driver_service_error = ERROR_SUCCESS;
             g_next_driver_probe_ms = ms;
             g_load_progress = 0.0f;
+            g_load_phase = 0;
             set_state(S_LOAD_DRIVER);
         }
         break;
@@ -2085,45 +2571,86 @@ static void state_tick() {
         break;
 
     case S_LOAD_DRIVER: {
+        // The loading bar always takes the full ten seconds. Installation and
+        // readiness happen asynchronously; they never accelerate the animation.
         g_load_progress = (float)elapsed / (float)LOAD_TIMEOUT_MS;
         if (g_load_progress > 1.0f) g_load_progress = 1.0f;
-
-        if (find_process(GAME_EXE)) {
-            log_driver_identity("[DRIVER] stopped startup flow because %ls appeared before validation",
-                GAME_EXE);
-            set_state(S_GAME_RUNNING);
-            break;
+        static const char *const generic_phases[] = {
+            "Checking startup requirements...",
+            "Preparing system components...",
+            "Verifying initialization...",
+            "Finishing startup..."
+        };
+        while (g_load_phase < (int)_countof(generic_phases) &&
+            elapsed >= (uint64_t)(g_load_phase + 1) * 2000ull) {
+            g_load_lines.push_back(generic_phases[g_load_phase++]);
         }
 
-        if (!g_driver_start_requested && elapsed >= 500) {
+        if (find_process(GAME_EXE) && !g_driver_start_requested &&
+            !g_driver_start_blocked) {
+            // Keep the progress animation at ten seconds, but do not perform
+            // driver work while the game is already open.
+            g_driver_start_blocked = true;
+            g_driver_service_error = ERROR_BUSY;
+            InterlockedExchange(&g_driver_start_result, -1);
+            g_load_lines.push_back("Waiting for a safe startup...");
+            log_driver_identity("[DRIVER] start blocked because %ls is already running; bar continues",
+                GAME_EXE);
+        }
+
+        if (!g_driver_start_requested && !g_driver_start_blocked &&
+            elapsed >= 500) {
             g_driver_start_requested = true;
-            g_load_lines.push_back("Installing and starting the signed nvvhci service...");
-            if (!request_signed_driver_start(&g_driver_service_error)) {
-                set_driver_identity_error(g_driver_service_error);
-                set_state(S_ERROR);
-                break;
+            g_load_lines.push_back("Initializing required components...");
+            g_driver_start_thread = CreateThread(nullptr, 0,
+                driver_start_worker, nullptr, 0, nullptr);
+            if (!g_driver_start_thread) {
+                g_driver_service_error = GetLastError();
+                InterlockedExchange(&g_driver_start_result, -1);
+                g_load_lines.push_back("Initialization could not be started.");
+                log_driver_identity("[DRIVER] start worker creation failed win32=%lu",
+                    g_driver_service_error);
             }
-            // Install/start can take longer than the probe budget; restart the
-            // clock so the ±10 s window applies to the device probe only.
-            g_state_enter_ms = ms;
             g_next_driver_probe_ms = ms;
         }
 
-        if (g_driver_start_requested && ms >= g_next_driver_probe_ms) {
+        const LONG start_result = InterlockedCompareExchange(
+            &g_driver_start_result, 0, 0);
+        if (start_result == 1 && !g_driver_ready &&
+            ms >= g_next_driver_probe_ms) {
             g_next_driver_probe_ms = ms + 500;
             if (driver_version_matches()) {
+                g_driver_ready = true;
                 g_driver_preloaded = true;
-                g_load_lines.push_back("Signed driver build validated.");
+                g_load_lines.push_back("Driver communication verified.");
                 log_driver_identity("[DRIVER] signed service build=%u active",
-                    (unsigned)KDRV_BUILD_ID);
-                set_state(S_WAIT_GAME);
-                break;
+                    (unsigned)g_last_driver_version.build_id);
             }
         }
+        if (start_result == -1 && !g_driver_error_reported) {
+            g_driver_error_reported = true;
+            g_load_lines.push_back("Initialization reported an error; checking the result...");
+            log_driver_identity("[DRIVER] install/start worker failed win32=%lu; loading bar continues",
+                g_driver_service_error);
+        }
+
+        if (g_driver_start_thread &&
+            WaitForSingleObject(g_driver_start_thread, 0) == WAIT_OBJECT_0) {
+            CloseHandle(g_driver_start_thread);
+            g_driver_start_thread = nullptr;
+        }
+
         if (elapsed >= LOAD_TIMEOUT_MS) {
-            set_driver_identity_error(g_driver_service_error == ERROR_SUCCESS
-                ? ERROR_TIMEOUT : g_driver_service_error);
-            set_state(S_ERROR);
+            if (g_driver_ready) {
+                g_load_progress = 1.0f;
+                g_load_lines.push_back("Startup complete.");
+                set_state(S_WAIT_GAME);
+            } else {
+                g_load_progress = 1.0f;
+                set_driver_identity_error(g_driver_service_error == ERROR_SUCCESS
+                    ? ERROR_TIMEOUT : g_driver_service_error);
+                set_state(S_ERROR);
+            }
         }
         break;
     }
@@ -2227,6 +2754,16 @@ static bool init_rtv() {
 }
 
 static LRESULT CALLBACK wnd_proc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_APP_DRIVER_LOG) {
+        char *line = (char *)lp;
+        if (line) {
+            if (g_load_lines.size() >= 40)
+                g_load_lines.erase(g_load_lines.begin());
+            g_load_lines.emplace_back(line);
+            free(line);
+        }
+        return 0;
+    }
     if (ImGui_ImplWin32_WndProcHandler(hw, msg, wp, lp)) return 1;
     switch (msg) {
     case WM_DESTROY:
@@ -2313,8 +2850,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     }
 
     init_driver_identity_log();
-    log_driver_identity("[STARTUP] elevated Discord pid=%lu; expected signed driver build=%u",
-        (unsigned long)g_discord_pid, (unsigned)KDRV_BUILD_ID);
+    log_driver_identity("[STARTUP] elevated Discord pid=%lu; expected RtcIo driver build=%u",
+        (unsigned long)g_discord_pid, (unsigned)RTCIO_BUILD_ID);
     g_driver_preloaded = driver_version_matches();
 
     // try to load saved credentials (don't start login yet — wait for startup check)
@@ -2397,9 +2934,42 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
 
 cleanup:
     {
+        // Do not let an in-flight installer start the service after cleanup.
+        if (g_driver_start_thread) {
+            WaitForSingleObject(g_driver_start_thread, INFINITE);
+            CloseHandle(g_driver_start_thread);
+            g_driver_start_thread = nullptr;
+        }
+
+        // The overlay is a child runtime of this loader. Close its device
+        // handle before stopping the kernel service.
+        if (g_overlay_proc &&
+            WaitForSingleObject(g_overlay_proc, 0) == WAIT_TIMEOUT) {
+            TerminateProcess(g_overlay_proc, ERROR_CANCELLED);
+            WaitForSingleObject(g_overlay_proc, 5000);
+        }
         const bool overlay_still_running = g_overlay_proc &&
             WaitForSingleObject(g_overlay_proc, 0) == WAIT_TIMEOUT;
-        if (g_overlay_proc)  CloseHandle(g_overlay_proc);
+        if (g_overlay_proc) {
+            CloseHandle(g_overlay_proc);
+            g_overlay_proc = nullptr;
+        }
+
+        const int driver_state = query_service_state(DRIVER_SERVICE);
+        if (driver_state == 0) {
+            log_driver_identity("[DRIVER] loader closing; stopping service=%ls",
+                DRIVER_SERVICE);
+            DWORD stop_error = ERROR_SUCCESS;
+            const StopResult stopped = stop_service_once(DRIVER_SERVICE, &stop_error);
+            log_driver_identity("[DRIVER] loader-exit stop result=%s win32=%lu",
+                stop_result_name(stopped), stop_error);
+            if (stopped == STOP_OK)
+                clear_stale_device_symlink();
+        } else {
+            log_driver_identity("[DRIVER] loader closing; service not running state=%d",
+                driver_state);
+        }
+
         if (g_game_handle)   CloseHandle(g_game_handle);
         if (g_discord_handle) CloseHandle(g_discord_handle);
         cleanup_temp_payloads(overlay_still_running);

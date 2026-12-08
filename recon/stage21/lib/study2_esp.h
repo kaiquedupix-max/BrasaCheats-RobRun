@@ -26,6 +26,7 @@ struct Pose {
     uint8_t parent[kJointCount];
     uint32_t valid_mask;
     uint64_t sampled_ms;
+    uint8_t skel_reason; /* 0 ok, 1 null model, 2 pose not fresh, 3 stale/other */
     bool valid;
 };
 

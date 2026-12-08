@@ -9,6 +9,7 @@ if not exist "%VCVARS%" set "VCVARS=%ProgramFiles%\Microsoft Visual Studio\2022\
 if not exist "%VCVARS%" set "VCVARS=%ProgramFiles%\Microsoft Visual Studio\2022\Professional\VC\Auxiliary\Build\vcvars64.bat"
 if not exist "%VCVARS%" set "VCVARS=%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
 if not exist "%VCVARS%" set "VCVARS=%ProgramFiles(x86)%\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
+if not exist "%VCVARS%" set "VCVARS=%USERPROFILE%\Downloads\BrasaCheats-Tools\VS2022-BuildTools\VC\Auxiliary\Build\vcvars64.bat"
 if not exist "%VCVARS%" (
   echo [-] Visual Studio 2022 x64 C++ build tools were not found.
   exit /b 1
@@ -22,7 +23,7 @@ if not exist "build_logs" mkdir "build_logs"
 set "LOG=%ROOT%\build_logs\build_loader.log"
 set "STAGE21=%ROOT%\recon\stage21\BrasaCheats_RobRun_Stage21_loader.exe"
 echo [BUILD] %DATE% %TIME% > "%LOG%"
-echo [BUILD] Stage 21 overlay + build-4079 signed-service loader.>> "%LOG%"
+echo [BUILD] Stage 21 overlay + build-4082 signed RtcIo service loader.>> "%LOG%"
 
 call "%ROOT%\recon\stage21\build.bat" "%STAGE21%" >> "%LOG%" 2>&1
 if errorlevel 1 goto :fail

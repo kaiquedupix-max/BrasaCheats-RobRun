@@ -11,21 +11,29 @@
 namespace study2 {
 namespace {
 
-constexpr uint64_t kPoseFreshMs = 400;
-constexpr uint64_t kPoseStaleMs = 750;
+constexpr uint64_t kPoseFreshMs = 1500;
+constexpr uint64_t kPoseStaleMs = 3500;
 constexpr uint64_t kCameraGraceMs = 1500;
 constexpr float kNearW = 0.001f;
 constexpr float kMaxBoneLength = 2.5f;
+constexpr float kRootSmoothingHz = 25.0f;
+constexpr float kRootTeleportDistance = 15.0f;
+constexpr uint64_t kRootHistoryKeepMs = 500;
 
-struct PoseHistory {
-    Pose previous{};
-    Pose latest{};
+struct RootHistory {
+    Vec3 target{};
+    Vec3 rendered{};
+    Vec3 vehicle_target{};
+    Vec3 vehicle_rendered{};
+    int64_t entity_id = 0;
     uint64_t last_seen_ms = 0;
+    bool vehicle_valid = false;
     bool initialized = false;
 };
 
-std::unordered_map<uint64_t, PoseHistory> g_pose_history;
-uint64_t g_pose_history_prune_ms = 0;
+std::unordered_map<uint64_t, RootHistory> g_root_history;
+uint64_t g_root_history_prune_ms = 0;
+uint64_t g_last_draw_ms = 0;
 
 struct Bounds {
     float left, top, right, bottom, depth;
@@ -300,60 +308,83 @@ uint32_t draw_skeleton(ImDrawList *dl, const Camera &camera,
     return drawn;
 }
 
-Pose interpolate_pose(uint64_t identity, const Pose &input, uint64_t now_ms)
+void smooth_vec3(Vec3 &value, const Vec3 &target, float alpha)
 {
-    if (!identity || !input.valid || !input.sampled_ms) return input;
-    PoseHistory &history = g_pose_history[identity];
-    if (!history.initialized || input.sampled_ms < history.latest.sampled_ms ||
-        input.sampled_ms - history.latest.sampled_ms > 120) {
-        history.previous = input;
-        history.latest = input;
-        history.initialized = true;
-    } else if (input.sampled_ms > history.latest.sampled_ms) {
-        history.previous = history.latest;
-        history.latest = input;
+    value.x += (target.x - value.x) * alpha;
+    value.y += (target.y - value.y) * alpha;
+    value.z += (target.z - value.z) * alpha;
+}
+
+void smooth_actor_root(Actor &actor, uint64_t now_ms, float dt_s)
+{
+    if (!actor.identity || !finite3(actor.root)) return;
+
+    const Vec3 raw_root = actor.root;
+    const Vec3 raw_vehicle = actor.vehicle_root;
+    const bool vehicle_valid = actor.in_vehicle && actor.vehicle_root_valid &&
+        finite3(raw_vehicle);
+
+    RootHistory &history = g_root_history[actor.identity];
+    const float jump = length3(raw_root, history.target);
+    const bool reset = !history.initialized || history.entity_id != actor.entity_id ||
+        !finite3(history.target) || !finite3(history.rendered) ||
+        jump > kRootTeleportDistance;
+    if (reset) {
+        history.target = raw_root;
+        history.rendered = raw_root;
+        history.vehicle_target = raw_vehicle;
+        history.vehicle_rendered = raw_vehicle;
+        history.vehicle_valid = vehicle_valid;
+    } else {
+        history.target = raw_root;
+        if (length3(history.rendered, history.target) > kRootTeleportDistance)
+            history.rendered = history.target;
+        if (vehicle_valid) {
+            if (!history.vehicle_valid ||
+                length3(raw_vehicle, history.vehicle_target) > kRootTeleportDistance) {
+                history.vehicle_target = raw_vehicle;
+                history.vehicle_rendered = raw_vehicle;
+            } else {
+                history.vehicle_target = raw_vehicle;
+                if (length3(history.vehicle_rendered, history.vehicle_target) >
+                    kRootTeleportDistance)
+                    history.vehicle_rendered = history.vehicle_target;
+            }
+        } else {
+            history.vehicle_valid = false;
+        }
     }
+    history.entity_id = actor.entity_id;
+    history.initialized = true;
     history.last_seen_ms = now_ms;
 
-    Pose output = history.latest;
-    const uint64_t first_ms = history.previous.sampled_ms;
-    const uint64_t last_ms = history.latest.sampled_ms;
-    if (history.previous.valid && first_ms && last_ms > first_ms) {
-        const uint64_t interval = last_ms - first_ms;
-        const uint64_t delay = std::max<uint64_t>(8,
-            std::min<uint64_t>(50, interval));
-        const uint64_t target_ms = now_ms > delay ? now_ms - delay : 0;
-        if (target_ms <= first_ms) {
-            output = history.previous;
-        } else if (target_ms < last_ms) {
-            const float t = (float)(target_ms - first_ms) /
-                (float)(last_ms - first_ms);
-            const uint32_t shared = history.previous.valid_mask &
-                history.latest.valid_mask;
-            for (uint32_t joint = 0; joint < kJointCount; ++joint) {
-                const uint32_t bit = 1u << joint;
-                if ((shared & bit) == 0) continue;
-                const Vec3 a = history.previous.world[joint];
-                const Vec3 b = history.latest.world[joint];
-                if (!finite3(a) || !finite3(b)) continue;
-                output.world[joint] = Vec3{a.x + (b.x - a.x) * t,
-                    a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t};
-            }
+    const float alpha = 1.0f - std::exp(-std::max(0.0f, dt_s) *
+        kRootSmoothingHz);
+    smooth_vec3(history.rendered, history.target, alpha);
+    actor.root = history.rendered;
+    if (vehicle_valid) {
+        smooth_vec3(history.vehicle_rendered, history.vehicle_target, alpha);
+        actor.vehicle_root = history.vehicle_rendered;
+        history.vehicle_valid = true;
+    }
+
+    /* Keep the newest pose rigid. Translating every joint by the same root
+       delta preserves bone lengths; interpolating joints independently is
+       what causes stretched limbs. */
+    if (actor.pose.valid) {
+        const Vec3 delta = {
+            actor.root.x - raw_root.x,
+            actor.root.y - raw_root.y,
+            actor.root.z - raw_root.z
+        };
+        for (uint32_t joint = 0; joint < kJointCount; ++joint) {
+            if ((actor.pose.valid_mask & (1u << joint)) == 0 ||
+                !finite3(actor.pose.world[joint])) continue;
+            actor.pose.world[joint].x += delta.x;
+            actor.pose.world[joint].y += delta.y;
+            actor.pose.world[joint].z += delta.z;
         }
     }
-    output.sampled_ms = history.latest.sampled_ms;
-    output.valid = history.latest.valid;
-    if (now_ms >= g_pose_history_prune_ms + 1000) {
-        g_pose_history_prune_ms = now_ms;
-        for (auto it = g_pose_history.begin(); it != g_pose_history.end();) {
-            if (now_ms >= it->second.last_seen_ms &&
-                now_ms - it->second.last_seen_ms > 500)
-                it = g_pose_history.erase(it);
-            else
-                ++it;
-        }
-    }
-    return output;
 }
 
 void draw_offscreen(ImDrawList *dl, const Camera &camera, Vec3 world,
@@ -502,12 +533,15 @@ void Draw(ImDrawList *dl, const Frame &frame, const Settings &settings,
             dl->AddText(pos, settings.label_color, text);
         }
     }
+    float dt_s = 0.0f;
+    if (g_last_draw_ms && now_ms >= g_last_draw_ms)
+        dt_s = std::min(0.1f, (float)(now_ms - g_last_draw_ms) * 0.001f);
+    g_last_draw_ms = now_ms;
+
     const uint32_t actor_count = std::min(frame.actor_count, kMaxActors);
     for (uint32_t i = 0; i < actor_count; ++i) {
         Actor render_actor = frame.actors[i];
-        if (render_actor.pose.valid)
-            render_actor.pose = interpolate_pose(render_actor.identity,
-                render_actor.pose, now_ms);
+        smooth_actor_root(render_actor, now_ms, dt_s);
         const Actor &actor = render_actor;
         const Vec3 marker_world = actor.in_vehicle && actor.vehicle_root_valid ?
             actor.vehicle_root : actor.root;
@@ -642,7 +676,7 @@ void Draw(ImDrawList *dl, const Frame &frame, const Settings &settings,
                         0,                          // 5 dist_cull (none)
                         IM_COL32(255,60,220,220)}; // 6 class_reject
                     static const char *fb_names[] = {
-                        nullptr,"NULL","ZERO","STALE","SEAT",nullptr,"REJ"};
+                        nullptr,nullptr,"ZERO","STALE","SEAT",nullptr,"REJ"};
                     const ImU32 fc = fb_colors[skel_reason];
                     const char *fn = fb_names[skel_reason];
                     Vec3 head_est = actor.root; head_est.y += 1.65f;
@@ -763,6 +797,17 @@ void Draw(ImDrawList *dl, const Frame &frame, const Settings &settings,
                 dl->AddText(pos, marker.color, marker.label);
         }
         ++stats.markers_drawn;
+    }
+
+    if (now_ms >= g_root_history_prune_ms + 1000) {
+        g_root_history_prune_ms = now_ms;
+        for (auto it = g_root_history.begin(); it != g_root_history.end();) {
+            if (now_ms >= it->second.last_seen_ms &&
+                now_ms - it->second.last_seen_ms > kRootHistoryKeepMs)
+                it = g_root_history.erase(it);
+            else
+                ++it;
+        }
     }
 }
 

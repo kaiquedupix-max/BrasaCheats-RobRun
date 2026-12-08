@@ -13,12 +13,16 @@ namespace aimbot2 {
 namespace {
 
 constexpr float kPi = 3.14159265358979323846f;
-constexpr uint64_t kPoseFreshMs = 120;
+constexpr uint64_t kPoseFreshMs = 800;
 constexpr uint64_t kCameraFreshMs = 250;
 constexpr int kSnapshotRetries = 8;
 HANDLE g_mouse_device = INVALID_HANDLE_VALUE;
 bool g_mouse_inject_error_logged = false;
 bool g_mouse_device_failed = false;
+uint64_t g_mouse_fail_tick = 0;
+uint64_t g_mouse_fail_since = 0;
+constexpr uint64_t kMouseRetryCooldownMs = 250;
+constexpr uint64_t kMouseHandleReopenMs = 4000;
 
 struct Snapshot {
     ActorStateBuffer actors;
@@ -299,47 +303,101 @@ bool point_in_view(const ImVec2 &point, uint32_t width, uint32_t height)
 bool InitializeInput(LogCallback log)
 {
     if (g_mouse_device != INVALID_HANDLE_VALUE) return true;
-    g_mouse_device = CreateFileW(L"\\\\.\\Kdrv4Mc",
+    g_mouse_device = CreateFileW(L"\\\\.\\RtcIo",
         GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
         nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (g_mouse_device == INVALID_HANDLE_VALUE) {
-        emit(log, "[AIM2:INPUT] MouClass device open failed win32=%lu; input disabled",
+        emit(log, "[AIM2:INPUT] RtcIo device open failed win32=%lu; input disabled",
             GetLastError());
         return false;
     }
     g_mouse_inject_error_logged = false;
     g_mouse_device_failed = false;
-    emit(log, "[AIM2:INPUT] path=MouClass device=Kdrv4Mc");
+    g_mouse_fail_since = 0;
+    emit(log, "[AIM2:INPUT] path=MouClass device=RtcIo");
     return true;
 }
 
 bool MoveRelative(int32_t dx, int32_t dy, LogCallback log)
 {
     if (dx == 0 && dy == 0) return true;
-    if (g_mouse_device == INVALID_HANDLE_VALUE || g_mouse_device_failed) {
-        if (!g_mouse_inject_error_logged) {
-            emit(log, "[AIM2:INPUT] MouClass handle unavailable; input disabled");
-            g_mouse_inject_error_logged = true;
+    if (g_mouse_device == INVALID_HANDLE_VALUE) return false;
+    if (g_mouse_device_failed) {
+        const uint64_t now = GetTickCount64();
+        if (now - g_mouse_fail_tick < kMouseRetryCooldownMs) return false;
+        if (g_mouse_fail_since && now - g_mouse_fail_since >= kMouseHandleReopenMs) {
+            /* A driver service restart replaces the device object behind this
+               handle, so every IOCTL on it keeps failing with a stale status.
+               Re-open once the outage stops looking transient. */
+            CloseHandle(g_mouse_device);
+            g_mouse_device = INVALID_HANDLE_VALUE;
+            g_mouse_fail_since = 0;
+            InitializeInput(log);
         }
-        return false;
+        g_mouse_device_failed = false;
+        g_mouse_inject_error_logged = false;
+        emit(log, "[AIM2:INPUT] retrying MouClass injection after cooldown");
     }
 
     KDRV4MC_INJECT input{};
-    input.count = 1;
+    input.requested_count = 1;
     input.moves[0].dx = dx;
     input.moves[0].dy = dy;
     DWORD returned = 0;
-    const BOOL ok = DeviceIoControl(g_mouse_device, IOCTL_KDRV4MC_INJECT,
+    const BOOL ok_svc = DeviceIoControl(g_mouse_device, IOCTL_KDRV4MC_INJECT_RAW,
         &input, sizeof(input), &input, sizeof(input), &returned, nullptr);
-    if (ok && returned == sizeof(input) && input.status == 0) return true;
+    const DWORD svc_err = ok_svc ? 0 : GetLastError();
+    const ULONG svc_consumed = input.consumed;
+
+    if (ok_svc && returned >= 12 && svc_consumed >= 1) {
+        static uint64_t last_diag_ms = 0;
+        const uint64_t now = GetTickCount64();
+        if (!last_diag_ms || now - last_diag_ms >= 500) {
+            emit(log, "[AIM2:INJECT] svc OK consumed=%lu dx=%ld dy=%ld bytes=%lu",
+                svc_consumed, (long)dx, (long)dy, returned);
+            last_diag_ms = now;
+        }
+        if (g_mouse_fail_since) {
+            emit(log, "[AIM2:INPUT] inject recovered after %llu ms (path=service)",
+                (unsigned long long)(GetTickCount64() - g_mouse_fail_since));
+            g_mouse_fail_since = 0;
+        }
+        return true;
+    }
 
     if (!g_mouse_inject_error_logged) {
-        emit(log, "[AIM2:INPUT] MouClass injection failed win32=%lu status=0x%08lX bytes=%lu; input disabled",
-            ok ? ERROR_SUCCESS : GetLastError(),
-            (unsigned long)input.status, returned);
+        emit(log, "[AIM2:INPUT] RtcIo service-callback failed ok=%d win32=%lu consumed=%lu bytes=%lu; trying INJECT_BUFFERED",
+            ok_svc ? 1 : 0, svc_err, (unsigned long)svc_consumed, returned);
+    }
+
+    input = {};
+    input.requested_count = 1;
+    input.moves[0].dx = dx;
+    input.moves[0].dy = dy;
+    returned = 0;
+    const BOOL ok_buf = DeviceIoControl(g_mouse_device, IOCTL_KDRV4MC_INJECT,
+        &input, sizeof(input), &input, sizeof(input), &returned, nullptr);
+    if (ok_buf && returned >= 12 && input.consumed >= 1) {
+        if (!g_mouse_inject_error_logged) {
+            emit(log, "[AIM2:INPUT] INJECT_BUFFERED fallback OK consumed=%lu", input.consumed);
+            g_mouse_inject_error_logged = true;
+        }
+        if (g_mouse_fail_since) {
+            emit(log, "[AIM2:INPUT] inject recovered after %llu ms (path=buffered)",
+                (unsigned long long)(GetTickCount64() - g_mouse_fail_since));
+            g_mouse_fail_since = 0;
+        }
+        return true;
+    }
+
+    if (!g_mouse_inject_error_logged) {
+        emit(log, "[AIM2:INPUT] both paths failed svc=%d/%lu buf=%d/%lu; input disabled",
+            ok_svc ? 1 : 0, svc_err, ok_buf ? 1 : 0, ok_buf ? 0UL : GetLastError());
         g_mouse_inject_error_logged = true;
     }
+    if (!g_mouse_fail_since) g_mouse_fail_since = GetTickCount64();
     g_mouse_device_failed = true;
+    g_mouse_fail_tick = GetTickCount64();
     return false;
 }
 
@@ -350,6 +408,7 @@ void ShutdownInput()
         g_mouse_device = INVALID_HANDLE_VALUE;
     }
     g_mouse_device_failed = false;
+    g_mouse_fail_since = 0;
 }
 
 Settings DefaultSettings()
@@ -931,7 +990,7 @@ void Update(State &state, const Settings &settings, LiveGameState *shared,
 
         const LivePoseRecord *pose = find_pose(snapshot, actors, i);
         if (!pose || !pose->valid || pose->rig.fallback ||
-            pose->rig.count != study2::kJointCount || !pose->updated_ms ||
+            pose->rig.count < 4 || !pose->updated_ms ||
             now_ms < pose->updated_ms || now_ms - pose->updated_ms >= kPoseFreshMs)
             continue;
 

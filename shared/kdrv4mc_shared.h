@@ -16,10 +16,11 @@
 
 #include "kdrv_shared.h"
 
-/* New IOCTL codes — appended after 0x807, never renumbered. */
-#define IOCTL_KDRV4MC_INJECT     CTL_CODE(KDRV_DEVICE_TYPE, 0x808, METHOD_BUFFERED, FILE_ANY_ACCESS)
-#define IOCTL_KDRV4MC_RING_DUMP  CTL_CODE(KDRV_DEVICE_TYPE, 0x809, METHOD_BUFFERED, FILE_ANY_ACCESS)
-#define IOCTL_KDRV4MC_TRACE      CTL_CODE(KDRV_DEVICE_TYPE, 0x80A, METHOD_BUFFERED, FILE_ANY_ACCESS)
+/* RTCio IOCTL codes — mapped from rtcio_abi.h function numbers. */
+#define IOCTL_KDRV4MC_INJECT     CTL_CODE(KDRV_DEVICE_TYPE, 0x84B, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_KDRV4MC_INJECT_RAW CTL_CODE(KDRV_DEVICE_TYPE, 0x847, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_KDRV4MC_RING_DUMP  CTL_CODE(KDRV_DEVICE_TYPE, 0x848, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_KDRV4MC_TRACE      CTL_CODE(KDRV_DEVICE_TYPE, 0x849, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
 #define KDRV4MC_MAX_MOVES 64
 
@@ -27,14 +28,13 @@
 typedef struct {
     INT32  dx;
     INT32  dy;
-    USHORT buttons;   /* MOUSE_LEFT_BUTTON_DOWN/UP etc. from ntddmou.h */
-    USHORT _pad;
+    ULONG  reserved;
 } KDRV4MC_MOVE;
 
 typedef struct {
-    ULONG       count;
-    LONG        status;
-    ULONG       _pad;
+    ULONG        requested_count;
+    ULONG        consumed;
+    ULONG        free_capacity;
     KDRV4MC_MOVE moves[KDRV4MC_MAX_MOVES];
 } KDRV4MC_INJECT;
 #pragma pack(pop)
@@ -75,20 +75,23 @@ typedef struct {
     ULONG     pid;         /* 0x00: game process PID                        */
     float     from[3];     /* 0x04: camera position (world space)           */
     float     to[3];       /* 0x10: target head position (world space)      */
-    ULONG     _pad0;       /* 0x1C: align fn_va to 8                        */
+    ULONG     flags;       /* 0x1C: RTCIO_IF_* flags                        */
     ULONGLONG fn_va;       /* 0x20: IntersectSegment absolute VA (0=skip)   */
     ULONGLONG iface_va;    /* 0x28: ILTPhysics* absolute VA                 */
-    UCHAR     visible;     /* 0x30: output: 1=clear, 0=occluded             */
+    UCHAR     result;      /* 0x30: output: 1=clear, 0=occluded             */
     UCHAR     err;         /* 0x31: 0=ok, 1=timeout, 2=no_fn, 3=fail       */
-    USHORT    _pad1;       /* 0x32                                          */
+    USHORT    pad1;        /* 0x32                                          */
     ULONG     latency_us;  /* 0x34: round-trip time                         */
-} KDRV4MC_TRACE_PKT;      /* 0x38 = 56 bytes                               */
+    UCHAR     info[0x2C];  /* 0x38: IntersectInfo output                    */
+} KDRV4MC_TRACE_PKT;      /* 0x64 = 100 bytes                              */
 #pragma pack(pop)
 
 #ifdef _MSC_VER
-static_assert(IOCTL_KDRV4MC_INJECT    == 0x222020, "inject ioctl mismatch");
-static_assert(IOCTL_KDRV4MC_RING_DUMP == 0x222024, "ring_dump ioctl mismatch");
-static_assert(IOCTL_KDRV4MC_TRACE     == 0x222028, "trace ioctl mismatch");
+static_assert(IOCTL_KDRV4MC_INJECT     == 0x22212C, "inject_buffered ioctl mismatch");
+static_assert(IOCTL_KDRV4MC_INJECT_RAW == 0x22211C, "inject_raw ioctl mismatch");
+static_assert(IOCTL_KDRV4MC_RING_DUMP  == 0x222120, "ring_dump ioctl mismatch");
+static_assert(IOCTL_KDRV4MC_TRACE      == 0x222124, "trace ioctl mismatch");
+static_assert(sizeof(KDRV4MC_TRACE_PKT) == 100, "trace_pkt size mismatch");
 #endif
 
 #endif /* KDRV4MC_SHARED_H */

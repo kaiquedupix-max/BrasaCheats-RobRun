@@ -6,7 +6,7 @@ This follows the current build graph. It names public entry points and important
 
 ```text
 loader/loader.cpp
-  -> trust.cpp + SCM driver install/start/version check (build 4079)
+  -> trust.cpp + SCM driver install/start/version check (RtcIo build 4082)
   -> wait for game and launch resource-104 overlay
        snapshot_writer.c (includes live_verified_reader_stage20.c)
          -> validate local metadata and live metadata base
@@ -16,7 +16,7 @@ loader/loader.cpp
        overlay.cpp
          -> read pinned shared snapshots
          -> project positions and draw ESP/menu on Discord surface
-         -> aimbot2::Update / study2::UpdateRecoil -> Kdrv4Mc mouse IOCTL
+          -> aimbot2::Update / study2::UpdateRecoil -> RtcIo MouClass IOCTL
 ```
 
 `live_verified_reader_stage20.c` retains a historical filename but is compiled into the Stage 21 snapshot writer. The current overlay target is `recon/stage21/overlay.cpp`, not a Stage 20 executable.

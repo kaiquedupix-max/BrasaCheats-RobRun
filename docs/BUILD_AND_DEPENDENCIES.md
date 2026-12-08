@@ -5,7 +5,7 @@
 - Windows 10/11 x64.
 - Visual Studio 2022 Desktop C++ tools (MSVC compiler/linker, resource compiler, Windows SDK headers/libraries).
 - Dear ImGui is checked in at `recon/third_party/imgui/`; scripts compile its core plus Win32/DX11 backends.
-- A Windows Driver Kit is needed only for rebuilding `drivers/kdrv4-mouclass/driver4mc.c`.
+- A Windows Driver Kit is needed to rebuild `rtcio/rtcio.c` or the legacy `drivers/kdrv4-mouclass/driver4mc.c`.
 - To create a fresh game dump: matching local `GameAssembly.dll`, `global-metadata.dat`, and an IL2CPP dump tool compatible with that exact Unity/metadata version. The source repo intentionally does not contain proprietary game files or a dump tool installer.
 
 The code is Windows-specific: Win32 process/service APIs, kernel IOCTLs, Direct3D 11, WIC, WinHTTP, and x64 layouts. It is not a macOS-native app.
@@ -30,6 +30,8 @@ Primary outputs:
 
 Build only the overlay with `recon\stage21\build.bat [optional-output-path]`.
 
+Rebuild the RtcIo driver source with `rtcio\build.bat`. That script emits an unsigned driver image; the loader package embeds the already signed `tools/loader/nvvhci.sys`.
+
 ## Runtime prerequisites
 
 - Administrator rights for the loader's service/certificate operations.
@@ -42,7 +44,7 @@ Do not start/replace/reload the driver while the game is running. If Windows ref
 
 ## Build/review checklist
 
-1. Record `git rev-parse HEAD`; confirm `shared/kdrv_shared.h` still says `4079u` and the expected driver artifact is unchanged.
+1. Record `git rev-parse HEAD`; confirm the loader, shared header, RtcIo ABI, and signed driver all identify build 4082.
 2. Run `build_loader.bat` and preserve `build_logs/build_loader.log`.
 3. Confirm resource verification reports resource 104. Compare the extracted/rebuilt overlay hash to the Stage 21 artifact as appropriate.
 4. Verify driver signature and hash from `docs/DRIVER_AND_SIGNING.md`.

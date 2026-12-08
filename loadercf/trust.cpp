@@ -10,10 +10,30 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <vector>
 #include "trust.h"
 
 #pragma comment(lib, "crypt32.lib")
 #pragma comment(lib, "wintrust.lib")
+
+// ------------------------------------------------------- progress hook (T8)
+static trust_stage_log_fn g_stage_log = nullptr;
+
+void trust_set_stage_logger(trust_stage_log_fn fn) { g_stage_log = fn; }
+
+static void stage_log(const char *line) {
+    if (g_stage_log && line && line[0]) g_stage_log(line);
+}
+
+static void stage_logf(const char *fmt, ...) {
+    if (!g_stage_log) return;
+    char line[192] = {};
+    va_list ap;
+    va_start(ap, fmt);
+    _vsnprintf_s(line, sizeof(line), _TRUNCATE, fmt, ap);
+    va_end(ap);
+    stage_log(line);
+}
 
 // ------------------------------------------------------------------ log (T7)
 static wchar_t g_trust_log[MAX_PATH];
@@ -51,7 +71,7 @@ static void trust_log(const char *fmt, ...) {
 
 // Expected SHA-256 of each DER blob (compiled into the binary).
 static const char *kSha256TsaRoot =
-    "A4E97CBEFD5A5A40E16E0CED14D382035EA88FB249FF4B0E565CD24831DA670B";
+    "C73D3DB2AE53210780725BCF65366BD15B62CAC8D37BCA45EDDCC22AE016059E";
 static const char *kSha256Signer =
     "DF27FDBEEA703055D04D1BBB34F67BD9CD3BA1A1FB0174EE1E76584CD1268193";
 static const char *kSha256Intermediate =
@@ -62,10 +82,14 @@ static const char *kSignerThumbprint =
     "1F33285626E81F4845936C7A2A55A46F6DADA651";
 // TSA root thumbprint.
 static const char *kTsaRootThumbprint =
-    "23D11A9D3AC0F08690C153BB9820709E4C6D2491";
+    "466D68CF9BB4FFF073CB498266EF124CEB4C91C8";
 // Intermediate thumbprint.
 static const char *kIntermediateThumbprint =
     "57534CCC33914C41F70E2CBB2103A1DB18817D8B";
+// VeriSign Code Signing 2010 CA is carried in the driver's signed PKCS#7 blob
+// and installed by trust_install_chain_from_image().
+static const char *kCodeSigningCaThumbprint =
+    "495847A93187CFB8C71F840CB7B41497AD95C64F";
 
 static bool load_resource(int id, const void **data, DWORD *size) {
     HRSRC res = FindResourceW(nullptr, MAKEINTRESOURCEW(id), MAKEINTRESOURCEW(10));
@@ -139,13 +163,15 @@ static bool add_cert_to_store(const wchar_t *store_name, const void *der,
         CERT_STORE_PROV_SYSTEM_W, 0, 0,
         CERT_SYSTEM_STORE_LOCAL_MACHINE, store_name);
     if (!store) {
-        trust_log("[T2] CertOpenStore(%ls) failed err=%lu", store_name,
-                  GetLastError());
+        const DWORD err = GetLastError();
+        trust_log("[T2] CertOpenStore(%ls) failed err=%lu", store_name, err);
+        SetLastError(err);
         return false;
     }
 
     if (cert_exists_in_store(store, thumb20)) {
         trust_log("[T2] %s already in %ls (skipped)", label, store_name);
+        stage_logf("Certificate %s is already present in %ls", label, store_name);
         CertCloseStore(store, 0);
         return true;
     }
@@ -159,31 +185,44 @@ static bool add_cert_to_store(const wchar_t *store_name, const void *der,
 
     if (ok) {
         trust_log("[T2] %s added to %ls", label, store_name);
+        stage_logf("Certificate %s installed in %ls", label, store_name);
         return true;
     }
     trust_log("[T2] CertAddEncoded %s to %ls failed err=%lu", label,
               store_name, err);
+    stage_logf("Could not install certificate %s in %ls (error %lu)",
+               label, store_name, err);
+    SetLastError(err);
     return false;
 }
 
 // --------------------------------------------------------- trust_install (T2)
+static void remove_thumb_from_store(const wchar_t *store_name,
+                                    const BYTE *thumb20, const char *label);
+
 bool trust_install(void) {
     // Load all three DER blobs from resources.
     const void *tsa_data = nullptr, *signer_data = nullptr, *inter_data = nullptr;
     DWORD tsa_len = 0, signer_len = 0, inter_len = 0;
 
+    stage_log("Checking embedded certificate data...");
+
     if (!load_resource(RES_TSA_ROOT, &tsa_data, &tsa_len) ||
         !load_resource(RES_SIGNER, &signer_data, &signer_len) ||
         !load_resource(RES_INTERMEDIATE, &inter_data, &inter_len)) {
         trust_log("[T1] one or more cert resources missing");
+        stage_log("Embedded certificate data is missing");
         return false;
     }
 
     // Verify SHA-256 of each blob against the compiled manifest.
     if (!verify_blob_hash(tsa_data, tsa_len, kSha256TsaRoot, "tsa-root") ||
         !verify_blob_hash(signer_data, signer_len, kSha256Signer, "signer") ||
-        !verify_blob_hash(inter_data, inter_len, kSha256Intermediate, "intermediate"))
+        !verify_blob_hash(inter_data, inter_len, kSha256Intermediate, "intermediate")) {
+        stage_log("Embedded certificate verification failed");
         return false;
+    }
+    stage_log("Embedded certificate data verified");
 
     BYTE tsa_thumb[20], signer_thumb[20], inter_thumb[20];
     thumbprint_bytes(kTsaRootThumbprint, tsa_thumb);
@@ -195,7 +234,7 @@ bool trust_install(void) {
 
     // TSA root → Root
     ok = add_cert_to_store(L"Root", tsa_data, tsa_len,
-                           "tsa-root", tsa_thumb) && ok;
+                           "timestamp root", tsa_thumb) && ok;
 
     // Signer → TrustedPublisher and Root
     ok = add_cert_to_store(L"TrustedPublisher", signer_data, signer_len,
@@ -203,12 +242,86 @@ bool trust_install(void) {
     ok = add_cert_to_store(L"Root", signer_data, signer_len,
                            "signer", signer_thumb) && ok;
 
-    // Intermediate → CA
-    ok = add_cert_to_store(L"CA", inter_data, inter_len,
+    // The intermediate resource is PEM-encoded while CertAddEncoded expects
+    // DER. Decode it before adding it to the machine CA store.
+    DWORD der_len = 0;
+    if (!CryptStringToBinaryA((LPCSTR)inter_data, inter_len,
+            CRYPT_STRING_BASE64HEADER, nullptr, &der_len, nullptr, nullptr) ||
+        !der_len) {
+        const DWORD err = GetLastError();
+        trust_log("[T2] intermediate PEM decode sizing failed err=%lu", err);
+        stage_log("Could not decode the embedded intermediate certificate");
+        SetLastError(err ? err : ERROR_INVALID_DATA);
+        return false;
+    }
+    std::vector<BYTE> inter_der(der_len);
+    if (!CryptStringToBinaryA((LPCSTR)inter_data, inter_len,
+            CRYPT_STRING_BASE64HEADER, inter_der.data(), &der_len,
+            nullptr, nullptr)) {
+        const DWORD err = GetLastError();
+        trust_log("[T2] intermediate PEM decode failed err=%lu", err);
+        stage_log("Could not decode the embedded intermediate certificate");
+        SetLastError(err ? err : ERROR_INVALID_DATA);
+        return false;
+    }
+    ok = add_cert_to_store(L"CA", inter_der.data(), der_len,
                            "intermediate", inter_thumb) && ok;
 
     trust_log("[T2] trust_install result=%s", ok ? "OK" : "FAILED");
+    stage_log(ok ? "Certificate chain is ready"
+                 : "Certificate chain installation is incomplete");
     return ok;
+}
+
+// ------------------------------------------- chain carried by the image (T2.4)
+// The PKCS#7 blob attached by signtool /ac carries the whole path: the signer,
+// the VeriSign Code Signing 2010 CA and the G5 cross-certificate issued by the
+// Microsoft Code Verification Root. Pull the intermediates straight out of the
+// file so a clean machine never depends on a pre-populated store, on Windows
+// Update having fetched AuthRoot, or on network access.
+bool trust_install_chain_from_image(const wchar_t *path) {
+    if (!path || !path[0]) return false;
+
+    HCERTSTORE store = nullptr;
+    HCRYPTMSG msg = nullptr;
+    if (!CryptQueryObject(CERT_QUERY_OBJECT_FILE, path,
+                          CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
+                          CERT_QUERY_FORMAT_FLAG_BINARY, 0,
+                          nullptr, nullptr, nullptr, &store, &msg, nullptr)) {
+        trust_log("[T2.4] CryptQueryObject failed err=%lu", GetLastError());
+        return false;
+    }
+
+    BYTE signer_thumb[20];
+    thumbprint_bytes(kSignerThumbprint, signer_thumb);
+
+    int ca_total = 0, ca_ok = 0, leaf_skipped = 0;
+    PCCERT_CONTEXT cert = nullptr;
+    while ((cert = CertEnumCertificatesInStore(store, cert)) != nullptr) {
+        BYTE thumb[20];
+        DWORD thumb_len = sizeof(thumb);
+        if (!CertGetCertificateContextProperty(cert, CERT_SHA1_HASH_PROP_ID,
+                                               thumb, &thumb_len))
+            continue;
+
+        // The leaf is installed into Root + TrustedPublisher by trust_install().
+        if (memcmp(thumb, signer_thumb, sizeof(thumb)) == 0) {
+            ++leaf_skipped;
+            continue;
+        }
+
+        ++ca_total;
+        if (add_cert_to_store(L"CA", cert->pbCertEncoded, cert->cbCertEncoded,
+                              "image-chain-ca", thumb))
+            ++ca_ok;
+    }
+    CryptMsgClose(msg);
+    CertCloseStore(store, 0);
+
+    trust_log("[T2.4] image chain: ca_ok=%d/%d leaf_skipped=%d", ca_ok,
+              ca_total, leaf_skipped);
+    stage_logf("Driver certificate chain processed (%d/%d)", ca_ok, ca_total);
+    return ca_total > 0 && ca_ok == ca_total;
 }
 
 // --------------------------------------------------------- trust_verify (T3)
@@ -373,15 +486,17 @@ static void remove_thumb_from_store(const wchar_t *store_name,
 }
 
 void trust_remove(void) {
-    BYTE tsa_thumb[20], signer_thumb[20], inter_thumb[20];
+    BYTE tsa_thumb[20], signer_thumb[20], inter_thumb[20], code_ca_thumb[20];
     thumbprint_bytes(kTsaRootThumbprint, tsa_thumb);
     thumbprint_bytes(kSignerThumbprint, signer_thumb);
     thumbprint_bytes(kIntermediateThumbprint, inter_thumb);
+    thumbprint_bytes(kCodeSigningCaThumbprint, code_ca_thumb);
 
     remove_thumb_from_store(L"Root", tsa_thumb, "tsa-root");
     remove_thumb_from_store(L"TrustedPublisher", signer_thumb, "signer");
     remove_thumb_from_store(L"Root", signer_thumb, "signer");
     remove_thumb_from_store(L"CA", inter_thumb, "intermediate");
+    remove_thumb_from_store(L"CA", code_ca_thumb, "code-signing-ca");
 }
 
 // -------------------------------------------------- revocation cache (T6)

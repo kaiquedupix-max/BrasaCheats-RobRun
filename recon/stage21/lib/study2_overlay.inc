@@ -96,17 +96,35 @@ static void draw_study2_esp(ImDrawList *draw_list,uint64_t now_ms)
         auto pose_it=g_pose_records.find(key);
         if(pose_it==g_pose_records.end()&&source.entity_id)
             pose_it=g_pose_records.find(PoseIdentity{source.addr,0});
-        if(!g_copy.pose_valid[i]||pose_it==g_pose_records.end()) continue;
+        if(pose_it==g_pose_records.end()&&source.addr) {
+            for(auto it=g_pose_records.begin();it!=g_pose_records.end();++it)
+                if(it->second.addr==source.addr) { pose_it=it; break; }
+        }
+        if(pose_it==g_pose_records.end()&&source.entity_id) {
+            for(auto it=g_pose_records.begin();it!=g_pose_records.end();++it)
+                if(it->second.entity_id==source.entity_id) { pose_it=it; break; }
+        }
+        if(!g_copy.pose_valid[i]||pose_it==g_pose_records.end()) {
+            actor.pose.valid=false;
+            actor.pose.skel_reason=1;
+            continue;
+        }
         const LivePoseRecord &record=pose_it->second;
         const PoseRig &rig=g_copy.bones[i];
         const bool fresh=record.updated_ms&&now_ms>=record.updated_ms&&
-            now_ms-record.updated_ms<250;
+            now_ms-record.updated_ms<500;
         if(!fresh||!record.valid||rig.fallback||
-            rig.count!=study2::kJointCount) continue;
+            rig.count<4||rig.count>ESP_BONE_CAPACITY) {
+            actor.pose.valid=false;
+            actor.pose.skel_reason=fresh?2:3;
+            continue;
+        }
         actor.pose.valid=true;
         actor.pose.sampled_ms=record.updated_ms;
-        actor.pose.valid_mask=rig.valid_mask&((1u<<study2::kJointCount)-1u);
-        for(uint32_t joint=0;joint<study2::kJointCount;joint++) {
+        const uint32_t copy_count=std::min((uint32_t)rig.count,
+            study2::kJointCount);
+        actor.pose.valid_mask=rig.valid_mask&((1u<<copy_count)-1u);
+        for(uint32_t joint=0;joint<copy_count;joint++) {
             actor.pose.world[joint]=study2::Vec3{rig.position[joint].x,
                 rig.position[joint].y,rig.position[joint].z};
             actor.pose.parent[joint]=rig.parent[joint];
@@ -462,7 +480,6 @@ void draw_overlay()
             IM_COL32(240,64,80,245),8.0f,0,1.5f);
         draw_list->AddText(ImVec2(x+14.0f,y+8.0f),
             IM_COL32(255,104,112,255),ui("SINCRONIZACAO PENDENTE","SYNC PENDING"));
-        return;
     }
     if(g_aim_enabled&&g_aim_show_fov)
         draw_list->AddCircle(ImVec2(center_x,center_y),std::max(10.0f,

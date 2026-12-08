@@ -22,8 +22,8 @@ typedef struct {
 typedef char cmd_size_check[(sizeof(CMD) == 4096) ? 1 : -1];
 typedef char cmd_reserved_offset_check[(offsetof(CMD, reserved) == 0x38) ? 1 : -1];
 
-#define IOCTL_READ 0x222004
-#define IOCTL_REGISTER_PID 0x222014
+#define IOCTL_READ 0x222104
+#define IOCTL_REGISTER_PID 0x222110
 #define MAX_READ 0x0FC0
 #define META_SIZE 0x1E9E284ULL
 /* Historical metadata layout only. Stage20 offset resolution must not read
@@ -4351,61 +4351,17 @@ int main(void)
         "opening driver and validating build");
 #endif
     char opened_device_path[96] = {0};
-    device = CreateFileA("\\\\.\\Kdrv4", GENERIC_READ,
-        0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (device == INVALID_HANDLE_VALUE) {
-        DWORD first_error = GetLastError();
-        char target[512];
-        ZeroMemory(target, sizeof(target));
-        DWORD link = QueryDosDeviceA("Kdrv4", target, sizeof(target));
-        log_line("DOS link Kdrv4: %s", link ? target : "<not present>");
-        /* A previous reader build installed this invalid per-session alias.
-           Remove only that exact target so the driver's Kdrv4 link is visible. */
-        if (link && _stricmp(target, "\\Device\\Kdrv4") == 0) {
-            if (DefineDosDeviceA(DDD_REMOVE_DEFINITION |
-                    DDD_EXACT_MATCH_ON_REMOVE | DDD_RAW_TARGET_PATH |
-                    DDD_NO_BROADCAST_SYSTEM, "Kdrv4", target)) {
-                log_line("Removed stale Kdrv4 DOS alias target=%s.", target);
-            } else {
-                log_line("Could not remove stale Kdrv4 DOS alias target=%s; Win32 error=%lu.",
-                    target, GetLastError());
-            }
-            device = CreateFileA("\\\\.\\Kdrv4", GENERIC_READ,
-                0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-            if (device == INVALID_HANDLE_VALUE) {
-                DWORD retry_error = GetLastError();
-                ZeroMemory(target, sizeof(target));
-                link = QueryDosDeviceA("Kdrv4", target, sizeof(target));
-                log_line("Kdrv4 retry still failed; Win32=%lu DOS link=%s.",
-                    retry_error, link ? target : "<not present>");
-            }
-        }
-    }
-    if (device != INVALID_HANDLE_VALUE)
+    device = CreateFileA("\\\\.\\RtcIo", GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (device != INVALID_HANDLE_VALUE) {
         strcpy_s(opened_device_path, sizeof(opened_device_path),
-            "\\\\.\\Kdrv4");
-    if (device == INVALID_HANDLE_VALUE) {
-        char versioned_device_path[96];
-        _snprintf_s(versioned_device_path, sizeof(versioned_device_path),
-            _TRUNCATE, "\\\\.\\GLOBALROOT\\Device\\Kdrv4_%08X",
-            (unsigned)KDRV_BUILD_ID);
-        device = CreateFileA(versioned_device_path, GENERIC_READ,
-            0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-        if (device == INVALID_HANDLE_VALUE) {
-            log_line("Versioned device open failed path=%s Win32=%lu.",
-                versioned_device_path, GetLastError());
-        } else {
-            strcpy_s(opened_device_path, sizeof(opened_device_path),
-                versioned_device_path);
-            log_line("Versioned device open passed path=%s; validating GET_VERSION.",
-                versioned_device_path);
-        }
-    }
-    if (device == INVALID_HANDLE_VALUE) {
+            "\\\\.\\RtcIo");
+    } else {
         DWORD device_error = GetLastError();
-        log_line("CreateFile failed fixed_path=\\\\.\\Kdrv4 versioned_path=\\\\.\\GLOBALROOT\\Device\\Kdrv4_%08X Win32=%lu",
-            (unsigned)KDRV_BUILD_ID, device_error);
-        reader_publish_startup_failure("Kdrv4 device open failed");
+        log_line("CreateFile failed path=\\\\.\\RtcIo Win32=%lu",
+            device_error);
+        reader_publish_startup_failure("RtcIo device open failed");
         return reader_finish(13);
     }
     exact_device_opened = 1;

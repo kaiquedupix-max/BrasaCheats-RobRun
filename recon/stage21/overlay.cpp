@@ -224,7 +224,7 @@ int g_recoil_pitch_sign=1;
 int g_actor_range_cap_units=1000;
 bool g_show_container_content=false;
 bool g_show_settlers=false;
-bool g_show_in_vehicle=false;
+bool g_show_in_vehicle=true;
 bool g_show_downed=false;
 ImVec4 g_loot_marker_color=ImVec4(0.25f,0.9f,0.85f,1.0f);
 struct JointPick {
@@ -915,14 +915,14 @@ const char *reader_exit_reason(DWORD code) {
         case 10: return ui("Layout de comunicacao invalido","Reader ABI mismatch");
         case 11: return ui("global-metadata.dat indisponivel","metadata not found/opened");
         case 12: return ui("Rob Run.exe nao encontrado","Rob Run.exe not found");
-        case 13: return ui("Acesso ao driver Kdrv4 falhou","Kdrv4 driver access failed");
+        case 13: return ui("Acesso ao driver RtcIo falhou","RtcIo driver access failed");
         case 14: return ui("Metadata do jogo nao validada","Game metadata validation failed");
         case 15: return ui("Classes do jogo nao resolvidas","Game classes were not resolved");
         case 16: return ui("Campos do jogo nao validados","Game fields failed validation");
         case 17: return ui("Classe de entidades nao resolvida","Entity class was not resolved");
         case 18: return ui("Falha ao iniciar o leitor","ActorStateTable reader setup failed");
         case 19: return ui("Acesso ao processo do jogo falhou","Game process access failed");
-        case 20: return ui("Driver Kdrv4 indisponivel","Kdrv4 driver unavailable");
+        case 20: return ui("Driver RtcIo indisponivel","RtcIo driver unavailable");
         case 21: return ui("Leitor encerrou antes de publicar entidades","Reader stopped before publishing entities");
         case 22: return ui("Identidade do driver nao confere","Driver build identity mismatch");
         default: return ui("Falha de inicializacao nao identificada","Unclassified startup failure");
@@ -1973,9 +1973,9 @@ bool read_pose_state() {
             PoseIdentity key={record.entity_id?0:record.addr,
                 record.entity_id};
             const bool rig_fresh=record.updated_ms&&now>=record.updated_ms&&
-                now-record.updated_ms<=120;
+                now-record.updated_ms<=500;
             const bool point_fresh=record.point_updated_ms&&
-                now>=record.point_updated_ms&&now-record.point_updated_ms<=250;
+                now>=record.point_updated_ms&&now-record.point_updated_ms<=500;
             if((!record.valid||!rig_fresh)&&
                 (!record.aim_point_valid||!point_fresh)&&
                 (!record.has_head||(!rig_fresh&&!point_fresh))) {
@@ -1988,9 +1988,9 @@ bool read_pose_state() {
         for(auto it=g_pose_records.begin();it!=g_pose_records.end();) {
             const LivePoseRecord &record=it->second;
             const bool rig_fresh=record.updated_ms&&now>=record.updated_ms&&
-                now-record.updated_ms<=120;
+                now-record.updated_ms<=500;
             const bool point_fresh=record.point_updated_ms&&
-                now>=record.point_updated_ms&&now-record.point_updated_ms<=250;
+                now>=record.point_updated_ms&&now-record.point_updated_ms<=500;
             if(!rig_fresh&&!point_fresh)
                 it=g_pose_records.erase(it);
             else ++it;
@@ -2018,9 +2018,13 @@ void merge_live_poses() {
         auto found=g_pose_records.find(key);
         if(found==g_pose_records.end()&&actor.entity_id)
             found=g_pose_records.find(PoseIdentity{actor.addr,0});
-        if(found==g_pose_records.end()&&!actor.entity_id) {
+        if(found==g_pose_records.end()&&actor.addr) {
             for(auto it=g_pose_records.begin();it!=g_pose_records.end();++it)
                 if(it->second.addr==actor.addr) { found=it; break; }
+        }
+        if(found==g_pose_records.end()&&actor.entity_id) {
+            for(auto it=g_pose_records.begin();it!=g_pose_records.end();++it)
+                if(it->second.entity_id==actor.entity_id) { found=it; break; }
         }
         actor.has_head=0;
         actor.head={};
@@ -2028,9 +2032,9 @@ void merge_live_poses() {
         if(found==g_pose_records.end()) continue;
         const LivePoseRecord &record=found->second;
         const bool rig_fresh=record.updated_ms&&now>=record.updated_ms&&
-            now-record.updated_ms<=120;
+            now-record.updated_ms<=500;
         const bool point_fresh=record.point_updated_ms&&
-            now>=record.point_updated_ms&&now-record.point_updated_ms<=250;
+            now>=record.point_updated_ms&&now-record.point_updated_ms<=500;
         if(record.valid&&rig_fresh) {
             g_copy.bones[i]=record.rig;
             g_copy.pose_valid[i]=1;
@@ -2427,7 +2431,15 @@ void sync_game_visibility() {
         return;
     }
     if (!g_menu_open) {
-        if (IsWindowVisible(g_hwnd)) ShowWindow(g_hwnd, SW_HIDE);
+        if (g_esp_enabled && g_have_actor_state) {
+            if (!IsWindowVisible(g_hwnd)) {
+                SetWindowPos(g_hwnd,HWND_TOPMOST,0,0,0,0,
+                    SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_NOOWNERZORDER|
+                    SWP_SHOWWINDOW);
+            }
+        } else {
+            if (IsWindowVisible(g_hwnd)) ShowWindow(g_hwnd, SW_HIDE);
+        }
         return;
     }
     if (!IsWindowVisible(g_hwnd)) update_game_bounds();
@@ -4590,8 +4602,11 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         const bool toast_frame=g_success_toasts_queued&&
             now_ms-g_last_present_ms>=16;
         const bool stale_transition=stale!=g_last_render_stale;
+        const bool esp_tick=g_have_actor_state&&g_esp_enabled&&
+            now_ms-g_last_present_ms>=16;
         const bool render_frame=new_live_state||menu_changed||menu_frame||
-            loading_frame||toast_frame||stale_transition||!g_overlay_presented;
+            loading_frame||toast_frame||stale_transition||esp_tick||
+            !g_overlay_presented;
         if(render_frame) {
             update_fps();
             ImGui_ImplDX11_NewFrame();

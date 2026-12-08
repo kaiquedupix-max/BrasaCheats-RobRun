@@ -1,6 +1,6 @@
 # RobRun Loader
 
-The RobRun loader owns its driver. It embeds the signed build-4079
+The RobRun loader owns its driver. It embeds the signed RtcIo build-4082
 `nvvhci.sys` (resource 110) and installs it as the demand-start `nvvhci`
 kernel service before the game starts, exactly like the CrossFire loader. A
 fresh machine needs nothing pre-installed: no kdmapper, no external driver
@@ -20,14 +20,14 @@ installer, no temporary service.
 1. `trust_install()` imports the embedded TSA root, signer, and intermediate
    certificates (resources 120-122) into the local machine stores so the
    driver chain validates on any PC.
-2. If `\\.\Kdrv4Mc` already answers `GET_VERSION`, the loader requires the
-   `nvvhci` service to own it, stops the service, waits for the device to
-   unload, and only then replaces the on-disk image.
+2. The loader probes `\\.\RtcIo` and its version IOCTL first, then falls back
+   to the legacy `\\.\Kdrv4Mc` ABI. A matching active driver is reused; a stale
+   service is stopped before the on-disk image is replaced.
 3. The embedded driver is staged to a temporary path, verified, and moved over
    `%SystemRoot%\System32\drivers\nvvhci.sys` atomically.
 4. The `nvvhci` service is created when absent (`SERVICE_KERNEL_DRIVER`,
    `SERVICE_DEMAND_START`), started, and the loader requires
-   `GET_VERSION.build_id == 4079` before waiting for the game.
+   `GET_VERSION.build_id == 4082` before waiting for the game.
 
 A responding device without a running `nvvhci` service is refused, because that
 means a mapper loaded it and the file cannot be replaced safely. Reboot clears
@@ -41,10 +41,10 @@ only while the interactive menu is open. Enable the Discord in-game overlay
 for `ROB RUN.exe`; if Discord does not expose its framebuffer, the loader log
 will show the connection retry.
 
-Aimbot and recoil relative movement use the `Kdrv4Mc` MouClass IOCTL
-(`IOCTL_KDRV4MC_INJECT`). There is no `SendInput` fallback; a missing or failed
-device disables mouse movement. The reader opens the same device alias with
-shared access.
+Aimbot and recoil relative movement use the RtcIo MouClass IOCTL path (service
+callback first, buffered queue fallback). There is no `SendInput` fallback; a
+missing or failed device disables mouse movement. The reader opens
+`\\.\RtcIo` with shared access.
 
 ## Build
 
@@ -54,10 +54,12 @@ From the repository root, run:
 build_loader.bat
 ```
 
-The script builds Stage 21, embeds the overlay, the signed driver, and the
-trust-chain certificates, links `loadercf/trust.cpp`, and outputs
+The script builds Stage 21, embeds the overlay, signed RtcIo build-4082 driver,
+and trust-chain certificates, links `loadercf/trust.cpp`, and outputs
 `loader\BrasaCheats_Loader.exe`. It deliberately does not bump the driver build
-ID: the loader and the signed driver must match build 4079.
+ID: the loader and the signed driver must match build 4082.
+
+Closing the loader terminates its overlay child and stops the `nvvhci` service.
 
 ## Logs
 

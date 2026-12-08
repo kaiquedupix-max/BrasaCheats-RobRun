@@ -4,7 +4,7 @@
 
 | Path | Bytes | SHA-256 | Source-machine signature state | Role |
 |---|---:|---|---|---|
-| `tools/loader/nvvhci.sys` | 28,408 | `70931510BED92E13BAB03F62857B679131BCF522E28D166C32E2D7514C73A5EF` | Valid | Current signed build-4079 image embedded as loader resource 110. |
+| `tools/loader/nvvhci.sys` | 50,184 | `70F134ACA3769D8544CC5CC2E46278415F0EF53A99EEDCEB85A556BD6111AB1A` | Valid | Current signed RtcIo build-4082 image embedded as loader resource 110. |
 | `Assinatura Drivers/nvvhci.sys` | 23,376 | `C7E4BD904036C0D829DF0757C9D4563B3A5B387F8E64D982184E32E63B045C7C` | Valid | Older signed image, not the current loader payload. |
 | `Assinatura Drivers/kdrv4mc.sys` | 15,872 | `1F87A1D736B72E7B79CE28FAA80B131FADCDAB9BC73A041E77523F038CD54469` | Not signed | Unsigned build artifact despite filename. |
 | `Assinatura Drivers/kdrv4mc_unsigned.sys` | 15,872 | same | Not signed | Explicit unsigned copy. |
@@ -16,13 +16,15 @@ Get-AuthenticodeSignature .\tools\loader\nvvhci.sys | Format-List Status,StatusM
 Get-FileHash .\tools\loader\nvvhci.sys -Algorithm SHA256
 ```
 
-A source-machine `Valid` result does not guarantee every machine accepts the image. The two `nvvhci.sys` files are not interchangeable; the loader embeds the 28,408-byte build-4079 image.
+A source-machine `Valid` result does not guarantee every machine accepts the image. The two `nvvhci.sys` files are not interchangeable; the loader embeds the 50,184-byte signed RtcIo build-4082 image.
 
 ## Source/protocol
 
 - `drivers/kdrv4-mouclass/driver4mc.c`: current MouClass fork; its WDK build output is unsigned.
+- `rtcio/rtcio.c`, `rtcio/rtcio_abi.h`: RtcIo build-4082 source and user/kernel ABI. `rtcio/build.bat` builds an unsigned image; it is not the loader payload.
+- `rtcio/probe/rtcio_probe.c`: source for the RtcIo version/queue diagnostic probe.
 - `driver/driver.c`: related base driver source/project.
-- `shared/kdrv_shared.h`: protocol/build identity, currently `KDRV_BUILD_ID 4079u`.
+- `shared/kdrv_shared.h`: protocol/build identity, currently `KDRV_BUILD_ID 4082u`.
 - `shared/kdrv4mc_shared.h`: mouse/diagnostic packets.
 - `loader/loader.rc`: resource 104 overlay, 110 driver, 120–122 public certificates.
 - `loadercf/trust.cpp`: certificate-resource and driver-verification implementation.

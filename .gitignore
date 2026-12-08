@@ -7,6 +7,12 @@ recon/stage21/*.ilk
 loader/*.obj
 loader/*.res
 loader/*.pdb
+rtcio/*.obj
+rtcio/*.pdb
+rtcio/probe/*.obj
+rtcio/probe/*.exe
+rtcio/x64/Release/*.sys
+rtcio/x64/Release/*.pdb
 *.tlog/
 *.ipch
 

@@ -41,8 +41,9 @@ static HANDLE WINAPI writer_open_driver_device(LPCSTR path, DWORD access,
     DWORD share, LPSECURITY_ATTRIBUTES security, DWORD creation, DWORD flags,
     HANDLE template_file)
 {
-    if (path && lstrcmpiA(path, "\\\\.\\Kdrv4") == 0) {
-        path = "\\\\.\\Kdrv4Mc";
+    if (path && (lstrcmpiA(path, "\\\\.\\Kdrv4") == 0 ||
+                  lstrcmpiA(path, "\\\\.\\Kdrv4Mc") == 0)) {
+        path = "\\\\.\\RtcIo";
         share = FILE_SHARE_READ | FILE_SHARE_WRITE;
     }
     return CreateFileA(path, access, share, security, creation, flags,
@@ -72,7 +73,7 @@ static BOOL WINAPI writer_counted_device_io_control(HANDLE h, DWORD code,
             overlapped);
     if(code!=IOCTL_READ||!in||in_size<sizeof(CMD)||((CMD *)in)->op!=1) {
         /* Defect: Stage 20 reads were denied because the loaded driver requires PID registration. */
-        if(code==0x222014&&in&&in_size>=sizeof(CMD)&&
+        if(code==0x222110&&in&&in_size>=sizeof(CMD)&&
             ((CMD *)in)->op==5&&((CMD *)in)->pid==pid)
             return DeviceIoControl(h,code,in,in_size,out,out_size,returned,
                 overlapped);
@@ -95,7 +96,7 @@ static BOOL WINAPI writer_counted_device_io_control(HANDLE h, DWORD code,
 }
 
 /* Defect: offsets must be refused when the running GameAssembly differs from the retained dump build. */
-#define WRITER_IOCTL_MODULES 0x222010u
+#define WRITER_IOCTL_MODULES 0x22210Cu
 #define WRITER_MAX_MODULES 53u
 #define WRITER_OFFSETS_VERSION "20261202"
 #define WRITER_EXPECTED_GAMEASSEMBLY_SHA256 \
