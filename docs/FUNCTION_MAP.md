@@ -6,7 +6,7 @@ This follows the current build graph. It names public entry points and important
 
 ```text
 loader/loader.cpp
-  -> trust.cpp + SCM driver install/start/version check (RtcIo build 4082)
+  -> trust.cpp + SCM driver install/start/version check (RtcIo build 4087)
   -> wait for game and launch resource-104 overlay
        snapshot_writer.c (includes live_verified_reader_stage20.c)
          -> validate local metadata and live metadata base

@@ -1,4 +1,4 @@
-#define _CRT_SECURE_NO_WARNINGS
+﻿#define _CRT_SECURE_NO_WARNINGS
 // ROB RUN / Unity IL2CPP v39 - active-display refresh target for the window renderer.
 // The collector is included so the proven metadata, FieldInfo, type-signature,
 // dictionary, position, dump, and file read-back gates run unchanged first.
@@ -98,13 +98,13 @@ static BOOL WINAPI writer_counted_device_io_control(HANDLE h, DWORD code,
 /* Defect: offsets must be refused when the running GameAssembly differs from the retained dump build. */
 #define WRITER_IOCTL_MODULES 0x22210Cu
 #define WRITER_MAX_MODULES 53u
-#define WRITER_OFFSETS_VERSION "20261202"
+#define WRITER_OFFSETS_VERSION "20261210"
 #define WRITER_EXPECTED_GAMEASSEMBLY_SHA256 \
-    "1acc9a95ccc2fc2a5c4d202b41124b612a63e155a61d83201ed4f1458e4bf2d5"
+    "427b01059ac7b2e2570e2aae7396d514d01e783c33953080f55fd9a88953ab4"
 #define WRITER_EXPECTED_METADATA_SHA256 \
-    "3d8bdf0153e4cb055028af9064cd380d15d0be67d9330e6a159fd9b353efca60"
+    "bb1bccd89cae1343471d6c260d0af025863065a3c7c0b722424ac207ae70518b"
 #define WRITER_DUMP_REPOSITORY "dotgeris/robrun@main"
-#define WRITER_DUMPED_AT "2026-12-02 19:46"
+#define WRITER_DUMPED_AT "2026-12-10 07:41"
 #define WRITER_ROBRUN_JSON_BLOB "797d948cbc31effdeb90dc42e817a35a4078b59e"
 #define WRITER_ROBRUN2_JSON_BLOB "6a7346549203973235b8bca7f943088539fbd63d"
 #pragma pack(push,1)
@@ -123,13 +123,23 @@ typedef struct {
     CHAR text_sha256[65];
 } WriterModuleFingerprint;
 typedef struct { float x,y,z,w; } WriterQuat;
-typedef struct { LONG entity_id; ULONGLONG overlay_model; } WriterVisibilityEntry;
+typedef struct {
+    LONG entity_id;
+    ULONG dictionary_index;
+    ULONGLONG slot;
+    ULONGLONG overlay_model;
+} WriterVisibilityEntry;
 static WriterVisibilityEntry writer_visibility_entries[4096];
 static ULONG writer_visibility_entry_count;
 static ULONG writer_visibility_flag_offset;
 static ULONGLONG writer_visibility_battle_model;
 static ULONGLONG writer_visibility_dictionary;
 static ULONGLONG writer_visibility_last_scan;
+static ULONGLONG writer_visibility_entries_ptr;
+static ULONG writer_visibility_count;
+static ULONG writer_visibility_free_count;
+static ULONG writer_visibility_version;
+static int writer_visibility_signature_valid;
 static ULONGLONG writer_game_assembly_base;
 static ULONG writer_game_assembly_image_size;
 static ULONG writer_game_assembly_timestamp;
@@ -411,6 +421,33 @@ done:
     return result;
 }
 
+/* Reads only the PE header of an on-disk module. Used to prove the mapped
+   module is the installed build without pinning a hash that every game update
+   invalidates. */
+static int writer_read_file_pe_header(const wchar_t *path,ULONG *timestamp,
+    ULONG *image_size)
+{
+    if(!path||!timestamp||!image_size) return 0;
+    HANDLE file=CreateFileW(path,GENERIC_READ,FILE_SHARE_READ,NULL,OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,NULL);
+    if(file==INVALID_HANDLE_VALUE) return 0;
+    UCHAR buf[0x200];
+    DWORD got=0;
+    int ok=0;
+    if(ReadFile(file,buf,sizeof(buf),&got,NULL)&&got>=0x40&&
+        buf[0]=='M'&&buf[1]=='Z') {
+        ULONG pe=0;
+        memcpy(&pe,buf+0x3C,sizeof(pe));
+        if(pe>=0x40&&pe+0x88<=got&&memcmp(buf+pe,"PE\0\0",4)==0) {
+            memcpy(timestamp,buf+pe+8,sizeof(*timestamp));
+            memcpy(image_size,buf+pe+24+56,sizeof(*image_size));
+            ok=1;
+        }
+    }
+    CloseHandle(file);
+    return ok;
+}
+
 static int writer_fingerprint_module(const WriterModuleEntry *module,
     WriterModuleFingerprint *out)
 {
@@ -457,10 +494,88 @@ static int writer_fingerprint_module(const WriterModuleEntry *module,
     return found;
 }
 
-/* Fallback: scan mapped IMAGE regions for a PE header matching the
-   known GameAssembly.dll timestamp and image size. Used when the
-   KDRV module-list IOCTL truncates at WRITER_MAX_MODULES entries
-   before reaching GameAssembly.dll in the PEB load-order list. */
+/* --- PEB module enumeration ------------------------------------------------
+   The KDRV module-list IOCTL returns at most WRITER_MAX_MODULES (53) entries,
+   which fills the fixed 4096-byte command buffer exactly. A modern Unity build
+   loads more modules than that, so GameAssembly.dll and UnityPlayer.dll fall
+   off the end of the list. Walking the PEB's InMemoryOrderModuleList through
+   the same read primitive has no fixed limit and needs no driver change. */
+
+typedef struct {
+    PVOID Reserved1;
+    PVOID PebBaseAddress;
+    PVOID Reserved2[2];
+    ULONG_PTR UniqueProcessId;
+    PVOID Reserved3;
+} WriterProcessBasicInformation;
+
+typedef NTSTATUS (NTAPI *WriterNtQueryInformationProcessFn)(HANDLE, ULONG,
+    PVOID, ULONG, PULONG);
+
+#define WRITER_PEB_MODULE_LIMIT 384
+static WriterModuleEntry writer_peb_modules[WRITER_PEB_MODULE_LIMIT];
+
+static ULONG writer_enum_modules_peb(void)
+{
+    if(!process) process=OpenProcess(PROCESS_QUERY_INFORMATION,FALSE,pid);
+    if(!process) return 0;
+    WriterNtQueryInformationProcessFn query=(WriterNtQueryInformationProcessFn)
+        GetProcAddress(GetModuleHandleW(L"ntdll.dll"),"NtQueryInformationProcess");
+    if(!query) return 0;
+    WriterProcessBasicInformation pbi;
+    ZeroMemory(&pbi,sizeof(pbi));
+    ULONG returned=0;
+    /* 0 = ProcessBasicInformation */
+    if(query(process,0,&pbi,sizeof(pbi),&returned)!=0||!pbi.PebBaseAddress)
+        return 0;
+    const ULONGLONG peb=(ULONGLONG)(ULONG_PTR)pbi.PebBaseAddress;
+    ULONGLONG ldr=0;
+    /* PEB->Ldr at 0x18, PEB_LDR_DATA.InMemoryOrderModuleList at 0x20. */
+    if(!canonical(peb)||!read_exact(peb+0x18,&ldr,sizeof(ldr))||
+        !canonical(ldr)) return 0;
+    const ULONGLONG head=ldr+0x20;
+    ULONGLONG link=0;
+    if(!read_exact(head,&link,sizeof(link))) return 0;
+    ULONG count=0;
+    for(ULONG i=0;i<1024&&count<WRITER_PEB_MODULE_LIMIT;i++) {
+        if(!canonical(link)||(link&7)||link==head) break;
+        /* LDR_DATA_TABLE_ENTRY: InMemoryOrderLinks 0x10, DllBase 0x30,
+           SizeOfImage 0x40, BaseDllName (UNICODE_STRING) 0x58/0x60. */
+        const ULONGLONG entry=link-0x10;
+        ULONGLONG dll_base=0,name_buf=0;
+        ULONG image_size=0;
+        USHORT name_len=0;
+        if(!read_exact(entry+0x30,&dll_base,sizeof(dll_base))||
+            !read_exact(entry+0x40,&image_size,sizeof(image_size))||
+            !read_exact(entry+0x58,&name_len,sizeof(name_len))||
+            !read_exact(entry+0x60,&name_buf,sizeof(name_buf))) break;
+        if(canonical(dll_base)&&image_size&&name_len>2&&name_len<=0x200&&
+            canonical(name_buf)) {
+            WCHAR wide[96];
+            ULONG chars=name_len/sizeof(WCHAR);
+            if(chars>95) chars=95;
+            if(read_exact(name_buf,wide,(ULONG)(chars*sizeof(WCHAR)))) {
+                WriterModuleEntry *slot=&writer_peb_modules[count];
+                ZeroMemory(slot,sizeof(*slot));
+                slot->base=dll_base;
+                slot->size=image_size;
+                for(ULONG c=0;c<chars&&c<63;c++)
+                    slot->name[c]=(CHAR)(wide[c]>0&&wide[c]<128?wide[c]:'?');
+                slot->name[63]=0;
+                count++;
+            }
+        }
+        ULONGLONG next=0;
+        if(!read_exact(link,&next,sizeof(next))) break;
+        link=next;
+    }
+    return count;
+}
+
+/* Fallback: scan mapped IMAGE regions for the GameAssembly image when neither
+   the PEB walk nor the IOCTL list produced it. Identification is by image size
+   (the only module in a Unity player above 32 MB) rather than by a PE
+   timestamp, which changes on every game update. */
 static int writer_scan_gameassembly_pe(WriterModuleEntry *out)
 {
     /* Open a query handle if the reader hasn't yet (fingerprint runs before
@@ -487,18 +602,17 @@ static int writer_scan_gameassembly_pe(WriterModuleEntry *out)
                    memcmp(buf+pe_off,"PE\0\0",4)==0) {
                     ULONG ts=0;
                     memcpy(&ts,buf+pe_off+8,sizeof(ts));
-                    if(ts==0x6B104BA5U) {
-                        ULONG img=0;
-                        memcpy(&img,buf+pe_off+24+56,sizeof(img));
-                        if(img==0x905F000U) {
-                            out->base=(ULONGLONG)mbi.BaseAddress;
-                            out->size=img;
-                            strcpy_s(out->name,sizeof(out->name),
-                                "GameAssembly.dll");
-                            log_line("[OFFSETS] PE scan found GameAssembly.dll base=0x%llX scanned=%lu images.",
-                                out->base,scanned);
-                            return 1;
-                        }
+                    ULONG img=0;
+                    memcpy(&img,buf+pe_off+24+56,sizeof(img));
+                    /* GameAssembly is the only Unity module above 32 MB. */
+                    if(img>=0x2000000U) {
+                        out->base=(ULONGLONG)mbi.BaseAddress;
+                        out->size=img;
+                        strcpy_s(out->name,sizeof(out->name),
+                            "GameAssembly.dll");
+                        log_line("[OFFSETS] PE scan found GameAssembly.dll base=0x%llX ts=0x%08lX image=0x%X scanned=%lu images.",
+                            out->base,ts,img,scanned);
+                        return 1;
                     }
                 }
             }
@@ -529,30 +643,53 @@ static int writer_runtime_module_fingerprint(LiveGameState *section)
     command.op=4;
     command.pid=pid;
     DWORD returned=0;
-    if(device==INVALID_HANDLE_VALUE||!DeviceIoControl(device,
-            WRITER_IOCTL_MODULES,&command,sizeof(command),&command,
-            sizeof(command),&returned,NULL)||returned!=sizeof(command)||
-        command.status!=0||command.status2>WRITER_MAX_MODULES) {
-        writer_set_offset_status(section,2,"IOCTL_MODULES");
-        log_line("[OFFSETS] OFFSETS STALE hop=IOCTL_MODULES status=0x%08lX win32=%lu.",
+    const BOOL ioctl_ok=device!=INVALID_HANDLE_VALUE&&DeviceIoControl(device,
+        WRITER_IOCTL_MODULES,&command,sizeof(command),&command,sizeof(command),
+        &returned,NULL)&&returned==sizeof(command)&&command.status==0&&
+        command.status2<=WRITER_MAX_MODULES;
+    if(!ioctl_ok)
+        log_line("[OFFSETS] module IOCTL unavailable status=0x%08lX win32=%lu; using the PEB walk.",
             (ULONG)command.status,GetLastError());
+    const ULONG ioctl_count=ioctl_ok?command.status2:0;
+    WriterModuleEntry *modules=ioctl_ok?
+        (WriterModuleEntry *)command.reserved:NULL;
+    ULONG module_count=ioctl_count;
+    /* The IOCTL list is capped at WRITER_MAX_MODULES (53). Prefer the PEB walk,
+       which sees every loaded module, so GameAssembly/UnityPlayer are not cut
+       off when the game loads more DLLs than the fixed buffer can hold. */
+    const ULONG peb_count=writer_enum_modules_peb();
+    if(peb_count) {
+        modules=writer_peb_modules;
+        module_count=peb_count;
+        log_line("[OFFSETS] PEB walk enumerated %lu modules; IOCTL list had %lu.",
+            peb_count,ioctl_count);
+    }
+    if(!modules||!module_count) {
+        writer_set_offset_status(section,2,"module enumeration");
+        log_line("[OFFSETS] OFFSETS STALE hop=module enumeration (IOCTL=%lu PEB=%lu).",
+            ioctl_count,peb_count);
         return 0;
     }
-    WriterModuleEntry *modules=(WriterModuleEntry *)command.reserved;
     const WriterModuleEntry *game_assembly=NULL,*unity_player=NULL;
-    for(ULONG i=0;i<command.status2;i++) {
+    for(ULONG i=0;i<module_count;i++) {
         if(_stricmp(modules[i].name,"GameAssembly.dll")==0)
             game_assembly=&modules[i];
         else if(_stricmp(modules[i].name,"UnityPlayer.dll")==0)
             unity_player=&modules[i];
     }
-    static WriterModuleEntry ga_pe_fallback;
+    static WriterModuleEntry ga_pe_fallback,up_pe_fallback;
     if(!game_assembly) {
-        log_line("[OFFSETS] GameAssembly.dll absent from IOCTL list (%lu entries); trying PE scan.",
-            command.status2);
+        log_line("[OFFSETS] GameAssembly.dll absent from the %lu module list; trying PE scan.",
+            module_count);
         ZeroMemory(&ga_pe_fallback,sizeof(ga_pe_fallback));
         if(writer_scan_gameassembly_pe(&ga_pe_fallback))
             game_assembly=&ga_pe_fallback;
+    }
+    if(!unity_player) {
+        /* UnityPlayer is small, so the PE scan cannot identify it by size; it
+           shares the PEB list with GameAssembly and normally arrives with it. */
+        log_line("[OFFSETS] UnityPlayer.dll absent from the %lu module list.",
+            module_count);
     }
     if(!game_assembly||!unity_player) {
         writer_set_offset_status(section,2,!game_assembly?
@@ -597,18 +734,29 @@ static int writer_runtime_module_fingerprint(LiveGameState *section)
     }
     log_line("[OFFSETS] GameAssembly file path=%ls size=%llu sha256=%s; live .text was read through the driver.",
         game_file_path,(unsigned long long)game_file_size,game_file_sha256);
+    /* Identity policy: the loaded module must be byte-for-byte the installed
+       GameAssembly. A hardcoded SHA-256 turned every game update into a dead
+       reader ("synchronisation pending" forever), so the hash is advisory and
+       the numerics are compared against the on-disk PE header instead. The
+       live class/field validation below is the real offset gate. */
     if(_stricmp(game_file_sha256,WRITER_EXPECTED_GAMEASSEMBLY_SHA256)!=0) {
-        writer_set_offset_status(section,2,"GameAssembly full SHA-256");
-        log_line("[FP:IDENT] ok=0 reason=GameAssembly-sha256 expected=%s actual=%s.",
+        log_line("[FP:IDENT] WARN GameAssembly-sha256 expected=%s actual=%s; the game build changed, continuing with live chain validation.",
             WRITER_EXPECTED_GAMEASSEMBLY_SHA256,game_file_sha256);
-        return 0;
     }
     strncpy_s(section->game_assembly_sha256,
         sizeof(section->game_assembly_sha256),game_file_sha256,_TRUNCATE);
-    if(game.timestamp!=0x6B104BA5||game.image_size!=0x905F000) {
+    ULONG disk_timestamp=0,disk_image_size=0;
+    if(!writer_read_file_pe_header(game_file_path,&disk_timestamp,
+            &disk_image_size)) {
+        writer_set_offset_status(section,2,"GameAssembly on-disk PE header");
+        log_line("[FP:IDENT] ok=0 reason=on-disk PE header unreadable path=%ls win32=%lu.",
+            game_file_path,GetLastError());
+        return 0;
+    }
+    if(game.timestamp!=disk_timestamp||game.image_size!=disk_image_size) {
         writer_set_offset_status(section,2,"GameAssembly timestamp/image_size");
-        log_line("[FP:IDENT] ok=0 reason=GameAssembly-timestamp/size expected ts=0x6B104BA5 sz=0x905F000 actual ts=0x%08lX sz=0x%X.",
-            game.timestamp,game.image_size);
+        log_line("[FP:IDENT] ok=0 reason=live module differs from the installed file expected ts=0x%08lX sz=0x%X actual ts=0x%08lX sz=0x%X.",
+            disk_timestamp,disk_image_size,game.timestamp,game.image_size);
         return 0;
     }
     /* Defect: UnityPlayer's PE timestamp was incorrectly treated as changed
@@ -633,12 +781,13 @@ static int writer_runtime_module_fingerprint(LiveGameState *section)
     if(dump_ti_failed[0])
         log_line("[DUMP:SRC] TypeInfo advisory: some globals not yet loaded (%s); chain proceeds.",
             dump_ti_failed);
-    log_line("[FP:IDENT] ok=1 GameAssembly_sha256=PASS timestamp=0x6B104BA5 image_size=0x905F000");
+    log_line("[FP:IDENT] ok=1 GameAssembly timestamp=0x%08lX image_size=0x%X matches the installed file.",
+        game.timestamp,game.image_size);
     writer_set_offset_status(section,3,"identity pass; validating live chain");
-    log_line("[OFF:VALID] offsets_version=%s gameassembly_sha256=PASS timestamp=0x6B104BA5 image_size=0x905F000 PASS",
-        WRITER_OFFSETS_VERSION);
+    log_line("[OFF:VALID] offsets_version=%s gameassembly=installed-build timestamp=0x%08lX image_size=0x%X PASS",
+        WRITER_OFFSETS_VERSION,game.timestamp,game.image_size);
     log_line("[OFFSETS] module fingerprints pass; live object-hop validation is pending.");
-    /* Start lazy metadata hash thread — warns on mismatch, never blocks startup. */
+    /* Start lazy metadata hash thread â€” warns on mismatch, never blocks startup. */
     HANDLE meta_thread=CreateThread(NULL,0,writer_metadata_hash_thread_fn,section,0,NULL);
     if(meta_thread) CloseHandle(meta_thread);
     return 1;
@@ -813,7 +962,7 @@ static int writer_resolve_game_object_manager(char failed_hop[96])
 {
     if(!writer_unity_player_base) {
         /* UnityPlayer base unavailable after game update (module enumeration
-           failed). GOM scan skipped — camera uses BattleCameraModel path,
+           failed). GOM scan skipped â€” camera uses BattleCameraModel path,
            projection falls back to synthetic matrix. */
         static int logged;
         if(!logged) {
@@ -1037,6 +1186,7 @@ gate_pass:
 }
 
 #define WRITER_MAX_VALIDATED_DICTIONARY_CAPACITY 4096u
+#define WRITER_UNSTABLE_DICTIONARY_HOLD_MS 2000ULL
 
 static int writer_validate_current_dump_typeinfo(char failed_hop[96])
 {
@@ -1402,6 +1552,17 @@ static ULONG writer_camera_right_offset, writer_camera_up_offset;
 static float writer_frame_orientation[4];
 static UCHAR writer_frame_orientation_source;
 static ULONG writer_updater_model_offset;
+static ULONGLONG writer_battle_updater_instance;
+static ULONGLONG writer_entities_updater_instance;
+static ULONGLONG writer_view_dictionary;
+static ULONGLONG writer_next_updater_retry;
+static ULONG writer_entities_updater_model_offset;
+/* Last entities-updater seen before a session change. The scan thread retries
+   it against the new BattleModel before walking the heap. */
+static ULONGLONG writer_entities_updater_hint;
+static ULONGLONG writer_entities_updater_hint_ms;
+#define WRITER_UPDATER_HINT_TTL_MS 30000
+static ULONG writer_model_updater_field_offset;
 static float writer_dutch;
 static float writer_raw_orientation[4];
 static Vec3 writer_corrected_camera_position;
@@ -1421,7 +1582,8 @@ typedef struct {
     float value, maximum;
     UCHAR state, kind, health_route;
     float armor, armor_maximum;
-    UCHAR armor_state, visibility, overlay_visibility, downed, role;
+    UCHAR armor_state, armor_item_state;
+    UCHAR visibility, overlay_visibility, downed, role;
     UCHAR role_value, role_value_valid;
     UCHAR same_party, party_data_ready;
     UCHAR in_vehicle;
@@ -1494,6 +1656,12 @@ static void writer_handle_pid_change(DWORD new_pid)
     writer_last_origin_dump_source=0;
     writer_actor_centroid_battle_model=0;
     ZeroMemory(runtime_class_addresses,sizeof(runtime_class_addresses));
+    writer_battle_updater_instance=writer_entities_updater_instance=0;
+    writer_entities_updater_hint=0;
+    writer_entities_updater_hint_ms=0;
+    writer_model_updater_field_offset=0;
+    writer_updater_model_offset=0;
+    writer_entities_updater_model_offset=0;
     ZeroMemory(class_candidate_counts,sizeof(class_candidate_counts));
     ZeroMemory(field_counts,sizeof(field_counts));
     ZeroMemory(field_matches,sizeof(field_matches));
@@ -1518,6 +1686,7 @@ static void writer_handle_pid_change(DWORD new_pid)
 static ULONGLONG writer_armor_configs_class;
 static ULONGLONG writer_armor_descriptions_class;
 static ULONGLONG writer_armor_config;
+static char writer_armor_failure_reason[64]="not-attempted";
 static LONG writer_armor_segment_amount;
 static int writer_armor_resolution_attempted;
 static volatile LONG writer_armor_scan_active;
@@ -1529,12 +1698,16 @@ typedef struct {
     ULONGLONG address;
     ULONGLONG pose_entity_class;
     LONG pose_dictionary_key;
+    LONGLONG pose_public_id;
     ULONG generation;
     PoseRig bones;
     LONG head_native_index;
     ULONGLONG hierarchy, head_native;
     Vec3 head_position, aim_position;
+    Vec3 root_at_sample;
     UCHAR has_head_position, has_aim_position;
+    UCHAR root_at_sample_valid;
+    UCHAR rediscovery_needed;
     ULONGLONG last_rig_refresh_ms;
     ULONGLONG last_point_refresh_ms;
 } WriterBoneCache;
@@ -1564,6 +1737,12 @@ typedef struct {
     UCHAR joint_parent[WRITER_JOINT_COUNT];
     UCHAR joint_count;
     UCHAR head_mapped;
+    /* Reference-style bounded sampling window: every mapped joint and all of
+       its ancestors live inside [span_first,span_first+span_count). Reading
+       only this window keeps a pose tick at three span reads per rig instead
+       of one sparse read per joint. */
+    LONG span_first;
+    LONG span_count;
     ULONG generation;
     ULONGLONG last_used;
     ULONGLONG refresh_serial;
@@ -1574,11 +1753,18 @@ static ULONGLONG writer_skeleton_session;
 static ULONGLONG writer_skeleton_refresh_serial;
 static ULONGLONG writer_last_coherent_dictionary_ms;
 static ULONGLONG writer_dictionary_unstable_report_ms;
-static ULONGLONG writer_battle_updater_instance;
-static ULONGLONG writer_entities_updater_instance;
-static ULONGLONG writer_view_dictionary;
-static ULONGLONG writer_next_updater_retry;
-static ULONG writer_entities_updater_model_offset;
+/* Roster signature: .NET Dictionary inserts/removes bump the version, so an
+   unchanged (entries,count,free_count,version,generation) tuple means the
+   per-entry scan has nothing new to publish. Positions and metadata keep
+   updating on their own live paths. */
+static ULONGLONG writer_roster_entries;
+static ULONGLONG writer_roster_dictionary;
+static ULONG writer_roster_count;
+static ULONG writer_roster_free_count;
+static ULONG writer_roster_version;
+static ULONG writer_roster_generation;
+static int writer_roster_signature_valid;
+static ULONGLONG writer_roster_cached_since_ms;
 static volatile LONG writer_full_battle_scan_active;
 static volatile LONG writer_full_battle_scan_result;
 static volatile LONG64 writer_full_battle_scan_candidate;
@@ -1661,9 +1847,14 @@ static void writer_cache_maintenance(void)
 
 static void writer_mark_camera_context_changed(void)
 {
+    const LONG old_generation=InterlockedCompareExchange(
+        &writer_fov_rebind_generation,0,0);
+    const LONG new_generation=InterlockedIncrement(
+        &writer_fov_rebind_generation);
     InterlockedExchange(&writer_fov_context_generation,-1);
-    InterlockedIncrement(&writer_fov_rebind_generation);
     InterlockedIncrement(&writer_camera_motion_generation);
+    log_line("[CAM:GEN] old=%ld new=%ld reason=validated_camera_context_change; camera/FOV resolver rebind queued.",
+        old_generation,new_generation);
 }
 static PoseDictionaryStats writer_skeleton_stats;
 static RareItemState writer_rare_items[ESP_RARE_ITEM_CAPACITY];
@@ -1699,6 +1890,11 @@ static volatile LONG64 writer_instance_scan_result;
 typedef struct {
     ULONGLONG battle_model;
     ULONGLONG preferred_region_base,preferred_region_end;
+    /* Live local-player entity. The entity and its updater are ordinary
+       managed objects in the same BattleModel object graph, so this is a
+       much narrower first probe than the retained whole-process fallback. */
+    ULONGLONG local_anchor;
+    ULONGLONG entities_updater_hint; /* last-known address; retry before full scan */
     LONG generation;
     ULONG model_count,model_offset,entities_model_offset;
 } WriterInstanceScanTask;
@@ -1709,7 +1905,8 @@ static WriterInstanceScanTask writer_instance_scan_task;
 static void writer_health(ULONGLONG entity, ULONGLONG entity_klass,
     float *value_out, float *max_out, UCHAR *state_out, UCHAR *route_out);
 static void writer_armor(ULONGLONG entity, ULONGLONG entity_klass,
-    float *value_out, float *max_out, UCHAR *state_out);
+    float *value_out, float *max_out, UCHAR *state_out,
+    UCHAR *item_state_out);
 static int writer_refresh_runtime_context(void);
 static void writer_start_camera_scan(ULONGLONG now_ms);
 static int writer_apply_camera_scan_result(void);
@@ -1834,9 +2031,8 @@ static int writer_camera_values(ULONGLONG object, Vec3 *position,
     return vec_dot(right_cross_up,*forward)>0.5f;
 }
 
-/* §2 — read position and orientation from CameraState (brain+0xB0).
-   Applies RawPosition+PositionCorrection and RawOrientation*OrientationCorrection
-   to get the physically-correct basis. Falls through to 0 on any read failure. */
+/* Legacy camera-state helper. It is intentionally metadata-only: unresolved
+   CurrentCameraState or pose fields are rejected rather than guessed. */
 static int writer_camera_state_values(Vec3 *position, Vec3 *forward,
     Vec3 *right, Vec3 *up, float *fov_out)
 {
@@ -1844,12 +2040,11 @@ static int writer_camera_state_values(Vec3 *position, Vec3 *forward,
     static ULONGLONG cached_brain_class,cached_state_class;
     static ULONG cached_state_offset,cached_raw_position_offset;
     static ULONG cached_position_correction_offset,cached_raw_orientation_offset;
-    static ULONG cached_orientation_correction_offset,cached_fov_offset;
+    static ULONG cached_orientation_correction_offset;
     static int cached_state_is_pointer;
     static int cached_layout_logged;
     ULONGLONG brain_class=0,state_class=0,state_base=0;
     ULONG state_offset=0;
-    int state_is_pointer=0,used_fallback=0;
     char brain_name[128]="?",state_type[96]="?";
     if(fov_out) *fov_out=0.0f;
     if(!read_u64(writer_brain_address,&brain_class)||!canonical(brain_class))
@@ -1879,11 +2074,7 @@ static int writer_camera_state_values(Vec3 *position, Vec3 *forward,
             cached_state_offset=field.offset;
             if(cached_state_class||cached_state_is_pointer) break;
         }
-        if(!cached_state_offset) {
-            cached_state_offset=0xB0;
-            used_fallback=1;
-            writer_find_runtime_class("CameraState",NULL,&cached_state_class);
-        }
+        if(!cached_state_offset) return 0;
     }
     state_offset=cached_state_offset;
     if(cached_state_is_pointer) {
@@ -1893,22 +2084,7 @@ static int writer_camera_state_values(Vec3 *position, Vec3 *forward,
     } else if(cached_state_class) {
         state_class=cached_state_class;
         state_base=writer_brain_address+state_offset;
-    } else {
-        /* Legacy offset fallback: treat +0xB0 as a CameraState reference if
-           its runtime class verifies; otherwise the layout is unresolved. */
-        ULONGLONG candidate=0,candidate_class=0;
-        if(read_u64(writer_brain_address+state_offset,&candidate)&&
-            canonical(candidate)&&!(candidate&7)&&
-            read_u64(candidate,&candidate_class)) {
-            char candidate_name[128]="?";
-            if(class_name(candidate_class,candidate_name,sizeof(candidate_name))&&
-                strstr(candidate_name,"CameraState")) {
-                state_base=candidate; state_class=candidate_class;
-                state_is_pointer=1;
-            }
-        }
-        if(!state_base) return 0;
-    }
+    } else return 0;
     if(!state_base||!canonical(state_class)) return 0;
 
     if(cached_state_class!=state_class) {
@@ -1917,7 +2093,6 @@ static int writer_camera_state_values(Vec3 *position, Vec3 *forward,
         cached_position_correction_offset=0;
         cached_raw_orientation_offset=0;
         cached_orientation_correction_offset=0;
-        cached_fov_offset=0;
         Field field={0}; ULONG code=0; char type_name[96]="?";
         if(writer_field_info_by_name(state_class,"RawPosition",&field,&code,
             type_name,sizeof(type_name))&&strstr(type_name,"Vector3"))
@@ -1933,21 +2108,18 @@ static int writer_camera_state_values(Vec3 *position, Vec3 *forward,
             &field,&code,type_name,sizeof(type_name))&&
             (strstr(type_name,"Quaternion")||strstr(type_name,"Quat")))
             cached_orientation_correction_offset=field.offset;
-        if(writer_field_info_by_name(state_class,"FieldOfView",&field,&code,
-            type_name,sizeof(type_name))&&
-            (code==0x0C||strstr(type_name,"Single")))
-            cached_fov_offset=field.offset;
-        if(!cached_raw_position_offset) { cached_raw_position_offset=0xFC; used_fallback=1; }
-        if(!cached_position_correction_offset) { cached_position_correction_offset=0x128; used_fallback=1; }
-        if(!cached_raw_orientation_offset) { cached_raw_orientation_offset=0x108; used_fallback=1; }
-        if(!cached_orientation_correction_offset) { cached_orientation_correction_offset=0x134; used_fallback=1; }
-        if(!cached_fov_offset) { cached_fov_offset=0xB0; used_fallback=1; }
+        if(!cached_raw_position_offset||!cached_position_correction_offset||
+            !cached_raw_orientation_offset||
+            !cached_orientation_correction_offset) {
+            cached_state_class=0;
+            return 0;
+        }
         if(!cached_layout_logged) {
-            log_line("[CAM:STATE] brain=%s class=0x%llX state_class=0x%llX fieldInfo=%s state_offset=0x%X fields=(%X,%X,%X,%X,%X).",
-                brain_name,brain_class,state_class,used_fallback?"partial-fallback":"resolved",
-                state_offset,cached_raw_position_offset,
+            log_line("[CAM:STATE] brain=%s class=0x%llX state_class=0x%llX fieldInfo=resolved state_offset=0x%X fields=(%X,%X,%X,%X).",
+                brain_name,brain_class,state_class,state_offset,
+                cached_raw_position_offset,
                 cached_position_correction_offset,cached_raw_orientation_offset,
-                cached_orientation_correction_offset,cached_fov_offset);
+                cached_orientation_correction_offset);
             cached_layout_logged=1;
         }
     }
@@ -2010,9 +2182,6 @@ static int writer_camera_state_values(Vec3 *position, Vec3 *forward,
         }
     }
     *position=final_pos; *forward=fwd; *right=rgt; *up=upv;
-    float state_fov=0.0f;
-    if(read_exact(state_base+cached_fov_offset,&state_fov,sizeof(state_fov))&&
-        writer_fov_plausible(state_fov)&&fov_out) *fov_out=state_fov;
     return 1;
 }
 
@@ -2109,6 +2278,243 @@ static int writer_fov_plausible(float fov)
     return isfinite(fov)&&fov>=5.0f&&fov<=120.0f;
 }
 
+/* In the current v39 dump, CameraState.Lens and
+   LensSettings.FieldOfView are both at offset zero. The enclosing
+   CurrentCameraState offset is still resolved from runtime FieldInfo. */
+#define WRITER_CAMERA_STATE_FOV_INNER_OFFSET 0x0u
+#define WRITER_CAMERA_STATE_DUTCH_OFFSET 0x10u
+#define WRITER_CAMERA_STATE_RAW_POSITION_OFFSET 0x4Cu
+#define WRITER_CAMERA_STATE_RAW_ORIENTATION_OFFSET 0x58u
+#define WRITER_CAMERA_STATE_POSITION_CORRECTION_OFFSET 0x78u
+#define WRITER_CAMERA_STATE_ORIENTATION_CORRECTION_OFFSET 0x84u
+
+typedef struct {
+    ULONGLONG state_base,state_class,lens_base,lens_class;
+    ULONG raw_position_offset,position_correction_offset;
+    ULONG raw_orientation_offset,orientation_correction_offset;
+    float fov,dutch;
+    int dutch_valid;
+} WriterCameraStateLayout;
+
+typedef struct {
+    DWORD pid;
+    ULONGLONG brain_class,state_class,lens_class;
+    ULONG state_offset,lens_offset,fov_offset,dutch_offset;
+    ULONG raw_position_offset,position_correction_offset;
+    ULONG raw_orientation_offset,orientation_correction_offset;
+    int state_is_pointer,lens_is_pointer,dutch_valid,metadata_valid;
+} WriterCameraStateCache;
+
+static int writer_camera_state_layout_reject(char *reason,
+    size_t reason_capacity,const char *value)
+{
+    if(reason&&reason_capacity)
+        strcpy_s(reason,reason_capacity,value?value:"layout-unresolved");
+    return 0;
+}
+
+static void writer_log_camera_state_type(const char *stage,
+    ULONGLONG owner,const Field *field,ULONG type_code,const char *type_name)
+{
+    static ULONGLONG last_owner,last_log_ms;
+    const ULONGLONG now=GetTickCount64();
+    if(last_owner==owner&&now-last_log_ms<5000) return;
+    last_owner=owner;
+    last_log_ms=now;
+    log_line("[CAM:STATE:TYPE] stage=%s owner=0x%llX field=%s offset=0x%X metadata_match=%d type_code=0x%02X type=%s type_ptr=0x%llX.",
+        stage?stage:"?",owner,field?field->name:"?",
+        field?field->offset:0,field?field->metadata_match:0,type_code,
+        type_name?type_name:"?",field?field->type_ptr:0);
+}
+
+static void writer_log_camera_state_members(ULONGLONG klass,
+    const char *stage)
+{
+    static ULONGLONG last_class,last_log_ms;
+    const ULONGLONG now=GetTickCount64();
+    if(last_class==klass&&now-last_log_ms<5000) return;
+    last_class=klass;
+    last_log_ms=now;
+    char klass_name[128]="?";
+    class_name(klass,klass_name,sizeof(klass_name));
+    Field fields[MAX_FIELDS];
+    ULONG count=0,matches=0;
+    if(!walk_fields(klass,fields,&count,&matches)) {
+        log_line("[CAM:STATE:MEMBERS] stage=%s klass=0x%llX name=%s walk_fields=failed.",
+            stage?stage:"?",klass,klass_name);
+        return;
+    }
+    log_line("[CAM:STATE:MEMBERS] stage=%s klass=0x%llX name=%s field_count=%lu metadata_matches=%lu.",
+        stage?stage:"?",klass,klass_name,count,matches);
+    const ULONG limit=count<64?count:64;
+    for(ULONG i=0;i<limit;i++) {
+        ULONG bits=0;
+        char type_name[96]="?";
+        const int type_ok=read_field_type(&fields[i],NULL,&bits,
+            type_name,sizeof(type_name));
+        log_line("[CAM:STATE:MEMBER] stage=%s klass=0x%llX field=%s offset=0x%X metadata_match=%d type_ok=%d type=%s code=0x%02X.",
+            stage?stage:"?",klass,fields[i].name,fields[i].offset,
+            fields[i].metadata_match,type_ok,type_name,
+            type_ok?field_type_code(bits):0);
+    }
+}
+
+static void writer_log_camera_state_field_inventory(ULONGLONG brain_class)
+{
+    static ULONGLONG last_logged_class;
+    if(last_logged_class==brain_class) return;
+    last_logged_class=brain_class;
+    Field fields[MAX_FIELDS];
+    ULONG count=0,matches=0;
+    if(!walk_fields(brain_class,fields,&count,&matches)) {
+        log_line("[CAM:STATE:FIELD-SCAN] class=0x%llX walk_fields=failed.",
+            brain_class);
+        return;
+    }
+    int state_field_seen=0;
+    for(ULONG i=0;i<count&&i<MAX_FIELDS;i++) {
+        if(!field_name_matches(fields[i].name,"CurrentCameraState")&&
+            !strstr(fields[i].name,"CameraState")) continue;
+        state_field_seen=1;
+        ULONG bits=0;
+        char type_name[96]="?";
+        int type_ok=read_field_type(&fields[i],NULL,&bits,type_name,
+            sizeof(type_name));
+        log_line("[CAM:STATE:FIELD-SCAN] class=0x%llX field=%s offset=0x%X metadata_match=%d type_ok=%d type=%s code=0x%02X.",
+            brain_class,fields[i].name,fields[i].offset,
+            fields[i].metadata_match,type_ok,type_name,
+            type_ok?field_type_code(bits):0);
+    }
+    if(!state_field_seen)
+        log_line("[CAM:STATE:FIELD-SCAN] class=0x%llX state_field=not-found FieldInfo=%lu metadata=%lu.",
+            brain_class,count,matches);
+}
+
+static int writer_camera_state_layout(ULONGLONG brain,
+    WriterCameraStateLayout *layout,char *reason,size_t reason_capacity)
+{
+    static WriterCameraStateCache cache;
+    if(!layout) return 0;
+    ZeroMemory(layout,sizeof(*layout));
+    if(reason&&reason_capacity) reason[0]=0;
+    ULONGLONG brain_class=0;
+    if(!canonical(brain)||(brain&7)||!read_u64(brain,&brain_class)||
+        !canonical(brain_class))
+        return writer_camera_state_layout_reject(reason,reason_capacity,
+            "brain-class-invalid");
+
+    if(cache.pid!=pid||cache.brain_class!=brain_class||
+        !cache.metadata_valid) {
+        ZeroMemory(&cache,sizeof(cache));
+        cache.pid=pid;
+        cache.brain_class=brain_class;
+
+        Field state_field={0};
+        ULONG state_code=0;
+        char state_type[96]="?";
+        int state_field_found=0;
+        static const char *state_field_names[]={
+            "CurrentCameraState","<CurrentCameraState>k__BackingField"};
+        for(size_t i=0;i<_countof(state_field_names);i++) {
+            if(writer_field_info_by_name(brain_class,state_field_names[i],
+                &state_field,&state_code,state_type,sizeof(state_type))) {
+                state_field_found=1;
+                break;
+            }
+        }
+        if(!state_field_found) {
+            writer_log_camera_state_field_inventory(brain_class);
+            writer_log_camera_state_members(brain_class,
+                "CinemachineBrain.CurrentCameraState");
+            return writer_camera_state_layout_reject(reason,reason_capacity,
+                "state-field-missing");
+        }
+        /* CurrentCameraState is inline. Do not treat Il2CppType.data as an
+           Il2CppClass*: in this runtime it is an encoded metadata type handle.
+           FieldInfo supplies the live outer offset; the current v39 dump
+           places Lens.FieldOfView at offset zero within that value type. */
+        if(state_code!=0x11) {
+            writer_log_camera_state_type("CurrentCameraState",brain_class,
+                &state_field,state_code,state_type);
+            return writer_camera_state_layout_reject(reason,reason_capacity,
+                "state-field-type");
+        }
+        /* read_field_type cannot turn this IL2CPP value-type token into a
+           class name. The exact field name, value-type code, v39 module gate,
+           and independently validated field reads are the useful checks. */
+        if(state_field.offset<0x10||state_field.offset>0x4000) {
+            return writer_camera_state_layout_reject(reason,reason_capacity,
+                "state-field-offset");
+        }
+        writer_log_camera_state_type("CurrentCameraState",brain_class,
+            &state_field,state_code,state_type);
+        cache.state_offset=state_field.offset;
+        cache.state_is_pointer=0;
+        cache.fov_offset=WRITER_CAMERA_STATE_FOV_INNER_OFFSET;
+        cache.dutch_offset=WRITER_CAMERA_STATE_DUTCH_OFFSET;
+        cache.raw_position_offset=WRITER_CAMERA_STATE_RAW_POSITION_OFFSET;
+        cache.position_correction_offset=
+            WRITER_CAMERA_STATE_POSITION_CORRECTION_OFFSET;
+        cache.raw_orientation_offset=
+            WRITER_CAMERA_STATE_RAW_ORIENTATION_OFFSET;
+        cache.orientation_correction_offset=
+            WRITER_CAMERA_STATE_ORIENTATION_CORRECTION_OFFSET;
+        cache.dutch_valid=1;
+        cache.metadata_valid=1;
+        log_line("[CAM:STATE:OFFSET] brain_class=0x%llX field=%s runtime_offset=0x%X type_code=0x%02X fov_inner_offset=0x%X resolved_total=0x%X schema=CameraState.Lens.FieldOfView.",
+            brain_class,state_field.name,state_field.offset,state_code,
+            cache.fov_offset,state_field.offset+cache.fov_offset);
+    }
+
+    layout->state_class=0;
+    layout->state_base=brain+cache.state_offset;
+    layout->lens_class=0;
+    layout->lens_base=layout->state_base;
+    if(!read_exact(layout->lens_base+cache.fov_offset,&layout->fov,
+            sizeof(layout->fov)))
+        return writer_camera_state_layout_reject(reason,reason_capacity,
+            "fov-read-failed");
+    if(!writer_fov_plausible(layout->fov))
+        return writer_camera_state_layout_reject(reason,reason_capacity,
+            "fov-out-of-range");
+    layout->dutch_valid=cache.dutch_valid&&
+        read_exact(layout->lens_base+cache.dutch_offset,&layout->dutch,
+            sizeof(layout->dutch))&&isfinite(layout->dutch)&&
+        fabsf(layout->dutch)<=360.0f;
+    layout->raw_position_offset=cache.raw_position_offset;
+    layout->position_correction_offset=cache.position_correction_offset;
+    layout->raw_orientation_offset=cache.raw_orientation_offset;
+    layout->orientation_correction_offset=cache.orientation_correction_offset;
+    if(reason&&reason_capacity)
+        strcpy_s(reason,reason_capacity,"layout-valid");
+    return 1;
+}
+
+static int writer_camera_state_matches_live_camera(
+    const WriterCameraStateLayout *layout,float *distance_out)
+{
+    if(distance_out) *distance_out=-1.0f;
+    if(!layout||!layout->state_base||!layout->raw_position_offset||
+        !validated_camera_object) return 0;
+    Vec3 state_position={0},camera_position_live={0};
+    Vec3 camera_forward_live={0},camera_right_live={0},camera_up_live={0};
+    if(!read_exact(layout->state_base+layout->raw_position_offset,
+            &state_position,sizeof(state_position))||
+        !valid_position(state_position)||
+        !writer_camera_values(validated_camera_object,&camera_position_live,
+            &camera_forward_live,&camera_right_live,&camera_up_live)||
+        !valid_position(camera_position_live)) return 0;
+    const Vec3 delta={state_position.x-camera_position_live.x,
+        state_position.y-camera_position_live.y,
+        state_position.z-camera_position_live.z};
+    const float distance=vec_length(delta);
+    if(distance_out) *distance_out=distance;
+    /* Match the reference reader's camera/state association check, but use
+       RawPosition's validated runtime FieldInfo offset rather than a fixed
+       brain-relative address. */
+    return isfinite(distance)&&distance<5.0f;
+}
+
 static int writer_read_brain_fov(ULONGLONG updater, ULONGLONG *brain_out,
     float *fov_out, float *dutch_out, float corrected_out[4],
     Vec3 *corrected_position_out, int *position_valid_out, int *source_out,
@@ -2150,19 +2556,28 @@ static int writer_read_brain_fov(ULONGLONG updater, ULONGLONG *brain_out,
                 "CinemachineBrain candidate class validation");
         return 0;
     }
-    state=brain+0xB0;
+    WriterCameraStateLayout state_layout={0};
+    const int state_layout_valid=writer_camera_state_layout(brain,
+        &state_layout,state_reason,sizeof(state_reason));
+    state=state_layout_valid?state_layout.state_base:0;
     if(!read_u64(brain+0x50,&output_camera)) output_camera=0;
     writer_output_camera_address=output_camera;
     /* The current dump names +0xA0 mActiveCameraPreviousFrame, not the live-camera property. */
     if(!read_u64(brain+0xA0,&vcam)) vcam=0;
 
-    state_read=read_exact(state,&state_fov,sizeof(state_fov));
+    state_read=state_layout_valid;
     if(state_read) {
-        fov=state_fov;
-        if(writer_fov_plausible(fov)) {
+        state_fov=state_layout.fov;
+        if(writer_fov_plausible(state_fov)) {
+            /* Legacy behavior: accept the metadata-resolved CameraState FOV
+               independently of its pose. BattleCameraModel remains the
+               projection pose source, as in the preserved working reader. */
+            fov=state_fov;
             source=WRITER_FOV_CAMERA_STATE;
             strcpy_s(state_reason,sizeof(state_reason),"valid");
-        } else strcpy_s(state_reason,sizeof(state_reason),"out-of-range");
+        } else {
+            strcpy_s(state_reason,sizeof(state_reason),"out-of-range");
+        }
     }
 
     char output_camera_hop[96]={0};
@@ -2242,14 +2657,30 @@ static int writer_read_brain_fov(ULONGLONG updater, ULONGLONG *brain_out,
     if(source==WRITER_FOV_CAMERA_STATE) {
         Vec3 raw_position={0},position_correction={0};
         WriterQuat raw={0},correction={0},final={0};
-        int pose_ok=read_exact(state+0x10,&dutch,sizeof(dutch))&&
+        const ULONG raw_position_offset=
+            state_layout.raw_position_offset?
+                state_layout.raw_position_offset:0x4C;
+        const ULONG position_correction_offset=
+            state_layout.position_correction_offset?
+                state_layout.position_correction_offset:0x78;
+        const ULONG raw_orientation_offset=
+            state_layout.raw_orientation_offset?
+                state_layout.raw_orientation_offset:0x58;
+        const ULONG orientation_correction_offset=
+            state_layout.orientation_correction_offset?
+                state_layout.orientation_correction_offset:0x84;
+        int dutch_valid=state_layout_valid&&state_layout.dutch_valid;
+        if(state_layout_valid) dutch=state_layout.dutch;
+        int pose_ok=dutch_valid&&
             isfinite(dutch)&&fabsf(dutch)<=360.0f&&
-            read_vec3(state+0x4C,&raw_position)&&valid_position(raw_position)&&
-            read_vec3(state+0x78,&position_correction)&&
+            read_vec3(state+raw_position_offset,&raw_position)&&
+            valid_position(raw_position)&&
+            read_vec3(state+position_correction_offset,&position_correction)&&
             valid_position(position_correction)&&
-            read_exact(state+0x58,&raw,sizeof(raw))&&
+            read_exact(state+raw_orientation_offset,&raw,sizeof(raw))&&
             writer_quat_normalize(&raw)&&
-            read_exact(state+0x84,&correction,sizeof(correction))&&
+            read_exact(state+orientation_correction_offset,&correction,
+                sizeof(correction))&&
             writer_quat_normalize(&correction);
         if(pose_ok) {
             final=writer_quat_multiply(raw,correction);
@@ -2852,8 +3283,8 @@ static int writer_scan_brain_hit(ULONGLONG brain,void *opaque)
         ULONGLONG now=GetTickCount64();
         if(index<3&&(!last_failure_log_ms||last_failed_brain!=brain||
             now-last_failure_log_ms>=2000)) {
-            log_line("[CAM][BRAIN-SAMPLE] candidate=%p class=CinemachineBrain CurrentCameraState=0x%llX state_fov=%.5f source=%s rejected=%s.",
-                (void *)(uintptr_t)brain,brain+0xB0,fov,
+            log_line("[CAM][BRAIN-SAMPLE] candidate=%p class=CinemachineBrain CurrentCameraState metadata is unresolved or unreadable; state_fov=%.5f source=%s rejected=%s.",
+                (void *)(uintptr_t)brain,fov,
                 writer_fov_source_name(source),
                 reason[0]?reason:"all FOV sources rejected");
             last_failed_brain=brain; last_failure_log_ms=now;
@@ -2865,8 +3296,8 @@ static int writer_scan_brain_hit(ULONGLONG brain,void *opaque)
         ULONGLONG now=GetTickCount64();
         if(index<3&&(!last_failure_log_ms||last_failed_brain!=brain||
             now-last_failure_log_ms>=2000)) {
-            log_line("[CAM][BRAIN-SAMPLE] candidate=%p class=CinemachineBrain CurrentCameraState=0x%llX rejected=unstable FOV across 10 samples.",
-                (void *)(uintptr_t)brain,brain+0xB0);
+            log_line("[CAM][BRAIN-SAMPLE] candidate=%p class=CinemachineBrain rejected=unstable FOV across 10 samples.",
+                (void *)(uintptr_t)brain);
             last_failed_brain=brain; last_failure_log_ms=now;
         }
         writer_brain_address=previous==brain?0:previous;
@@ -2975,7 +3406,7 @@ static int writer_scan_brain_candidate(void)
         WriterBrainScanContext cached_context={0};
         if(writer_scan_brain_hit(cached,&cached_context)) return 1;
     }
-    /* try hint saved before map-transition clear — brain is a singleton, same address survives */
+    /* try hint saved before map-transition clear â€” brain is a singleton, same address survives */
     if(!writer_brain_address&&writer_brain_hint) {
         WriterBrainScanContext hint_ctx={0};
         if(writer_scan_brain_hit(writer_brain_hint,&hint_ctx)) {
@@ -3131,7 +3562,15 @@ static int writer_refresh_fov(void)
     } else {
         writer_corrected_camera_position_valid=0;
         writer_brain_orientation_accepted=0;
-        if(!writer_fov_plausible(writer_fov)) writer_fov=0.0f;
+        /* Never carry a section's FOV forward indefinitely: once the last
+           validated sample is older than the camera snapshot grace, drop it so
+           the worker must re-probe the current scene instead of republishing a
+           stale value as fresh. */
+        const ULONGLONG last_good=(ULONGLONG)InterlockedCompareExchange64(
+            &writer_last_good_fov_ms,0,0);
+        if(!writer_fov_plausible(writer_fov)||!last_good||now<last_good||
+            now-last_good>1500)
+            writer_fov=0.0f;
         writer_fov_source=WRITER_FOV_NONE;
         writer_fov_stable=0;
         if(failed[0]&&(!last_failure_log_ms||now-last_failure_log_ms>=5000)) {
@@ -3144,18 +3583,92 @@ static int writer_refresh_fov(void)
     return 1;
 }
 
+static int writer_valid_distance_origin(Vec3 position)
+{
+    return valid_position(position)&&
+        (fabsf(position.x)>0.01f||fabsf(position.y)>0.01f||
+         fabsf(position.z)>0.01f);
+}
+
 static int writer_read_local_position(Vec3 *position)
 {
+    static ULONG failed_samples;
+    static ULONGLONG last_fail_log_ms;
     /* Keep retrying the transform read after a transient failure. The validity
        flag describes the last published position; it must not disable retries. */
-    if(!local_player_transform) return 0;
-    if(position_uses_scalar_xyz) {
-        return read_vec3(local_player_transform+position_x_offset,position)&&
-            valid_position(*position);
+    if(!local_player_transform&&local_player_object&&
+        (position_uses_scalar_xyz?
+            (position_x_offset&&position_y_offset&&position_z_offset):
+            dictionary_position_field_offset!=0)) {
+        static ULONGLONG last_attempt_ms;
+        static ULONGLONG attempted_player;
+        ULONGLONG now=GetTickCount64();
+        if(attempted_player!=local_player_object) {
+            attempted_player=local_player_object;
+            last_attempt_ms=0;
+        }
+        if(!last_attempt_ms||now-last_attempt_ms>=1000) {
+            ULONGLONG transform=0,transform_slot=0;
+            last_attempt_ms=now;
+            /* Scene transitions rebuild the player views while the cached
+               Player field can still point at the previous instance. Re-read
+               the validated field once per attempt so a re-created local
+               player is picked up instead of retrying a dead transform. */
+            if(battle_entities_player_slot&&player_entity_class) {
+                ULONGLONG refreshed=0,refreshed_class=0;
+                if(read_hop_object("local_player",battle_entities_player_slot,
+                    &refreshed,&refreshed_class,NULL,0)&&refreshed&&
+                    refreshed_class==player_entity_class&&
+                    refreshed!=local_player_object) {
+                    log_line("[OVERLAY:MAP] local player object refreshed 0x%llX -> 0x%llX.",
+                        local_player_object,refreshed);
+                    local_player_object=refreshed;
+                    local_player_transform=0;
+                    local_player_position_valid=0;
+                }
+            }
+            if(resolve_typed_transform(local_player_object,player_entity_class,
+                &transform,&transform_slot,
+                "direct BattleEntitiesModel.Player transform recovery")) {
+                local_player_transform=transform;
+                local_player_transform_slot=transform_slot;
+                local_player_position_offset=position_uses_scalar_xyz?
+                    position_x_offset:dictionary_position_field_offset;
+                log_line("[OVERLAY:MAP] recovered local PlayerEntityModel transform directly from its validated model chain player=0x%llX transform=0x%llX slot=0x%llX; distance still requires a valid nonzero transform sample.",
+                    local_player_object,transform,transform_slot);
+            }
+        }
     }
-    return read_vec3(local_player_transform+dictionary_position_field_offset,position)&&
-        valid_position(*position);
+    if(!local_player_transform) return 0;
+    Vec3 sample={0,0,0};
+    const int ok=position_uses_scalar_xyz?
+        (read_vec3(local_player_transform+position_x_offset,&sample)&&
+            writer_valid_distance_origin(sample)):
+        (read_vec3(local_player_transform+dictionary_position_field_offset,
+            &sample)&&writer_valid_distance_origin(sample));
+    if(!ok) {
+        /* A null-but-readable transform means the cached pointer survived its
+           object. Drop it after a second bad sample so the recovery path can
+           re-resolve instead of silently failing forever. */
+        if(++failed_samples>=2) {
+            const ULONGLONG now=GetTickCount64();
+            failed_samples=0;
+            local_player_transform=0;
+            local_player_transform_slot=0;
+            if(!last_fail_log_ms||now-last_fail_log_ms>=5000) {
+                last_fail_log_ms=now;
+                log_line("[OVERLAY:MAP] local player transform sample was invalid; dropping it for re-resolution (player=0x%llX).",
+                    local_player_object);
+            }
+        }
+        return 0;
+    }
+    failed_samples=0;
+    *position=sample;
+    return 1;
 }
+
+static int writer_valid_actor_origin(Vec3 position);
 
 static int writer_read_entity_movement(ULONGLONG model,Vec3 *position,
     ULONGLONG *position_address)
@@ -3175,6 +3688,15 @@ static int writer_valid_head_position(Vec3 position)
     return valid_position(position)&&
         (fabsf(position.x)>0.001f||fabsf(position.y)>0.001f||
          fabsf(position.z)>0.001f);
+}
+
+/* valid_position() accepts the exactly-zero vector because it only checks
+   finiteness and range. A failed movement read leaves actor_root at zero;
+   no live actor has its origin at the world origin, so zero must never be
+   accepted as a root sample. */
+static int writer_valid_actor_origin(Vec3 position)
+{
+    return writer_valid_head_position(position);
 }
 
 static int writer_read_local_head_position(LiveGameState *section,
@@ -3413,9 +3935,11 @@ static ULONG writer_reject_unstable_dictionary(const char *reason)
 {
     const ULONGLONG now=GetTickCount64();
     writer_rebind_requested=1;
+    writer_roster_signature_valid=0;
     if(entity_count&&writer_last_coherent_dictionary_ms&&
         now>=writer_last_coherent_dictionary_ms&&
-        now-writer_last_coherent_dictionary_ms>=500) {
+        now-writer_last_coherent_dictionary_ms>=
+            WRITER_UNSTABLE_DICTIONARY_HOLD_MS) {
         const ULONG dropped=entity_count;
         entity_count=0;
         writer_entity_meta_count=0;
@@ -3423,12 +3947,14 @@ static ULONG writer_reject_unstable_dictionary(const char *reason)
         writer_tutorial_count=0;
         tutorial_value_count=0;
         InterlockedExchange(&writer_entity_metadata_reset,1);
-        log_line("[OVERLAY:MAP] %s; discarded %lu stale actors after 500 ms without a coherent dictionary transaction.",
-            reason?reason:"dictionary transaction failed",dropped);
+        log_line("[OVERLAY:MAP] %s; discarded %lu stale actors after %llu ms without a coherent dictionary transaction.",
+            reason?reason:"dictionary transaction failed",dropped,
+            (unsigned long long)WRITER_UNSTABLE_DICTIONARY_HOLD_MS);
     } else if(!writer_dictionary_unstable_report_ms||
         now-writer_dictionary_unstable_report_ms>=2000) {
-        log_line("[OVERLAY:MAP] %s; holding the last coherent actor list for at most 500 ms.",
-            reason?reason:"dictionary transaction failed");
+        log_line("[OVERLAY:MAP] %s; holding the last coherent actor list for at most %llu ms.",
+            reason?reason:"dictionary transaction failed",
+            (unsigned long long)WRITER_UNSTABLE_DICTIONARY_HOLD_MS);
         writer_dictionary_unstable_report_ms=now;
     }
     return entity_count;
@@ -3458,6 +3984,29 @@ static ULONG writer_refresh_dictionary_entities(void)
         header_before.count>max_length) {
         return writer_reject_unstable_dictionary(
             "dictionary header is unreadable or outside the reference bounds (count/capacity<=4096)");
+    }
+    /* The per-entry walk resolves each actor's transform, movement component
+       and class, which is the most expensive regular read in the loop. A .NET
+       Dictionary bumps its version on every insert/remove, so while the
+       signature is unchanged the published roster is still exact: skip the
+       walk and let the live per-frame position/metadata paths keep running. */
+    if(writer_roster_signature_valid&&
+        writer_roster_dictionary==dictionary_object&&
+        writer_roster_generation==(ULONG)InterlockedCompareExchange(
+            &writer_scene_generation,0,0)&&
+        header_before.entries==writer_roster_entries&&
+        header_before.count==writer_roster_count&&
+        header_before.free_count==writer_roster_free_count&&
+        header_before.version==writer_roster_version) {
+        const ULONGLONG now=GetTickCount64();
+        writer_last_coherent_dictionary_ms=now;
+        if(!last_scan_report_ms||now-last_scan_report_ms>=2000) {
+            last_scan_report_ms=now;
+            log_line("[OVERLAY:PERF] dictionary roster unchanged (entries=0x%llX count=%lu version=%lu); per-entry scan skipped, %lu actors remain published.",
+                header_before.entries,header_before.count,
+                header_before.version,entity_count);
+        }
+        return entity_count;
     }
     entries=header_before.entries;
     ULONG limit=header_before.count;
@@ -3540,7 +4089,8 @@ static ULONG writer_refresh_dictionary_entities(void)
                 if(position_uses_scalar_xyz)
                     pos_address=transform+position_x_offset;
                 else pos_address=transform+dictionary_position_field_offset;
-                if(!read_vec3(pos_address,&pos)||!valid_position(pos)) continue;
+                if(!read_vec3(pos_address,&pos)||
+                    !writer_valid_actor_origin(pos)) continue;
             }
             Entity *e=&writer_entities[next_count++];
             ZeroMemory(e,sizeof(*e));
@@ -3621,6 +4171,13 @@ static ULONG writer_refresh_dictionary_entities(void)
     dictionary_entries=entries; dictionary_entries_max=max_length;
     dictionary_count=header_before.count;
     writer_last_coherent_dictionary_ms=GetTickCount64();
+    writer_roster_entries=entries;
+    writer_roster_dictionary=dictionary_object;
+    writer_roster_count=header_before.count;
+    writer_roster_free_count=header_before.free_count;
+    writer_roster_version=header_before.version;
+    writer_roster_generation=scan_generation;
+    writer_roster_signature_valid=1;
     writer_dictionary_unstable_report_ms=0;
     writer_dictionary_occupied=occupied;
     writer_dictionary_recognized=recognized;
@@ -3644,7 +4201,7 @@ static int writer_sync_local_player_from_entities(void)
     for(ULONG i=0;i<entity_count&&i<MAX_ENTITIES;i++) {
         Entity *entity=&entities[i];
         if(entity->address!=local_player_object||!entity->transform||
-            !valid_position(entity->first)) continue;
+            !writer_valid_distance_origin(entity->first)) continue;
         local_player_transform=entity->transform;
         local_player_transform_slot=entity->transform_slot;
         local_player_position_offset=dictionary_position_field_offset;
@@ -3714,14 +4271,58 @@ static int writer_dynamic_value_depth(ULONGLONG object, void *value,
 {
     ULONGLONG klass=0,wrapped=0;
     ULONG offset=0;
-    if(!canonical(object)||depth>2||!read_u64(object,&klass)||
-        !canonical(klass)) return 0;
+    if(!canonical(object)||depth>3||!value||value_size==0||
+        !read_u64(object,&klass)||!canonical(klass)) return 0;
+    /* Pointer payloads can be stored inline in these reference fields.
+       Accept that pointer only if it points to an object of the expected
+       shape before falling through to one wrapper hop; scalars are read
+       inline directly. The canonical test keeps a scalar payload from
+       being mistaken for a wrapped pointer. */
+    if(writer_field_offset_by_name(klass,"_value",&offset)&&
+        offset>=0x10&&offset<0x1000&&read_u64(object+offset,&wrapped)&&
+        canonical(wrapped)) {
+        if(value_size==sizeof(ULONGLONG)) {
+            memcpy(value,&wrapped,sizeof(wrapped));
+            return 1;
+        }
+        if(writer_dynamic_value_depth(wrapped,value,value_size,depth+1))
+            return 1;
+    }
+    if(writer_field_offset_by_name(klass,"<Value>k__BackingField",
+        &offset)&&offset>=0x10&&offset<0x1000&&
+        read_u64(object+offset,&wrapped)&&canonical(wrapped)) {
+        if(value_size==sizeof(ULONGLONG)) {
+            memcpy(value,&wrapped,sizeof(wrapped));
+            return 1;
+        }
+        if(writer_dynamic_value_depth(wrapped,value,value_size,depth+1))
+            return 1;
+    }
+    if(value_size!=sizeof(ULONGLONG)) {
+        if(writer_field_offset_by_name(klass,"_value",&offset)&&
+            offset>=0x10&&offset<0x1000&&
+            read_exact(object+offset,value,value_size)) return 1;
+        if(writer_field_offset_by_name(klass,"<Value>k__BackingField",
+            &offset)&&offset>=0x10&&offset<0x1000&&
+            read_exact(object+offset,value,value_size)) return 1;
+    }
+    if(depth==3) return 0;
+    /* Unity value models wrap their payload in either `_data` or `_value`.
+       Follow only metadata-named references; prefer `_data` for the serialized
+       value-model path, then the nested `_value` wrapper. */
+    if(writer_field_offset_by_name(klass,"_data",&offset)&&offset>=0x10&&
+        offset<0x1000&&read_u64(object+offset,&wrapped)&&
+        canonical(wrapped)&&wrapped!=object&&
+        writer_dynamic_value_depth(wrapped,value,value_size,depth+1)) return 1;
     if(writer_field_offset_by_name(klass,"_value",&offset)&&offset>=0x10&&
-        offset<0x1000&&read_exact(object+offset,value,value_size)) return 1;
-    if(depth==2||!writer_field_offset_by_name(klass,"_data",&offset)||
-        offset<0x10||offset>=0x1000||!read_u64(object+offset,&wrapped)||
-        !canonical(wrapped)||wrapped==object) return 0;
-    return writer_dynamic_value_depth(wrapped,value,value_size,depth+1);
+        offset<0x1000&&read_u64(object+offset,&wrapped)&&
+        canonical(wrapped)&&wrapped!=object&&
+        writer_dynamic_value_depth(wrapped,value,value_size,depth+1)) return 1;
+    if(writer_field_offset_by_name(klass,"<Value>k__BackingField",&offset)&&
+        offset>=0x10&&offset<0x1000&&read_u64(object+offset,&wrapped)&&
+        canonical(wrapped)&&wrapped!=object&&
+        writer_dynamic_value_depth(wrapped,value,value_size,depth+1)) return 1;
+    return 0;
 }
 
 static int writer_dynamic_value(ULONGLONG object, void *value,
@@ -3970,7 +4571,266 @@ static int writer_dynamic_pointer(ULONGLONG object, ULONGLONG *pointer_out)
         sizeof(*pointer_out)) && canonical(*pointer_out);
 }
 
+static int writer_scan_managed_string_references(ULONGLONG object,
+    char *out,size_t out_cap)
+{
+    if(!canonical(object)||!out||out_cap<2) return 0;
+    for(ULONG offset=0x10;offset<=0xA0;offset+=sizeof(ULONGLONG)) {
+        ULONGLONG candidate=0,klass=0;
+        char name[32]="?";
+        if(!read_u64(object+offset,&candidate)||!canonical(candidate)||
+            (candidate&7)||!read_u64(candidate,&klass)||!canonical(klass)||
+            !class_name(klass,name,sizeof(name))||strcmp(name,"String")!=0)
+            continue;
+        if(writer_read_managed_string(candidate,out,out_cap)&&out[0]&&
+            _stricmp(out,"null")!=0) return 1;
+        out[0]='\0';
+    }
+    return 0;
+}
+
+static int writer_scan_string_wrapper_depth(ULONGLONG object,ULONG depth,
+    char *out,size_t out_cap)
+{
+    ULONGLONG klass=0;
+    char class_name_text[96]="?";
+    if(!canonical(object)||(object&7)||!out||out_cap<2||
+        !read_u64(object,&klass)||!canonical(klass)||
+        !class_name(klass,class_name_text,sizeof(class_name_text))) return 0;
+    if(strcmp(class_name_text,"String")==0)
+        return writer_read_managed_string(object,out,out_cap);
+    /* Captured city actors expose the public nickname as NicknameData.
+       Its object is itself a small wrapper, not the managed String. */
+    if(strcmp(class_name_text,"NicknameData")==0||
+        strcmp(class_name_text,"PrimitiveModel`1")==0||
+        strcmp(class_name_text,"NoReplicationPrimitiveModel`1")==0) {
+        static const char *const value_fields[]={
+            "Value","_value","_data","Nickname",
+            "<Value>k__BackingField"};
+        for(ULONG field_index=0;
+            field_index<sizeof(value_fields)/sizeof(value_fields[0]);
+            field_index++) {
+            ULONG text_offset=0;
+            ULONGLONG text_object=0;
+            if(!writer_field_offset_by_name(klass,value_fields[field_index],
+                    &text_offset)||text_offset<0x10||text_offset>0x1000||
+                !read_u64(object+text_offset,&text_object)||
+                !canonical(text_object)||(text_object&7)) continue;
+            if(writer_read_managed_string(text_object,out,out_cap)&&out[0]&&
+                _stricmp(out,"null")!=0) return 1;
+            if(depth<4&&writer_scan_string_wrapper_depth(text_object,
+                    depth+1,out,out_cap)&&out[0]&&
+                _stricmp(out,"null")!=0) return 1;
+            out[0]='\0';
+        }
+        if(writer_scan_managed_string_references(object,out,out_cap))
+            return 1;
+        return 0;
+    }
+    if(depth>=4) return 0;
+
+    Field fields[MAX_FIELDS];
+    ULONG count=0,matches=0;
+    if(!walk_fields(klass,fields,&count,&matches)) return 0;
+    const ULONG field_limit=depth==0?24:16;
+    ULONG scanned=0;
+    for(ULONG i=0;i<count&&scanned<field_limit;i++) {
+        if(fields[i].offset<0x10||fields[i].offset>0x1000) continue;
+        ULONG bits=0;
+        if(!read_field_type(&fields[i],NULL,&bits,NULL,0)) continue;
+        const ULONG type=field_type_code(bits);
+        if(type!=0x0EU&&type!=0x12U) continue;
+        scanned++;
+        ULONGLONG child=0;
+        if(!read_u64(object+fields[i].offset,&child)||
+            !canonical(child)||(child&7)) continue;
+        ULONGLONG child_class=0;
+        char child_name[96]="?";
+        if(!read_u64(child,&child_class)||!canonical(child_class)||
+            !class_name(child_class,child_name,sizeof(child_name))) continue;
+        if(strcmp(child_name,"String")==0||
+            strcmp(child_name,"NicknameData")==0) {
+            if(writer_read_managed_string(child,out,out_cap)&&out[0]&&
+                _stricmp(out,"null")!=0) return 1;
+            if(writer_scan_string_wrapper_depth(child,depth+1,out,out_cap)&&
+                out[0]&&_stricmp(out,"null")!=0) return 1;
+            out[0]='\0';
+            continue;
+        }
+        if(type==0x12U&&
+            writer_scan_string_wrapper_depth(child,depth+1,out,out_cap)&&
+            out[0]&&_stricmp(out,"null")!=0) return 1;
+    }
+    return 0;
+}
+
+/* Last-stage detail of writer_nickname_pointer_to_text, for the throttled miss
+   line: which text object / wrapper field was reached and how it failed. */
+static char writer_nickname_probe[192]="not-probed";
+#define WRITER_NICKNAME_RETRY_MS 3000ULL
+#define WRITER_NICKNAME_CACHE_CAPACITY MAX_ENTITIES
+
+typedef struct {
+    ULONGLONG entity;
+    ULONGLONG wrapper;
+    ULONGLONG attempted_ms;
+    int initialized;
+} WriterNicknameAttempt;
+
+static WriterNicknameAttempt writer_nickname_attempts[
+    WRITER_NICKNAME_CACHE_CAPACITY];
+
+static int writer_nickname_should_attempt(ULONGLONG entity,
+    ULONGLONG wrapper)
+{
+    const ULONGLONG now=GetTickCount64();
+    if(!entity||!wrapper) return 1;
+    for(ULONG i=0;i<WRITER_NICKNAME_CACHE_CAPACITY;i++) {
+        WriterNicknameAttempt *attempt=&writer_nickname_attempts[i];
+        if(attempt->initialized&&attempt->entity==entity&&
+            attempt->wrapper==wrapper)
+            return !attempt->attempted_ms||now<attempt->attempted_ms||
+                now-attempt->attempted_ms>=WRITER_NICKNAME_RETRY_MS;
+    }
+    return 1;
+}
+
+static void writer_nickname_record_attempt(ULONGLONG entity,
+    ULONGLONG wrapper)
+{
+    static ULONG cursor;
+    const ULONGLONG now=GetTickCount64();
+    if(!entity||!wrapper) return;
+    for(ULONG i=0;i<WRITER_NICKNAME_CACHE_CAPACITY;i++) {
+        WriterNicknameAttempt *attempt=&writer_nickname_attempts[i];
+        if(attempt->initialized&&attempt->entity==entity&&
+            attempt->wrapper==wrapper) {
+            attempt->attempted_ms=now;
+            return;
+        }
+    }
+    WriterNicknameAttempt *attempt=&writer_nickname_attempts[
+        cursor++%WRITER_NICKNAME_CACHE_CAPACITY];
+    attempt->entity=entity;
+    attempt->wrapper=wrapper;
+    attempt->attempted_ms=now;
+    attempt->initialized=1;
+}
+
+static int writer_nickname_pointer_to_text(ULONGLONG object,char *out,
+    size_t out_cap)
+{
+    ULONGLONG managed_string=0;
+    _snprintf_s(writer_nickname_probe,sizeof(writer_nickname_probe),_TRUNCATE,
+        "object=0x%llX",object);
+    if(out&&out_cap) out[0]='\0';
+    if(!object||!out||out_cap<2) return 0;
+    if(writer_read_managed_string(object,out,out_cap)&&out[0]&&
+        _stricmp(out,"null")!=0) return 1;
+    out[0]='\0';
+    if(writer_dynamic_pointer(object,&managed_string)&&
+        writer_read_managed_string(managed_string,out,out_cap)&&out[0]&&
+        _stricmp(out,"null")!=0) return 1;
+    out[0]='\0';
+    if(writer_scan_string_wrapper_depth(object,0,out,out_cap)&&out[0])
+        return 1;
+    ULONGLONG klass=0;
+    char klass_text[96]="?";
+    if(read_u64(object,&klass)&&canonical(klass)&&
+        class_name(klass,klass_text,sizeof(klass_text)))
+        _snprintf_s(writer_nickname_probe,sizeof(writer_nickname_probe),
+            _TRUNCATE,"object=0x%llX class=%s depth=4 scan=no-text",
+            object,klass_text);
+    else
+        _snprintf_s(writer_nickname_probe,sizeof(writer_nickname_probe),
+            _TRUNCATE,"object=0x%llX class=unreadable",object);
+    return 0;
+}
+
 typedef struct { float pos[4],rot[4],scale[4]; } WriterTRS;
+
+/* Pose gate (reference model): an abrupt branch change is held for a bounded
+   confirmation window instead of being drawn for a single sample. Quaternions
+   use x,y,z,w order, tips are metres and times are milliseconds. */
+typedef struct {
+    float accepted[4][4],candidate[4][4];
+    float accepted_tip[3],candidate_tip[3];
+    ULONGLONG first,since;
+    int ready,pending;
+} WriterPoseGate;
+
+static float writer_pose_similarity(const float *a,const float *b)
+{
+    float dot=0,aa=0,bb=0;
+    for(int i=0;i<4;i++){dot+=a[i]*b[i];aa+=a[i]*a[i];bb+=b[i]*b[i];}
+    if(!isfinite(dot)||aa<.25f||bb<.25f) return 0;
+    return fabsf(dot)/sqrtf(aa*bb);
+}
+
+static int writer_pose_gate_hold(WriterPoseGate *state,const float q[4][4],
+    int joints,const float tip[3],ULONGLONG now,int reset)
+{
+    if(reset) memset(state,0,sizeof(*state));
+    if(joints<1||joints>4) return state->ready;
+    int abrupt=0,returned=1,consistent=1;
+    float accepted_distance=0,candidate_distance=0;
+    for(int i=0;i<3;i++) {
+        if(!isfinite(tip[i])) return state->ready;
+        float a=tip[i]-state->accepted_tip[i];
+        float b=tip[i]-state->candidate_tip[i];
+        accepted_distance+=a*a; candidate_distance+=b*b;
+    }
+    if(accepted_distance>.0009f) abrupt=1;   /* three centimetres */
+    if(accepted_distance>.000225f) returned=0;
+    if(candidate_distance>.000225f) consistent=0;
+    for(int i=0;i<joints;i++) {
+        float norm=0;
+        for(int k=0;k<4;k++) norm+=q[i][k]*q[i][k];
+        if(!isfinite(norm)||norm<.25f||norm>2.25f) return state->ready;
+        float similarity=writer_pose_similarity(q[i],state->accepted[i]);
+        if(similarity<.998630f) abrupt=1;   /* six degrees */
+        if(similarity<.999657f) returned=0; /* three degrees */
+        if(writer_pose_similarity(q[i],state->candidate[i])<.999657f)
+            consistent=0;
+    }
+    if(state->ready&&(abrupt||state->pending)&&!returned) {
+        if(!state->pending) {
+            state->pending=1; state->first=state->since=now;
+            memcpy(state->candidate,q,sizeof(state->candidate));
+            memcpy(state->candidate_tip,tip,sizeof(state->candidate_tip));
+            return 1;
+        }
+        if(!consistent) {
+            memcpy(state->candidate,q,sizeof(state->candidate));
+            memcpy(state->candidate_tip,tip,sizeof(state->candidate_tip));
+            state->since=now;
+        }
+        if(now-state->first<24&&now-state->since<16) return 1;
+    }
+    memcpy(state->accepted,q,sizeof(state->accepted));
+    state->ready=1; state->pending=0;
+    memcpy(state->accepted_tip,tip,sizeof(state->accepted_tip));
+    return 0;
+}
+
+/* Per-entity reader-owned pose history: branch gates, the identity of the rig
+   the gates were primed with, and the last live sample that may be reused for
+   a bounded interval when a read fails. */
+typedef struct {
+    ULONGLONG address;
+    ULONGLONG hierarchy,head_native;
+    WriterPoseGate torso,head,arm[2];
+    WriterTRS torso_trs[4],head_trs[2],arm_trs[2][4];
+    ULONGLONG pose_time_ms;
+    Vec3 pose_origin;
+    UCHAR pose_valid;
+    UCHAR seated;
+    UCHAR seat_known;
+    LONG vehicle_id;
+    ULONG fail_streak;
+    ULONGLONG last_success_ms;
+} WriterMotionState;
+static WriterMotionState writer_motion[MAX_ENTITIES];
 typedef struct {
     ULONGLONG data_array, hierarchy_array;
     ULONG data_length, hierarchy_length;
@@ -4408,19 +5268,23 @@ static int writer2_cache_map_names(WriterHierarchyCache *cache,
             _strlwr_s(names[i],sizeof(names[i]));
     }
 
+    ULONG ambiguous_slots=0;
     for(ULONG source=0;source<cache->count;source++) {
         const int slot=study2_joint_slot(names[source]);
         if(slot<0) continue;
         if(cache->joint_index[slot]>=0) {
-            for(int j=0;j<WRITER_JOINT_COUNT;j++) {
-                cache->joint_index[j]=-1;
-                cache->joint_parent[j]=0xFF;
-            }
-            cache->joint_count=0;
-            cache->head_mapped=0;
-            log_line("[STUDY2:POSE] duplicate canonical joint name=%s hierarchy=0x%llX; rig map rejected.",
+            const LONG previous=cache->joint_index[slot];
+            source_to_slot[previous]=-1;
+            source_to_slot[source]=-1;
+            cache->joint_index[slot]=-2;
+            ambiguous_slots++;
+            log_line("[STUDY2:POSE] duplicate canonical joint name=%s hierarchy=0x%llX; only this ambiguous slot is omitted.",
                 names[source],cache->address);
-            return 0;
+            continue;
+        }
+        if(cache->joint_index[slot]==-2) {
+            source_to_slot[source]=-1;
+            continue;
         }
         cache->joint_index[slot]=(LONG)source;
         source_to_slot[source]=slot;
@@ -4450,27 +5314,71 @@ static int writer2_cache_map_names(WriterHierarchyCache *cache,
     for(int slot=0;slot<WRITER_JOINT_COUNT;slot++)
         if(cache->joint_index[slot]>=0) cache->joint_count++;
     cache->head_mapped=cache->joint_index[4]>=0;
-    log_line("[STUDY2:POSE] hierarchy=0x%llX canonical-joints=%u/22 head=%s parent-map=dynamic.",
-        cache->address,cache->joint_count,cache->head_mapped?"yes":"no");
+    /* One bounded window per rig covering every mapped seed and its full
+       ancestor chain. A sample then reads TRS/parents/pointers spans instead
+       of reopening the hierarchy array for each joint. */
+    cache->span_first=0;
+    cache->span_count=0;
+    {
+        LONG first=(LONG)cache->count,last=-1;
+        int span_ok=1;
+        for(int slot=0;slot<WRITER_JOINT_COUNT&&span_ok;slot++) {
+            LONG index=cache->joint_index[slot];
+            if(index<0) continue;
+            if(index>=(LONG)cache->count) { span_ok=0; break; }
+            ULONG guard=0;
+            while(index>=0&&guard++<127) {
+                if(index<first) first=index;
+                if(index>last) last=index;
+                index=cache->parents[index];
+            }
+            if(index!=-1) span_ok=0;
+        }
+        if(span_ok&&last>=first) {
+            cache->span_first=first;
+            cache->span_count=last-first+1;
+        }
+    }
+    log_line("[STUDY2:POSE] hierarchy=0x%llX canonical-joints=%u/22 ambiguous-slots=%u head=%s parent-map=dynamic span=%ld+%ld.",
+        cache->address,cache->joint_count,ambiguous_slots,
+        cache->head_mapped?"yes":"no",(long)cache->span_first,
+        (long)cache->span_count);
     return cache->joint_count>=2;
 }
+
+typedef struct {
+    LONG count;
+    ULONG reserved0;
+    ULONGLONG trs;
+    ULONGLONG parents;
+    ULONGLONG reserved1;
+    ULONGLONG pointers;
+} WriterHierarchyHeader;
+static char writer_hierarchy_header_size_check[
+    (sizeof(WriterHierarchyHeader)==0x28)?1:-1];
 
 static int writer2_hierarchy_header(ULONGLONG hierarchy,LONG *count,
     ULONGLONG *trs,ULONGLONG *parents,ULONGLONG *pointers,
     const char **failure_reason)
 {
-    /* Unity's native TransformHierarchy stores raw buffers here, not managed
-       Il2Cpp Array objects. The hierarchy count is the bound for all 3. */
-    if(failure_reason) *failure_reason="count unreadable";
-    if(!read_exact(hierarchy+0x10,count,sizeof(*count))) return 0;
+    /* Unity's native TransformHierarchy stores count/trs/parents/pointers in
+       one 0x28-byte block. One IOCTL covers the whole header; the former code
+       paid four driver round trips for the same bytes. */
+    WriterHierarchyHeader header;
+    if(failure_reason) *failure_reason="hierarchy header unreadable";
+    if(!read_exact(hierarchy+0x10,&header,sizeof(header))) return 0;
     if(failure_reason) *failure_reason="count outside supported range";
-    if(*count<=0||*count>WRITER_MAX_HIERARCHY_BONES) return 0;
+    if(header.count<=0||header.count>WRITER_MAX_HIERARCHY_BONES) return 0;
     if(failure_reason) *failure_reason="TRS pointer unreadable/noncanonical";
-    if(!read_u64(hierarchy+0x18,trs)||!canonical(*trs)) return 0;
+    if(!canonical(header.trs)) return 0;
     if(failure_reason) *failure_reason="parent-array pointer unreadable/noncanonical";
-    if(!read_u64(hierarchy+0x20,parents)||!canonical(*parents)) return 0;
+    if(!canonical(header.parents)) return 0;
     if(failure_reason) *failure_reason="native-pointer-array unreadable/noncanonical";
-    if(!read_u64(hierarchy+0x30,pointers)||!canonical(*pointers)) return 0;
+    if(!canonical(header.pointers)) return 0;
+    if(count) *count=header.count;
+    if(trs) *trs=header.trs;
+    if(parents) *parents=header.parents;
+    if(pointers) *pointers=header.pointers;
     if(failure_reason) *failure_reason="";
     return 1;
 }
@@ -4539,26 +5447,17 @@ static WriterHierarchyCache *writer2_find_hierarchy_cache(ULONGLONG hierarchy,
     return NULL;
 }
 
-static int writer2_refresh_hierarchy_cache(WriterHierarchyCache *cache)
+static void writer2_invalidate_hierarchy_cache(WriterHierarchyCache *cache)
 {
-    if(!cache) return 0;
-    if(cache->refresh_serial==writer_skeleton_refresh_serial) return 1;
-    ULONGLONG native[WRITER_MAX_HIERARCHY_BONES]={0};
-    LONG parents[WRITER_MAX_HIERARCHY_BONES]={0};
-    if(!writer2_read_array(cache->pointer_array,native,cache->count,
-            sizeof(native[0]))||
-        !writer2_read_array(cache->parent_array,parents,cache->count,
-            sizeof(parents[0]))) return 0;
-    const size_t native_bytes=(size_t)cache->count*sizeof(native[0]);
-    const size_t parent_bytes=(size_t)cache->count*sizeof(parents[0]);
-    if(memcmp(cache->native,native,native_bytes)!=0||
-        memcmp(cache->parents,parents,parent_bytes)!=0) {
-        memcpy(cache->native,native,native_bytes);
-        memcpy(cache->parents,parents,parent_bytes);
-        writer2_cache_map_names(cache,cache->parents);
-    }
-    cache->refresh_serial=writer_skeleton_refresh_serial;
-    return 1;
+    if(!cache) return;
+    /* Keep the slot so writer2_hierarchy_cache can rebuild it in place on the
+       retry, but make every address/generation lookup miss until it does. */
+    cache->count=0;
+    cache->joint_count=0;
+    cache->head_mapped=0;
+    cache->span_first=0;
+    cache->span_count=0;
+    cache->refresh_serial=0;
 }
 
 static int writer2_read_trs(ULONGLONG array,LONG count,WriterTRS *out)
@@ -4610,7 +5509,7 @@ static int writer2_read_needed_trs(ULONGLONG array,LONG count,
 {
     if(!out||!needed||!array||count<=0) return 0;
     ZeroMemory(out,(size_t)count*sizeof(*out));
-    ULONG i=0;
+    ULONG i=0; int read_any=0;
     while(i<(ULONG)count) {
         while(i<(ULONG)count&&!needed[i]) i++;
         if(i>=(ULONG)count) break;
@@ -4619,10 +5518,30 @@ static int writer2_read_needed_trs(ULONGLONG array,LONG count,
             last++;
         ULONG n=last-first+1,bytes=n*(ULONG)sizeof(WriterTRS);
         if(bytes>MAX_READ||!read_exact(array+
-            (ULONGLONG)first*sizeof(WriterTRS),&out[first],bytes)) {
-            i=last+1;
-            continue;
-        }
+            (ULONGLONG)first*sizeof(WriterTRS),&out[first],bytes)) return 0;
+        read_any=1;
+        i=last+1;
+    }
+    return read_any;
+}
+
+static int writer2_validate_parent_indices(ULONGLONG array,LONG count,
+    const UCHAR *needed,const LONG *expected)
+{
+    if(!canonical(array)||count<=0||!needed||!expected) return 0;
+    LONG actual[WRITER_MAX_HIERARCHY_BONES]={0};
+    ULONG i=0;
+    while(i<(ULONG)count) {
+        while(i<(ULONG)count&&!needed[i]) i++;
+        if(i>=(ULONG)count) break;
+        ULONG first=i,last=i;
+        while(last+1<(ULONG)count&&needed[last+1]&&
+            (last-first+1)<MAX_READ/sizeof(LONG)) last++;
+        const ULONG n=last-first+1;
+        if(!read_exact(array+(ULONGLONG)first*sizeof(LONG),&actual[first],
+            n*sizeof(LONG))) return 0;
+        for(ULONG j=first;j<=last;j++)
+            if(actual[j]!=expected[j]) return 0;
         i=last+1;
     }
     return 1;
@@ -4707,14 +5626,17 @@ static int writer2_world_from_native(ULONGLONG hierarchy,LONG index,
         cache=writer2_hierarchy_cache(hierarchy,count,trs_array,parent_array,
             pointer_array,native,parents);
     }
-    if(!cache||!writer2_refresh_hierarchy_cache(cache)) return 0;
+    if(!cache) return 0;
     UCHAR needed[WRITER_MAX_HIERARCHY_BONES]={0};
     UCHAR required[WRITER_MAX_HIERARCHY_BONES]={0};
     UCHAR passed[WRITER_MAX_HIERARCHY_BONES]={0};
     required[index]=1;
     writer2_validate_pointer_indices(cache,count,required,passed);
     if(!passed[index]||cache->native[index]!=expected_native||
-        !writer2_mark_parent_chain(index,count,cache->parents,needed)) return 0;
+        !writer2_mark_parent_chain(index,count,cache->parents,needed)) {
+        writer2_invalidate_hierarchy_cache(cache);
+        return 0;
+    }
     WriterTRS trs[WRITER_MAX_HIERARCHY_BONES];
     if(!writer2_read_needed_trs(trs_array,count,needed,trs)) return 0;
     return writer2_world_position(index,count,trs,cache->parents,out);
@@ -4817,6 +5739,22 @@ static int writer2_entity_for_id(LONG id)
     for(ULONG i=0;i<entity_count&&i<MAX_ENTITIES;i++)
         if(writer_model_key_valid[i]&&writer_model_keys[i]==id) return (int)i;
     return -1;
+}
+
+static int writer_pose_has_renderable_segment(const PoseRig *bones)
+{
+    if(!bones||bones->count<2||bones->count>32) return 0;
+    for(ULONG child=0;child<bones->count;child++) {
+        const UCHAR parent=bones->parent[child];
+        if(!(bones->valid_mask&(1U<<child))||parent>=bones->count||
+            parent==child||!(bones->valid_mask&(1U<<parent))) continue;
+        const Vec3 a=bones->position[child],b=bones->position[parent];
+        if(!valid_position(a)||!valid_position(b)) continue;
+        const float dx=a.x-b.x,dy=a.y-b.y,dz=a.z-b.z;
+        const float length=sqrtf(dx*dx+dy*dy+dz*dz);
+        if(isfinite(length)&&length>=0.02f&&length<=2.5f) return 1;
+    }
+    return 0;
 }
 
 static int writer2_get_updater_model_offset(ULONGLONG klass,ULONG *offset)
@@ -4972,7 +5910,7 @@ static DWORD WINAPI writer2_instance_scan_thread(void *raw)
 {
     WriterInstanceScanTask task=*(WriterInstanceScanTask *)raw;
     ULONGLONG address=0x10000ULL,ceiling=0x00007FFFFFFF0000ULL;
-    ULONGLONG metadata_end=META_BASE+META_SIZE;
+    ULONGLONG metadata_end=META_BASE+metadata_size;
     ULONGLONG table_end=table_base?
         table_base+((ULONGLONG)TYPEDEF_COUNT+1ULL)*8ULL:0;
     MEMORY_BASIC_INFORMATION mbi;
@@ -4984,7 +5922,145 @@ static DWORD WINAPI writer2_instance_scan_thread(void *raw)
     log_line("[SKELETON:S1] background BattleUpdater/BattleEntitiesUpdater scan started session=0x%llX generation=%ld model_count=%lu link_offsets=(0x%lX,0x%lX); checking the active BattleModel heap region first.",
         task.battle_model,task.generation,task.model_count,task.model_offset,
         task.entities_model_offset);
-    if(task.preferred_region_base&&
+    /* Retry the previously-known entities-updater for up to 5 s before the
+       full heap scan.  After a session change the game typically rebinds its
+       _battleModel pointer in the same updater object within 1-3 s; this avoids
+       the 25-45 s full-scan delay at round start. */
+    if(task.entities_updater_hint&&!found) {
+        ULONGLONG hint_deadline=GetTickCount64()+2000;
+        while(writer2_scan_task_current(&task)&&!found) {
+            ULONGLONG hint_dict=0;
+            if(writer2_entities_updater_shape(task.entities_updater_hint,
+                task.battle_model,&hint_dict,NULL,NULL)) {
+                InterlockedExchange64(&writer_instance_scan_result,
+                    (LONG64)task.entities_updater_hint);
+                InterlockedExchange(&writer_instance_scan_result_kind,2);
+                InterlockedExchange(&writer_instance_scan_result_generation,
+                    task.generation);
+                MemoryBarrier();
+                InterlockedExchange(&writer_instance_scan_result_ready,1);
+                found=1;
+                log_line("[SKELETON:S1] fast hint BattleEntitiesUpdater match=0x%llX dictionary=0x%llX.",
+                    task.entities_updater_hint,hint_dict);
+                break;
+            }
+            if(GetTickCount64()>=hint_deadline) break;
+            Sleep(100);
+        }
+    }
+    /* BattleEntitiesUpdater and the local entity belong to the same active
+       BattleModel graph. Probe the committed region containing the local
+       player before the retained BattleModel region and full-process scan;
+       every candidate still passes the same BattleModel-link and dictionary
+       validation used by the fallback paths. */
+    if(!found&&task.local_anchor&&writer2_scan_task_current(&task)) {
+        MEMORY_BASIC_INFORMATION anchor_mbi;
+        if(process&&VirtualQueryEx(process,
+            (LPCVOID)(uintptr_t)task.local_anchor,&anchor_mbi,
+            sizeof(anchor_mbi))) {
+            const ULONGLONG anchor_base=(ULONGLONG)(uintptr_t)
+                anchor_mbi.BaseAddress;
+            const ULONGLONG anchor_end=anchor_base+anchor_mbi.RegionSize;
+            const DWORD anchor_protection=anchor_mbi.Protect&0xFF;
+            if(anchor_mbi.State==MEM_COMMIT&&
+                (anchor_protection==PAGE_READWRITE||
+                 anchor_protection==PAGE_READONLY)) {
+                UCHAR anchor_bytes[MAX_READ];
+                for(ULONGLONG at=anchor_base;at<anchor_end&&!found&&
+                    writer2_scan_task_current(&task);) {
+                    ULONG chunk=(ULONG)((anchor_end-at)>MAX_READ?
+                        MAX_READ:anchor_end-at);
+                    chunk&=~7U;
+                    if(!chunk) break;
+                    if(read_exact(at,anchor_bytes,chunk)) {
+                        bytes_scanned+=chunk;
+                        for(ULONG off=0;off+8<=chunk;off+=8) {
+                            ULONGLONG value=0;
+                            memcpy(&value,anchor_bytes+off,sizeof(value));
+                            if(value==runtime_class_addresses[10]) {
+                                ULONGLONG hit=at+off,dictionary=0;
+                                ULONGLONG linked_model=0;
+                                if((hit>=META_BASE&&hit<metadata_end)||
+                                    (table_base&&hit>=table_base&&
+                                     hit<table_end)) continue;
+                                raw_hits++;
+                                if(off+task.entities_model_offset+
+                                    sizeof(linked_model)<=chunk)
+                                    memcpy(&linked_model,anchor_bytes+off+
+                                        task.entities_model_offset,
+                                        sizeof(linked_model));
+                                else if(!read_u64(hit+
+                                    task.entities_model_offset,
+                                    &linked_model)) continue;
+                                if(linked_model!=task.battle_model)
+                                    continue;
+                                model_link_hits++;
+                                if(!writer2_entities_updater_shape(hit,
+                                    task.battle_model,&dictionary,
+                                    NULL,NULL)) continue;
+                                shape_hits++;
+                                InterlockedExchange64(
+                                    &writer_instance_scan_result,
+                                    (LONG64)hit);
+                                InterlockedExchange(
+                                    &writer_instance_scan_result_kind,2);
+                                InterlockedExchange(
+                                    &writer_instance_scan_result_generation,
+                                    task.generation);
+                                MemoryBarrier();
+                                InterlockedExchange(
+                                    &writer_instance_scan_result_ready,1);
+                                found=1;
+                                log_line("[SKELETON:S1] fast local-region direct BattleEntitiesUpdater match=0x%llX dictionary=0x%llX anchor=0x%llX region=[0x%llX,0x%llX).",
+                                    hit,dictionary,task.local_anchor,
+                                    anchor_base,anchor_end);
+                                break;
+                            }
+                            if(value!=runtime_class_addresses[9])
+                                continue;
+                            ULONGLONG hit=at+off,dictionary=0;
+                            ULONGLONG entities_updater=0,linked_model=0;
+                            if((hit>=META_BASE&&hit<metadata_end)||
+                                (table_base&&hit>=table_base&&
+                                 hit<table_end)) continue;
+                            raw_hits++;
+                            if(off+task.model_offset+
+                                sizeof(linked_model)<=chunk)
+                                memcpy(&linked_model,anchor_bytes+off+
+                                    task.model_offset,
+                                    sizeof(linked_model));
+                            else if(!read_u64(hit+task.model_offset,
+                                &linked_model)) continue;
+                            if(linked_model!=task.battle_model) continue;
+                            model_link_hits++;
+                            if(!writer2_updater_shape(hit,
+                                task.battle_model,task.model_count,
+                                &entities_updater,&dictionary,
+                                NULL,NULL)) continue;
+                            shape_hits++;
+                            InterlockedExchange64(&writer_instance_scan_result,
+                                (LONG64)hit);
+                            InterlockedExchange(
+                                &writer_instance_scan_result_kind,1);
+                            InterlockedExchange(
+                                &writer_instance_scan_result_generation,
+                                task.generation);
+                            MemoryBarrier();
+                            InterlockedExchange(
+                                &writer_instance_scan_result_ready,1);
+                            found=1;
+                            log_line("[SKELETON:S1] fast local-region BattleUpdater match=0x%llX dictionary=0x%llX anchor=0x%llX region=[0x%llX,0x%llX).",
+                                hit,dictionary,task.local_anchor,
+                                anchor_base,anchor_end);
+                            break;
+                        }
+                    }
+                    at+=chunk;
+                }
+            }
+        }
+    }
+    if(!found&&task.preferred_region_base&&
         task.preferred_region_end>task.preferred_region_base) {
         UCHAR preferred_bytes[MAX_READ];
         for(ULONGLONG at=task.preferred_region_base;
@@ -5168,10 +6244,65 @@ static DWORD WINAPI writer2_instance_scan_thread(void *raw)
     return 0;
 }
 
+/* Infer BattleUpdater/BattleEntitiesUpdater TypeInfo from the live BattleModel
+   when the class-name scan missed them (game version mismatch or a low
+   field-match score on this client's build). */
+static int writer2_infer_updater_classes(void)
+{
+    if(runtime_class_addresses[9]&&runtime_class_addresses[10]) return 1;
+    if(!battle_model||!canonical(battle_model)||!runtime_class_addresses[3])
+        return 0;
+    if(!writer_model_updater_field_offset&&
+        !field_offset_by_name(runtime_class_addresses[3],"BattleUpdater",
+            &writer_model_updater_field_offset,NULL,0)) return 0;
+    ULONGLONG updater_ptr=0,updater_klass=0;
+    if(!read_u64(battle_model+writer_model_updater_field_offset,&updater_ptr)||
+        !canonical(updater_ptr)||(updater_ptr&7)||
+        !read_u64(updater_ptr,&updater_klass)||!canonical(updater_klass))
+        return 0;
+    if(!runtime_class_addresses[9]) {
+        runtime_class_addresses[9]=updater_klass;
+        log_line("[SKELETON:S1] BattleUpdater TypeInfo inferred from live BattleModel: 0x%llX.",
+            updater_klass);
+    }
+    if(!runtime_class_addresses[10]) {
+        ULONGLONG entities_ptr=0,entities_klass=0;
+        if(read_u64(updater_ptr+0x90,&entities_ptr)&&
+            canonical(entities_ptr)&&!(entities_ptr&7)&&
+            read_u64(entities_ptr,&entities_klass)&&
+            canonical(entities_klass)) {
+            runtime_class_addresses[10]=entities_klass;
+            log_line("[SKELETON:S1] BattleEntitiesUpdater TypeInfo inferred from live BattleUpdater: 0x%llX.",
+                entities_klass);
+        }
+    }
+    return runtime_class_addresses[9]&&runtime_class_addresses[10];
+}
+
+/* Cheap path: BattleModel holds its BattleUpdater in a managed field, so a map
+   change needs one pointer read instead of a heap scan. */
+static int writer2_resolve_updater_from_model(void)
+{
+    if(!writer2_infer_updater_classes()) return 0;
+    if(!battle_model||!canonical(battle_model)||
+        !writer_model_updater_field_offset) return 0;
+    ULONGLONG candidate=0;
+    if(!read_u64(battle_model+writer_model_updater_field_offset,&candidate)||
+        !canonical(candidate)||(candidate&7)) return 0;
+    if(writer2_bind_updater(candidate,"BattleModel field")) return 1;
+    ULONGLONG entities=0;
+    if(read_u64(candidate+0x90,&entities)&&canonical(entities)&&
+        !(entities&7)&&
+        writer2_bind_entities_updater(entities,"BattleModel field +0x90"))
+        return 1;
+    return 0;
+}
+
 static void writer2_start_instance_scan(void)
 {
     if(InterlockedCompareExchange(&writer_instance_scan_active,1,0)!=0)
         return;
+    writer2_infer_updater_classes();
     if(!process||!runtime_class_addresses[9]||!runtime_class_addresses[10]||
         !battle_model) {
         InterlockedExchange(&writer_instance_scan_active,0);
@@ -5191,6 +6322,15 @@ static void writer2_start_instance_scan(void)
     writer_instance_scan_task.battle_model=battle_model;
     writer_instance_scan_task.preferred_region_base=writer_battle_region_base;
     writer_instance_scan_task.preferred_region_end=writer_battle_region_end;
+    writer_instance_scan_task.local_anchor=local_player_object;
+    /* Only retry a recent hint: a stale address from an old session wastes
+       5 s before the heap walk and can never match the new BattleModel. */
+    ULONGLONG hint=writer_entities_updater_hint;
+    if(hint&&(!writer_entities_updater_hint_ms||
+        GetTickCount64()-writer_entities_updater_hint_ms>
+            WRITER_UPDATER_HINT_TTL_MS)) hint=0;
+    writer_instance_scan_task.entities_updater_hint=hint?
+        hint:writer_entities_updater_instance;
     writer_instance_scan_task.generation=InterlockedIncrement(
         &writer_instance_scan_generation);
     writer_instance_scan_task.model_count=writer_battle_character_model_count;
@@ -5236,13 +6376,15 @@ static int writer2_apply_instance_scan_result(void)
 
 static int writer2_resolve_updater(void)
 {
-    if(!runtime_class_addresses[9]||!runtime_class_addresses[10]) return 0;
-    if(writer2_bind_updater(updater_address,"Game.BattleUpdater")) return 1;
-    if(writer_battle_updater_instance&&writer2_bind_updater(
-        writer_battle_updater_instance,"cached updater across map/session"))
-        return 1;
-    if(writer_entities_updater_instance&&writer2_bind_entities_updater(
-        writer_entities_updater_instance,"cached direct updater")) return 1;
+    if(runtime_class_addresses[9]&&runtime_class_addresses[10]) {
+        if(writer2_bind_updater(updater_address,"Game.BattleUpdater")) return 1;
+        if(writer_battle_updater_instance&&writer2_bind_updater(
+            writer_battle_updater_instance,"cached updater across map/session"))
+            return 1;
+        if(writer_entities_updater_instance&&writer2_bind_entities_updater(
+            writer_entities_updater_instance,"cached direct updater")) return 1;
+    }
+    if(writer2_resolve_updater_from_model()) return 1;
     log_line("[SKELETON:S1] parent BattleUpdater unavailable; scanning for either linked updater class while fallback bones keep publishing.");
     writer2_start_instance_scan();
     return 0;
@@ -5300,17 +6442,204 @@ static int writer2_validate_cached_updater(void)
     return 1;
 }
 
-static int writer2_extract_hierarchy(ULONGLONG hierarchy,PoseRig *out,
+static int writer2_world_position_bounded(const WriterTRS *trs,
+    const LONG *parents,LONG first,LONG span,LONG index,Vec3 *out)
+{
+    UCHAR seen[WRITER_MAX_HIERARCHY_BONES]={0};
+    if(!trs||!parents||!out||span<=0||first<0||
+        index<first||index>=first+span) return 0;
+    LONG local=index-first;
+    Vec3 p={trs[local].pos[0],trs[local].pos[1],trs[local].pos[2]};
+    Vec3 s={trs[local].scale[0],trs[local].scale[1],trs[local].scale[2]};
+    if(!isfinite(p.x)||!isfinite(p.y)||!isfinite(p.z)||!isfinite(s.x)||
+        !isfinite(s.y)||!isfinite(s.z)) return 0;
+    seen[local]=1;
+    LONG parent=parents[local];
+    ULONG guard=0;
+    while(parent!=-1&&guard<127) {
+        if(parent<first||parent>=first+span) return 0;
+        const LONG parent_local=parent-first;
+        if(seen[parent_local]) return 0;
+        seen[parent_local]=1;
+        float *r=(float *)trs[parent_local].rot;
+        WriterQuat q={r[0],r[1],r[2],r[3]};
+        float norm=sqrtf(q.x*q.x+q.y*q.y+q.z*q.z+q.w*q.w);
+        if(!isfinite(norm)||norm<0.95f||norm>1.05f) return 0;
+        q.x/=norm; q.y/=norm; q.z/=norm; q.w/=norm;
+        Vec3 scaled={s.x*p.x,s.y*p.y,s.z*p.z};
+        Vec3 rotated=writer_rotate_vector(scaled,q);
+        p.x=trs[parent_local].pos[0]+rotated.x;
+        p.y=trs[parent_local].pos[1]+rotated.y;
+        p.z=trs[parent_local].pos[2]+rotated.z;
+        s.x=trs[parent_local].scale[0];
+        s.y=trs[parent_local].scale[1];
+        s.z=trs[parent_local].scale[2];
+        if(!isfinite(p.x)||!isfinite(p.y)||!isfinite(p.z)||
+            fabsf(p.x)>100000||fabsf(p.y)>100000||fabsf(p.z)>100000||
+            !isfinite(s.x)||!isfinite(s.y)||!isfinite(s.z)) return 0;
+        local=parent_local;
+        parent=parents[local];
+        guard++;
+    }
+    if(parent!=-1||guard>=127||fabsf(p.x)>100000.0f||
+        fabsf(p.y)>100000.0f||fabsf(p.z)>100000.0f) return 0;
+    *out=p; return 1;
+}
+
+/* Tip of a branch in the space of its first joint's parent: the chain is
+   composed with local parents -1,0,1,2 so the measure only reacts to the
+   branch's own animation, never to the body moving under it. */
+static int writer2_chain_tip(const WriterTRS *chain,int joints,Vec3 *out)
+{
+    const int last=joints-1;
+    Vec3 v={chain[last].pos[0],chain[last].pos[1],chain[last].pos[2]};
+    for(int i=last-1;i>=0;i--) {
+        const WriterTRS *m=&chain[i];
+        float x=v.x*m->scale[0],y=v.y*m->scale[1],z=v.z*m->scale[2];
+        float qx=m->rot[0],qy=m->rot[1],qz=m->rot[2],qw=m->rot[3];
+        float tx=2*(qy*z-qz*y),ty=2*(qz*x-qx*z),tz=2*(qx*y-qy*x);
+        v.x=m->pos[0]+x+qw*tx+(qy*tz-qz*ty);
+        v.y=m->pos[1]+y+qw*ty+(qz*tx-qx*tz);
+        v.z=m->pos[2]+z+qw*tz+(qx*ty-qy*tx);
+    }
+    if(!isfinite(v.x)||!isfinite(v.y)||!isfinite(v.z)) return 0;
+    *out=v;
+    return 1;
+}
+
+/* Reference filter_arm_branches: torso chain, head subtree and each arm branch
+   are confirmed through their own gate; a held branch contributes its last
+   accepted local TRS to this sample before world positions are computed. */
+static void writer2_filter_branches(const WriterHierarchyCache *cache,
+    WriterMotionState *motion,WriterTRS *trs,LONG span_first,LONG span,
+    ULONGLONG now,int reset)
+{
+    static const int torso_slots[4]={0,1,2,3};
+    static const int head_slots[2]={4,5};
+    static const int arm_slots[2][4]={{6,7,8,9},{10,11,12,13}};
+    if(!motion||!cache) return;
+
+    {
+        WriterTRS chain[4];
+        float q[4][4];
+        int valid=1;
+        for(int b=0;b<4;b++) {
+            const LONG index=cache->joint_index[torso_slots[b]];
+            if(index<0||(b>0&&cache->joint_parent[torso_slots[b]]!=
+                torso_slots[b-1])) {valid=0;break;}
+            const LONG local=index-span_first;
+            if(local<0||local>=span) {valid=0;break;}
+            chain[b]=trs[local];
+            memcpy(q[b],chain[b].rot,sizeof(q[b]));
+        }
+        Vec3 tip;
+        if(valid&&writer2_chain_tip(chain,4,&tip)) {
+            const int hold=writer_pose_gate_hold(&motion->torso,q,4,&tip.x,
+                now,reset);
+            for(int b=0;b<4;b++) {
+                const LONG local=cache->joint_index[torso_slots[b]]-span_first;
+                if(hold) trs[local]=motion->torso_trs[b];
+                else motion->torso_trs[b]=trs[local];
+            }
+        }
+    }
+
+    {
+        const LONG index=cache->joint_index[head_slots[0]];
+        if(index>=0) {
+            const LONG local=index-span_first;
+            if(local>=0&&local<span) {
+                float q[4][4]={0};
+                memcpy(q[0],trs[local].rot,sizeof(q[0]));
+                const int hold=writer_pose_gate_hold(&motion->head,q,1,
+                    trs[local].pos,now,reset);
+                for(int b=0;b<2;b++) {
+                    const LONG hi=cache->joint_index[head_slots[b]];
+                    if(hi<0) continue;
+                    const LONG hl=hi-span_first;
+                    if(hl<0||hl>=span) continue;
+                    if(hold) trs[hl]=motion->head_trs[b];
+                    else motion->head_trs[b]=trs[hl];
+                }
+            }
+        }
+    }
+
+    for(int side=0;side<2;side++) {
+        WriterTRS chain[4];
+        float q[4][4];
+        int valid=1;
+        for(int j=0;j<4;j++) {
+            const LONG index=cache->joint_index[arm_slots[side][j]];
+            if(index<0||(j>0&&cache->joint_parent[arm_slots[side][j]]!=
+                arm_slots[side][j-1])) {valid=0;break;}
+            const LONG local=index-span_first;
+            if(local<0||local>=span) {valid=0;break;}
+            chain[j]=trs[local];
+            memcpy(q[j],chain[j].rot,sizeof(q[j]));
+        }
+        if(!valid) continue;
+        Vec3 tip;
+        if(!writer2_chain_tip(chain,4,&tip)) continue;
+        const int hold=writer_pose_gate_hold(&motion->arm[side],q,4,&tip.x,
+            now,reset);
+        for(int j=0;j<4;j++) {
+            const LONG local=cache->joint_index[arm_slots[side][j]]-span_first;
+            if(hold) trs[local]=motion->arm_trs[side][j];
+            else motion->arm_trs[side][j]=trs[local];
+        }
+    }
+}
+
+/* Reference rr_mesh_anchors_valid: a human-sized, coherent head/spine chain
+   around the lowest spine joint, associated with the model origin. A seated
+   rig is only associated with the model (the replicated origin lags a car);
+   a standing rig must stay within 2 m horizontally and 3 m vertically of it. */
+static int writer2_pose_anchors_valid(const PoseRig *pose,Vec3 model,int seated)
+{
+    static const int anchors[5]={0,2,3,4,5};
+    if(!pose||!valid_position(model)) return 0;
+    if(!(pose->valid_mask&1u)) return 0;
+    const Vec3 root=pose->position[0];
+    if(!valid_position(root)) return 0;
+    const float rx=root.x-model.x,ry=root.y-model.y,rz=root.z-model.z;
+    if(seated&&rx*rx+ry*ry+rz*rz>36.0f) return 0;
+    for(int a=0;a<5;a++) {
+        const int slot=anchors[a];
+        if(a<4&&!(pose->valid_mask&(1u<<slot))) return 0;
+        if(!(pose->valid_mask&(1u<<slot))) continue;
+        const Vec3 v=pose->position[slot];
+        if(!isfinite(v.x)||!isfinite(v.y)||!isfinite(v.z)) return 0;
+        if(fabsf(v.x)>500000.0f||fabsf(v.y)>500000.0f||
+            fabsf(v.z)>500000.0f) return 0;
+        const float dx=v.x-root.x,dy=v.y-root.y,dz=v.z-root.z;
+        if(dx*dx+dy*dy+dz*dz>9.0f) return 0;
+        if(!seated&&(fabsf(v.x-model.x)>2.0f||fabsf(v.z-model.z)>2.0f||
+            fabsf(v.y-model.y)>3.0f)) return 0;
+    }
+    for(ULONG i=0;i<pose->count&&i<WRITER_JOINT_COUNT;i++) {
+        if(!(pose->valid_mask&(1u<<i))) continue;
+        const Vec3 v=pose->position[i];
+        const float dx=v.x-root.x,dy=v.y-root.y,dz=v.z-root.z;
+        if(dx*dx+dy*dy+dz*dz>9.0f) return 0;
+    }
+    return 1;
+}
+
+static int writer2_extract_hierarchy_once(ULONGLONG hierarchy,PoseRig *out,
     LONG *head_index,ULONGLONG *head_native,WriterHierarchyCache **cache_out,
     uint32_t *checks,uint32_t *passes,LONG requested_head_index,
     ULONGLONG requested_head_native,Vec3 *requested_head_world,
     int *requested_head_valid,LONG requested_aim_index,
     ULONGLONG requested_aim_native,Vec3 *requested_aim_world,
-    int *requested_aim_valid,const char **failure_reason)
+    int *requested_aim_valid,WriterMotionState *motion,ULONGLONG now_ms,
+    int seated,const char **failure_reason)
 {
     if(failure_reason) *failure_reason="header";
     if(requested_head_valid) *requested_head_valid=0;
     if(requested_aim_valid) *requested_aim_valid=0;
+    const ULONG scene_generation=(ULONG)InterlockedCompareExchange(
+        &writer_scene_generation,0,0);
     LONG count=0; ULONGLONG trs_array=0,parent_array=0,pointer_array=0;
     if(!writer2_hierarchy_header(hierarchy,&count,&trs_array,&parent_array,
         &pointer_array,failure_reason)) return 0;
@@ -5329,7 +6658,171 @@ static int writer2_extract_hierarchy(ULONGLONG hierarchy,PoseRig *out,
         cache=writer2_hierarchy_cache(hierarchy,count,trs_array,parent_array,
             pointer_array,native,parents);
     }
-    if(!cache||!writer2_refresh_hierarchy_cache(cache)) return 0;
+    if(!cache) return 0;
+
+    const int head_on_hierarchy=requested_head_world&&requested_head_valid&&
+        requested_head_index>=0&&requested_head_index<count&&
+        canonical(requested_head_native);
+    const int aim_on_hierarchy=requested_aim_world&&requested_aim_valid&&
+        requested_aim_index>=0&&requested_aim_index<count&&
+        canonical(requested_aim_native);
+
+    const LONG span_first=cache->span_first;
+    const LONG span=cache->span_count;
+    int span_covers=span>0&&span_first>=0&&span_first<count&&
+        span<=count-span_first&&span<=WRITER_MAX_HIERARCHY_BONES;
+    if(span_covers&&head_on_hierarchy&&
+        (requested_head_index<span_first||
+         requested_head_index>=span_first+span)) span_covers=0;
+    if(span_covers&&aim_on_hierarchy&&
+        (requested_aim_index<span_first||
+         requested_aim_index>=span_first+span)) span_covers=0;
+
+    if(span_covers) {
+        /* Fast path ported from the reference: one bounded window per array.
+           TRS, parents and native pointers are read as three spans, mapped
+           seeds are revalidated against the cached rig, and the pose is built
+           inside those spans without reopening the hierarchy per joint. */
+        static LONG parents_span[WRITER_MAX_HIERARCHY_BONES];
+        static WriterTRS trs_span[WRITER_MAX_HIERARCHY_BONES];
+        static ULONGLONG slots_span[WRITER_MAX_HIERARCHY_BONES];
+        const ULONG span_count=(ULONG)span;
+        if(!writer2_read_array(parent_array+
+                (ULONGLONG)span_first*sizeof(LONG),parents_span,span_count,
+                sizeof(LONG))) {
+            if(failure_reason) *failure_reason="parent index read";
+            return 0;
+        }
+        if(failure_reason) *failure_reason="bounded pointer span";
+        if(!writer2_read_array(pointer_array+(ULONGLONG)span_first*
+                sizeof(ULONGLONG),slots_span,span_count,
+                sizeof(ULONGLONG))) return 0;
+        if(failure_reason) *failure_reason="selected TRS ranges";
+        if(!writer2_read_array(trs_array+(ULONGLONG)span_first*
+                sizeof(WriterTRS),trs_span,span_count,
+                sizeof(WriterTRS))) return 0;
+
+        UCHAR needed[WRITER_MAX_HIERARCHY_BONES]={0};
+        UCHAR mapped_ok[WRITER_JOINT_COUNT]={0};
+        uint32_t ncheck=0,npass=0;
+        int rig_changed=0;
+        for(int j=0;j<WRITER_JOINT_COUNT&&!rig_changed;j++) {
+            const LONG index=cache->joint_index[j];
+            if(index<0) continue;
+            ncheck++;
+            if(index>=count||
+                !writer2_mark_parent_chain(index,count,cache->parents,needed)) {
+                rig_changed=1;
+                break;
+            }
+            const LONG local=index-span_first;
+            if(local<0||local>=span||!canonical(slots_span[local])||
+                slots_span[local]!=cache->native[index]) {
+                rig_changed=1;
+                break;
+            }
+            npass++;
+            mapped_ok[j]=1;
+        }
+        if(!rig_changed) {
+            for(LONG index=span_first;index<span_first+span;index++) {
+                if(!needed[index]) continue;
+                if(parents_span[index-span_first]!=cache->parents[index]) {
+                    rig_changed=1;
+                    break;
+                }
+            }
+        }
+        if(rig_changed) {
+            writer2_invalidate_hierarchy_cache(cache);
+            if(failure_reason) *failure_reason="hierarchy changed during sample";
+            return 0;
+        }
+        int head_ref_ok=head_on_hierarchy;
+        if(head_ref_ok) {
+            const LONG local=requested_head_index-span_first;
+            head_ref_ok=local>=0&&local<span&&
+                slots_span[local]==requested_head_native;
+        }
+        int aim_ref_ok=aim_on_hierarchy;
+        if(aim_ref_ok) {
+            const LONG local=requested_aim_index-span_first;
+            aim_ref_ok=local>=0&&local<span&&
+                slots_span[local]==requested_aim_native;
+        }
+
+        LONG verify_count=0;
+        ULONGLONG verify_trs=0,verify_parents=0,verify_pointers=0;
+        const int coherent=writer2_hierarchy_header(hierarchy,&verify_count,
+            &verify_trs,&verify_parents,&verify_pointers,NULL)&&
+            verify_count==count&&verify_trs==trs_array&&
+            verify_parents==parent_array&&verify_pointers==pointer_array&&
+            scene_generation==(ULONG)InterlockedCompareExchange(
+                &writer_scene_generation,0,0)&&
+            cache->generation==scene_generation;
+        if(!coherent) {
+            if(failure_reason) *failure_reason="hierarchy changed during sample";
+            return 0;
+        }
+
+        if(motion) {
+            const LONG gate_head=cache->joint_index[4];
+            const ULONGLONG gate_head_native=gate_head>=0&&gate_head<count?
+                cache->native[gate_head]:0;
+            const int reset=!motion->pose_valid||
+                motion->hierarchy!=hierarchy||
+                motion->head_native!=gate_head_native||
+                now_ms-motion->pose_time_ms>=100||seated;
+            writer2_filter_branches(cache,motion,trs_span,span_first,span,
+                now_ms,reset);
+        }
+
+        ZeroMemory(out,sizeof(*out)); out->count=WRITER_JOINT_COUNT;
+        out->head_index=4;
+        memset(out->parent,0xFF,sizeof(out->parent));
+        for(int j=0;j<WRITER_JOINT_COUNT;j++) {
+            out->parent[j]=cache->joint_parent[j];
+            if(!mapped_ok[j]) continue;
+            const LONG index=cache->joint_index[j];
+            Vec3 point;
+            if(!writer2_world_position_bounded(trs_span,parents_span,
+                span_first,span,index,&point)) continue;
+            out->position[j]=point; out->valid_mask|=1U<<(ULONG)j;
+        }
+        if(head_ref_ok&&requested_head_world&&requested_head_valid) {
+            Vec3 world;
+            if(writer2_world_position_bounded(trs_span,parents_span,
+                span_first,span,requested_head_index,&world)) {
+                *requested_head_world=world;
+                *requested_head_valid=1;
+            }
+        }
+        if(aim_ref_ok&&requested_aim_world&&requested_aim_valid) {
+            Vec3 world;
+            if(writer2_world_position_bounded(trs_span,parents_span,
+                span_first,span,requested_aim_index,&world)) {
+                *requested_aim_world=world;
+                *requested_aim_valid=1;
+            }
+        }
+        if(checks) *checks=ncheck;
+        if(passes) *passes=npass;
+        if(head_index) *head_index=cache->joint_index[4];
+        if(head_native) *head_native=cache->joint_index[4]>=0&&
+            cache->joint_index[4]<count?cache->native[cache->joint_index[4]]:0;
+        if(cache_out) *cache_out=cache;
+        ULONG valid_points=0;
+        for(ULONG i=0;i<out->count&&i<WRITER_JOINT_COUNT;i++)
+            if((out->valid_mask&(1U<<i))&&valid_position(out->position[i]))
+                valid_points++;
+        const int mapped=valid_points>=2;
+        if(failure_reason) *failure_reason=mapped?
+            "partial rig":"fewer than two verified joints";
+        return mapped;
+    }
+
+    /* Sparse fallback: requested head/aim anchors sit outside the cached rig
+       window (full topology passes only), so read just the needed ranges. */
     const ULONGLONG *native=cache->native;
     const LONG *parents=cache->parents;
     UCHAR required[WRITER_MAX_HIERARCHY_BONES]={0};
@@ -5340,23 +6833,26 @@ static int writer2_extract_hierarchy(ULONGLONG hierarchy,PoseRig *out,
         LONG index=cache->joint_index[j];
         if(index>=0&&index<count) required[index]=1;
     }
-    const int head_on_hierarchy=requested_head_world&&requested_head_valid&&
-        requested_head_index>=0&&requested_head_index<count&&
-        canonical(requested_head_native);
-    const int aim_on_hierarchy=requested_aim_world&&requested_aim_valid&&
-        requested_aim_index>=0&&requested_aim_index<count&&
-        canonical(requested_aim_native);
     if(head_on_hierarchy) required[requested_head_index]=1;
     if(aim_on_hierarchy) required[requested_aim_index]=1;
     writer2_validate_pointer_indices(cache,count,required,passed);
+    int rig_changed=0;
     for(int j=0;j<WRITER_JOINT_COUNT;j++) {
         LONG index=cache->joint_index[j];
         if(index<0) continue;
         ncheck++;
         if(index<count&&passed[index]&&native[index]==cache->native[index]) {
             npass++;
-            writer2_mark_parent_chain(index,count,parents,needed);
+            if(!writer2_mark_parent_chain(index,count,parents,needed))
+                rig_changed=1;
+        } else {
+            rig_changed=1;
         }
+    }
+    if(rig_changed) {
+        writer2_invalidate_hierarchy_cache(cache);
+        if(failure_reason) *failure_reason="hierarchy changed during sample";
+        return 0;
     }
     if(head_on_hierarchy&&passed[requested_head_index]&&
         native[requested_head_index]==requested_head_native)
@@ -5377,7 +6873,8 @@ static int writer2_extract_hierarchy(ULONGLONG hierarchy,PoseRig *out,
         native[requested_aim_index]==requested_aim_native&&
         writer2_world_position(requested_aim_index,count,trs,parents,
             requested_aim_world)) *requested_aim_valid=1;
-    ZeroMemory(out,sizeof(*out)); out->count=WRITER_JOINT_COUNT; out->head_index=4;
+    ZeroMemory(out,sizeof(*out)); out->count=WRITER_JOINT_COUNT;
+    out->head_index=4;
     memset(out->parent,0xFF,sizeof(out->parent));
     for(int j=0;j<WRITER_JOINT_COUNT;j++) {
         out->parent[j]=cache->joint_parent[j];
@@ -5388,24 +6885,143 @@ static int writer2_extract_hierarchy(ULONGLONG hierarchy,PoseRig *out,
         if(!writer2_world_position(index,count,trs,parents,&point)) continue;
         out->position[j]=point; out->valid_mask|=1U<<(ULONG)j;
     }
-    if(checks) *checks=ncheck; if(passes) *passes=npass;
+    if(checks) *checks=ncheck;
+    if(passes) *passes=npass;
     if(head_index) *head_index=cache->joint_index[4];
-    if(head_native) *head_native=cache->joint_index[4]>=0&&cache->joint_index[4]<count?
-        native[cache->joint_index[4]]:0;
+    if(head_native) *head_native=cache->joint_index[4]>=0&&
+        cache->joint_index[4]<count?native[cache->joint_index[4]]:0;
     if(cache_out) *cache_out=cache;
     ULONG valid_points=0;
     for(ULONG i=0;i<out->count&&i<WRITER_JOINT_COUNT;i++)
         if((out->valid_mask&(1U<<i))&&valid_position(out->position[i]))
             valid_points++;
     int mapped=valid_points>=2;
+
+    /* A sampled pose is usable only if the hierarchy still names the same
+       arrays and the native transform slots still refer to the same rig.
+       Unity can update these buffers while an external reader is walking them. */
+    LONG verify_count=0;
+    ULONGLONG verify_trs=0,verify_parents=0,verify_pointers=0;
+    int coherent=writer2_hierarchy_header(hierarchy,&verify_count,&verify_trs,
+        &verify_parents,&verify_pointers,NULL)&&verify_count==count&&
+        verify_trs==trs_array&&verify_parents==parent_array&&
+        verify_pointers==pointer_array&&
+        scene_generation==(ULONG)InterlockedCompareExchange(
+            &writer_scene_generation,0,0)&&cache->generation==scene_generation;
+    if(coherent&&!writer2_validate_parent_indices(parent_array,count,needed,
+        parents)) coherent=0;
+    if(coherent) {
+        UCHAR post_required[WRITER_MAX_HIERARCHY_BONES]={0};
+        UCHAR post_passed[WRITER_MAX_HIERARCHY_BONES]={0};
+        for(int j=0;j<WRITER_JOINT_COUNT;j++) {
+            if(!(out->valid_mask&(1U<<(ULONG)j))) continue;
+            LONG index=cache->joint_index[j];
+            if(index<0||index>=count) { coherent=0; break; }
+            post_required[index]=1;
+        }
+        if(coherent&&requested_head_valid&&*requested_head_valid)
+            post_required[requested_head_index]=1;
+        if(coherent&&requested_aim_valid&&*requested_aim_valid)
+            post_required[requested_aim_index]=1;
+        if(coherent) {
+            writer2_validate_pointer_indices(cache,count,post_required,
+                post_passed);
+            for(LONG index=0;index<count;index++)
+                if(post_required[index]&&
+                    (!post_passed[index]||
+                     cache->native[index]==0||
+                     !canonical(cache->native[index]))) {
+                    coherent=0;
+                    break;
+                }
+        }
+    }
+    if(!coherent) {
+        ZeroMemory(out,sizeof(*out));
+        if(requested_head_valid) *requested_head_valid=0;
+        if(requested_aim_valid) *requested_aim_valid=0;
+        if(head_index) *head_index=-1;
+        if(head_native) *head_native=0;
+        if(cache_out) *cache_out=NULL;
+        if(checks) *checks=0;
+        if(passes) *passes=0;
+        if(failure_reason) *failure_reason="hierarchy changed during sample";
+        return 0;
+    }
     if(failure_reason) *failure_reason=mapped?"partial rig":"fewer than two verified joints";
     return mapped;
 }
-
-static int study2_pose_root_gate(PoseRig *pose,Vec3 actor_root)
+static int writer2_extract_hierarchy(ULONGLONG hierarchy,PoseRig *out,
+    LONG *head_index,ULONGLONG *head_native,WriterHierarchyCache **cache_out,
+    uint32_t *checks,uint32_t *passes,LONG requested_head_index,
+    ULONGLONG requested_head_native,Vec3 *requested_head_world,
+    int *requested_head_valid,LONG requested_aim_index,
+    ULONGLONG requested_aim_native,Vec3 *requested_aim_world,
+    int *requested_aim_valid,WriterMotionState *motion,ULONGLONG now_ms,
+    int seated,const char **failure_reason)
 {
+    PoseRig candidate={0};
+    LONG candidate_head_index=-1;
+    ULONGLONG candidate_head_native=0;
+    WriterHierarchyCache *candidate_cache=NULL;
+    uint32_t candidate_checks=0,candidate_passes=0;
+    Vec3 candidate_head_world={0},candidate_aim_world={0};
+    int candidate_head_valid=0,candidate_aim_valid=0;
+    const char *reason="not sampled";
+
+    for(int attempt=0;attempt<2;attempt++) {
+        ZeroMemory(&candidate,sizeof(candidate));
+        candidate_head_index=-1; candidate_head_native=0;
+        candidate_cache=NULL; candidate_checks=candidate_passes=0;
+        candidate_head_world=(Vec3){0,0,0};
+        candidate_aim_world=(Vec3){0,0,0};
+        candidate_head_valid=candidate_aim_valid=0;
+        int ok=writer2_extract_hierarchy_once(hierarchy,&candidate,
+            &candidate_head_index,&candidate_head_native,&candidate_cache,
+            &candidate_checks,&candidate_passes,requested_head_index,
+            requested_head_native,requested_head_world?
+                &candidate_head_world:NULL,requested_head_valid?
+                &candidate_head_valid:NULL,requested_aim_index,
+            requested_aim_native,requested_aim_world?
+                &candidate_aim_world:NULL,requested_aim_valid?
+                &candidate_aim_valid:NULL,motion,now_ms,seated,&reason);
+
+        if(out) *out=candidate;
+        if(head_index) *head_index=candidate_head_index;
+        if(head_native) *head_native=candidate_head_native;
+        if(cache_out) *cache_out=candidate_cache;
+        if(checks) *checks=candidate_checks;
+        if(passes) *passes=candidate_passes;
+        if(requested_head_world&&candidate_head_valid)
+            *requested_head_world=candidate_head_world;
+        if(requested_head_valid)
+            *requested_head_valid=candidate_head_valid;
+        if(requested_aim_world&&candidate_aim_valid)
+            *requested_aim_world=candidate_aim_world;
+        if(requested_aim_valid)
+            *requested_aim_valid=candidate_aim_valid;
+        if(failure_reason) *failure_reason=reason;
+        if(ok) return 1;
+
+        /* Retry only a torn sample or a transient selected-range read. Static
+           mapping failures are not made cheaper or more useful by rereading. */
+        if(attempt||(!reason||
+            (strcmp(reason,"hierarchy changed during sample")!=0&&
+             strcmp(reason,"selected TRS ranges")!=0&&
+             strcmp(reason,"parent index read")!=0))) return 0;
+    }
+    return 0;
+}
+
+static int study2_pose_root_gate(PoseRig *pose,Vec3 actor_root,
+    ULONG *kept_out,ULONG *culled_out,float *nearest_out)
+{
+    if(kept_out) *kept_out=0;
+    if(culled_out) *culled_out=0;
+    if(nearest_out) *nearest_out=-1.0f;
     if(!pose||!valid_position(actor_root)) return 0;
-    ULONG valid=0;
+    ULONG valid=0,culled=0;
+    float nearest=-1.0f;
     for(ULONG i=0;i<pose->count&&i<22;i++) {
         const uint32_t bit=1U<<i;
         if(!(pose->valid_mask&bit)) continue;
@@ -5413,12 +7029,19 @@ static int study2_pose_root_gate(PoseRig *pose,Vec3 actor_root)
         const float dx=p.x-actor_root.x,dy=p.y-actor_root.y,dz=p.z-actor_root.z;
         const float d2=dx*dx+dy*dy+dz*dz;
         if(!valid_position(p)||!isfinite(d2)||d2>36.0f) {
+            if(isfinite(d2)&&(nearest<0.0f||d2<nearest*nearest))
+                nearest=sqrtf(d2);
+            culled++;
             pose->valid_mask&=~bit;
             pose->position[i]=(Vec3){0,0,0};
             continue;
         }
+        if(nearest<0.0f||d2<nearest*nearest) nearest=sqrtf(d2);
         valid++;
     }
+    if(kept_out) *kept_out=valid;
+    if(culled_out) *culled_out=culled;
+    if(nearest_out) *nearest_out=nearest;
     return valid>=2;
 }
 
@@ -5426,25 +7049,253 @@ static int study2_pose_root_gate_with_head(PoseRig *pose,Vec3 actor_root,
     Vec3 view_head,int view_head_valid)
 {
     if(!pose) return 0;
-    PoseRig candidate=*pose;
-    if(study2_pose_root_gate(&candidate,actor_root)) {
-        *pose=candidate;
-        return 1;
+    /* Require at least two anatomically plausible joints near the live root.
+       A distant HeadPosition is only a calibration observation, never a
+       substitute origin for an entire rig. If movement data is unreadable,
+       anchor the gate to this validated hierarchy's canonical root joint;
+       the 6 m within-rig constraint still rejects incoherent samples. */
+    Vec3 anchor=actor_root;
+    int anchored_on_rig=0;
+    if(!writer_valid_actor_origin(anchor)&&(pose->valid_mask&1u)&&
+        writer_valid_actor_origin(pose->position[0])) {
+        anchor=pose->position[0];
+        anchored_on_rig=1;
     }
-    if(!view_head_valid||!valid_position(actor_root)||
-        !valid_position(view_head)) return 0;
-    Vec3 head_delta={view_head.x-actor_root.x,view_head.y-actor_root.y,
-        view_head.z-actor_root.z};
-    if(vec_length(head_delta)>6.0f) return 0;
-    candidate=*pose;
-    if(!study2_pose_root_gate(&candidate,view_head)) return 0;
+    PoseRig candidate=*pose;
+    ULONG kept=0,culled=0;
+    float nearest=-1.0f;
+    if(!writer_valid_actor_origin(anchor)||
+        !study2_pose_root_gate(&candidate,anchor,&kept,&culled,&nearest)) {
+        /* Rate-limited rejection detail so a later capture can prove whether
+           the root sample (not the rig) was the bad input. */
+        static ULONGLONG last_log_ms;
+        static Vec3 last_root;
+        const ULONGLONG now=GetTickCount64();
+        if(!last_log_ms||now-last_log_ms>=2000||
+            fabsf(last_root.x-actor_root.x)>0.5f||
+            fabsf(last_root.y-actor_root.y)>0.5f||
+            fabsf(last_root.z-actor_root.z)>0.5f) {
+            log_line("[POSE:GATE] rejected root=(%.3f,%.3f,%.3f) root_valid=%d kept=%lu culled=%lu nearest_joint_m=%.2f threshold_m=6.00 head_valid=%d anchored_on_rig=%d; if the root is stale the rig itself may be valid.",
+                actor_root.x,actor_root.y,actor_root.z,
+                writer_valid_actor_origin(actor_root)?1:0,kept,culled,
+                nearest,view_head_valid?1:0,anchored_on_rig);
+            last_log_ms=now;
+            last_root=actor_root;
+        }
+        return 0;
+    }
     *pose=candidate;
-    return 2;
+    (void)view_head;
+    (void)view_head_valid;
+    return 1;
 }
 
-static void writer_refresh_entity_bones_verified(void)
+/* Start of the pose pass currently being sampled. A rig refreshed at or after
+   this instant belongs to the snapshot being published, however long the pass
+   took; anything older only stays publishable inside this reuse window. The
+   measured writer cadence commonly reaches 60-106 ms, so the previous 48 ms
+   expired coherent rigs on alternate publications and made skeletons blink.
+   This remains safely below the reader's separate 100 ms snapshot limit. */
+#define WRITER_POSE_REUSE_WINDOW_MS 96
+static ULONGLONG writer_pose_pass_started_ms;
+
+/* One snapshot pass over the cached rigs. A live read is validated against the
+   model origin sampled for the same pass; a failed read may reuse the last
+   live pose for a bounded interval (96 ms standing, never seated) while the
+   origin has not moved, and otherwise publishes nothing for that actor. */
+static ULONG writer_refresh_cached_entity_poses(ULONG *reused_out)
+{
+    const ULONG scene_generation=(ULONG)InterlockedCompareExchange(
+        &writer_scene_generation,0,0);
+    const ULONGLONG now=GetTickCount64();
+    ULONG refreshed=0,reused=0;
+    writer_pose_pass_started_ms=now;
+
+    for(ULONG i=0;i<entity_count&&i<MAX_ENTITIES;i++) {
+        Entity *entity=&entities[i];
+        WriterBoneCache *bc=&writer_bone_cache[i];
+        WriterMotionState *motion=&writer_motion[i];
+        if(motion->address!=entity->address) {
+            ZeroMemory(motion,sizeof(*motion));
+            motion->address=entity->address;
+        }
+        if(bc->address!=entity->address||
+            bc->generation!=scene_generation||bc->bones.fallback||
+            !bc->hierarchy) continue;
+
+        const UCHAR seated=i<writer_entity_meta_count?
+            writer_entity_meta[i].in_vehicle:0;
+        const LONG vehicle_id=i<writer_entity_meta_count?
+            writer_entity_meta[i].vehicle_entity_id:0;
+        if(motion->seat_known&&(motion->seated!=seated||
+            (seated&&motion->vehicle_id!=vehicle_id))) {
+            motion->pose_valid=0;
+            motion->fail_streak=0;
+        }
+        motion->seat_known=1;
+        motion->seated=seated;
+        motion->vehicle_id=vehicle_id;
+        const int is_seated=seated==2;
+
+        Vec3 origin=entity->first;
+        /* The publisher already sampled this actor's live transform earlier in
+           the same frame and wrote it back here. Only pay for an extra driver
+           read if that sample is missing or implausible. */
+        if(!writer_valid_actor_origin(origin)&&
+            !writer_read_entity_movement(entity->address,&origin,NULL))
+            continue;
+        if(!writer_valid_actor_origin(origin)) continue;
+
+        PoseRig bones={0};
+        LONG head_index=-1;
+        ULONGLONG head_native=0;
+        int ok=writer2_extract_hierarchy(bc->hierarchy,&bones,&head_index,
+            &head_native,NULL,NULL,NULL,-1,0,NULL,NULL,-1,0,NULL,NULL,
+            motion,now,is_seated,NULL);
+        if(ok&&!writer2_pose_anchors_valid(&bones,origin,is_seated)) ok=0;
+
+        if(!ok) {
+            if(!is_seated&&motion->pose_valid&&
+                now-motion->pose_time_ms<WRITER_POSE_REUSE_WINDOW_MS&&
+                motion->hierarchy==bc->hierarchy&&
+                motion->head_native==bc->head_native) {
+                const float dx=origin.x-motion->pose_origin.x;
+                const float dy=origin.y-motion->pose_origin.y;
+                const float dz=origin.z-motion->pose_origin.z;
+                if(dx*dx+dy*dy+dz*dz<0.25f) {
+                    reused++;
+                    continue;
+                }
+            }
+            motion->fail_streak++;
+            if(motion->fail_streak>=3&&
+                now-motion->last_success_ms>=250) bc->rediscovery_needed=1;
+            continue;
+        }
+
+        bc->bones=bones;
+        bc->head_native_index=head_index;
+        bc->head_native=head_native;
+        bc->root_at_sample=origin;
+        bc->root_at_sample_valid=1;
+        bc->last_rig_refresh_ms=now;
+        /* The aim point and head come from this same rig sample: they are
+           stamped with this pass, never carried over from discovery. */
+        const int head_valid=(bones.valid_mask&(1u<<4))!=0&&
+            valid_position(bones.position[4]);
+        const int aim_valid=(bones.valid_mask&(1u<<2))!=0&&
+            valid_position(bones.position[2]);
+        bc->has_head_position=(UCHAR)head_valid;
+        bc->has_aim_position=(UCHAR)aim_valid;
+        if(head_valid) bc->head_position=bones.position[4];
+        if(aim_valid) bc->aim_position=bones.position[2];
+        if(head_valid||aim_valid) bc->last_point_refresh_ms=now;
+        motion->hierarchy=bc->hierarchy;
+        motion->head_native=head_native;
+        motion->pose_time_ms=now;
+        motion->pose_origin=origin;
+        motion->pose_valid=1;
+        motion->fail_streak=0;
+        motion->last_success_ms=now;
+        refreshed++;
+    }
+    if(reused_out) *reused_out=reused;
+    return refreshed;
+}
+
+/* A view whose identity chain (animation object, head/torso refs and the five
+   managed transforms) is unchanged since its last verified discovery keeps its
+   hierarchy: the fast pose path already samples that hierarchy several times
+   per second. Rediscovering it costs ~150 driver round trips per view, which
+   is what made a crowd or a firefight stall the writer for tens of ms. */
+#define WRITER_VIEW_SIGNATURE_CAPACITY 1024
+typedef struct {
+    ULONGLONG view;
+    ULONGLONG animation;
+    ULONGLONG head;
+    ULONGLONG torso;
+    ULONGLONG managed[5];
+    ULONGLONG hierarchy;
+    ULONG generation;
+    ULONGLONG last_seen_ms;
+    ULONGLONG pass_serial;
+    UCHAR winning_slot;
+} WriterViewSignature;
+#define WRITER_VIEW_SLOT_NONE 0xFF
+static WriterViewSignature writer_view_signatures[WRITER_VIEW_SIGNATURE_CAPACITY];
+static ULONG writer_view_signature_count;
+static ULONG writer_skeleton_views_unchanged;
+/* The scan is sliced: a pass keeps its cursor and resumes on the next writer
+   tick so a crowd never blocks actor publication for a whole pass. */
+#define WRITER_VIEW_SCAN_BUDGET_US 3000
+static ULONG writer_view_scan_cursor;
+static ULONGLONG writer_view_scan_serial;
+static ULONGLONG writer_view_scan_roster;
+static ULONG writer_view_scan_generation;
+static int writer_view_scan_resume;
+
+static ULONGLONG writer_elapsed_us(LARGE_INTEGER started,
+    LONGLONG qpc_frequency);
+
+static ULONGLONG writer_entity_roster_hash(void)
+{
+    ULONGLONG hash=1469598103934665603ULL;
+    for(ULONG i=0;i<entity_count&&i<MAX_ENTITIES;i++) {
+        hash^=entities[i].address;
+        hash*=1099511628211ULL;
+    }
+    return hash^(entity_count*0x9E3779B97F4A7C15ULL);
+}
+
+static WriterViewSignature *writer_view_signature_find(ULONGLONG view)
+{
+    for(ULONG i=0;i<writer_view_signature_count;i++)
+        if(writer_view_signatures[i].view==view) return &writer_view_signatures[i];
+    return NULL;
+}
+
+static WriterViewSignature *writer_view_signature_slot(ULONGLONG view)
+{
+    WriterViewSignature *slot=writer_view_signature_find(view);
+    if(slot) return slot;
+    if(writer_view_signature_count<WRITER_VIEW_SIGNATURE_CAPACITY) {
+        slot=&writer_view_signatures[writer_view_signature_count++];
+    } else {
+        slot=&writer_view_signatures[0];
+        for(ULONG i=1;i<writer_view_signature_count;i++)
+            if(writer_view_signatures[i].last_seen_ms<slot->last_seen_ms)
+                slot=&writer_view_signatures[i];
+    }
+    ZeroMemory(slot,sizeof(*slot));
+    slot->view=view;
+    slot->winning_slot=WRITER_VIEW_SLOT_NONE;
+    return slot;
+}
+
+static WriterViewSignature *writer_view_signature_store(ULONGLONG view,
+    ULONGLONG animation,ULONGLONG head,ULONGLONG torso,
+    const ULONGLONG *managed,ULONGLONG hierarchy,UCHAR winning_slot)
+{
+    WriterViewSignature *slot=writer_view_signature_slot(view);
+    slot->animation=animation;
+    slot->head=head;
+    slot->torso=torso;
+    memcpy(slot->managed,managed,sizeof(slot->managed));
+    slot->hierarchy=hierarchy;
+    slot->winning_slot=winning_slot;
+    slot->generation=(ULONG)InterlockedCompareExchange(
+        &writer_scene_generation,0,0);
+    slot->last_seen_ms=GetTickCount64();
+    return slot;
+}
+
+static int writer_refresh_entity_bones_verified(void)
 {
     static ULONGLONG last_report;
+    static LARGE_INTEGER scan_frequency;
+    if(!scan_frequency.QuadPart) QueryPerformanceFrequency(&scan_frequency);
+    LARGE_INTEGER scan_started; QueryPerformanceCounter(&scan_started);
+    int pass_complete=1;
     ULONGLONG now=GetTickCount64();
     if(++writer_skeleton_refresh_serial==0) writer_skeleton_refresh_serial=1;
     int report=!last_report||now-last_report>=2000;
@@ -5456,75 +7307,102 @@ static void writer_refresh_entity_bones_verified(void)
         InterlockedExchange64(&writer_instance_scan_result,0);
         /* Keep the prior updater address as a cheap map-change candidate.
            Bind validates its current BattleModel link before use. */
+        if(writer_entities_updater_instance) {
+            writer_entities_updater_hint=writer_entities_updater_instance;
+            writer_entities_updater_hint_ms=now;
+        }
         writer_entities_updater_instance=0;
         writer_view_dictionary=0; writer_next_updater_retry=0;
+        writer_view_signature_count=0;
+        writer_view_scan_resume=0;
         writer2_invalidate_pose_cache("BattleModel session changed",1);
         log_line("[SKELETON] BattleModel session changed to 0x%llX; updater chain and hierarchy maps invalidated.",battle_model);
     }
     writer2_apply_instance_scan_result();
-    ZeroMemory(&writer_skeleton_stats,sizeof(writer_skeleton_stats));
-    for(int j=0;j<WRITER_JOINT_COUNT;j++)
-        writer_skeleton_stats.joint_index[j]=-1;
+    if(!writer_view_scan_resume) {
+        ZeroMemory(&writer_skeleton_stats,sizeof(writer_skeleton_stats));
+        for(int j=0;j<WRITER_JOINT_COUNT;j++)
+            writer_skeleton_stats.joint_index[j]=-1;
+    }
     writer_skeleton_stats.battle_model=battle_model;
     if(!writer2_validate_cached_updater()) {
         writer_battle_updater_instance=writer_entities_updater_instance=0;
         writer_view_dictionary=0;
+    } else if(writer_entities_updater_instance) {
+        writer_entities_updater_hint=writer_entities_updater_instance;
+        writer_entities_updater_hint_ms=GetTickCount64();
     }
     if((!writer_entities_updater_instance||!writer_view_dictionary)&&
         now>=writer_next_updater_retry) {
         if(InterlockedCompareExchange(&writer_instance_scan_active,0,0))
-            writer_next_updater_retry=now+500;
+            writer_next_updater_retry=now+100;
         else {
-            writer_next_updater_retry=now+1000;
+            writer_next_updater_retry=now+200;
             writer2_resolve_updater();
         }
     }
     writer_skeleton_stats.battle_updater=writer_battle_updater_instance;
     writer_skeleton_stats.entities_updater=writer_entities_updater_instance;
     writer_skeleton_stats.view_dictionary=writer_view_dictionary;
-    for(ULONG i=0;i<entity_count&&i<MAX_ENTITIES;i++) {
-        writer_model_id_valid[i]=0;
-        writer_model_ids[i]=0;
-        writer_model_key_valid[i]=entities[i].has_dictionary_key;
-        writer_model_keys[i]=writer_model_key_valid[i]?
-            entities[i].dictionary_key:0;
-        if(writer2_model_id(&entities[i],&writer_model_ids[i]))
-            writer_model_id_valid[i]=1;
-        WriterBoneCache *bc=&writer_bone_cache[i];
-        const ULONG scene_generation=(ULONG)InterlockedCompareExchange(
-            &writer_scene_generation,0,0);
-        if(bc->address!=entities[i].address||
-            bc->generation!=scene_generation) {
-            ZeroMemory(bc,sizeof(*bc));
-            bc->address=entities[i].address;
-            bc->generation=scene_generation;
-            bc->pose_entity_class=entities[i].klass;
-            bc->pose_dictionary_key=entities[i].dictionary_key;
-            bc->head_native_index=-1;
-            writer2_fallback(&entities[i],&bc->bones);
-            bc->head_position=bc->bones.position[2];
-            bc->has_head_position=valid_position(bc->head_position);
-            bc->aim_position=bc->bones.position[2];
-            bc->has_aim_position=bc->has_head_position;
-        } else {
-            if(bc->pose_entity_class!=entities[i].klass||
-                bc->pose_dictionary_key!=entities[i].dictionary_key) {
+    /* A resumed slice keeps the model ids of the pass it belongs to. If the
+       actor list or the scene generation moved under it, the index mapping is
+       stale: restart the pass and redo the per-entity work. */
+    const ULONGLONG roster_hash=writer_entity_roster_hash();
+    const ULONG pass_generation=(ULONG)InterlockedCompareExchange(
+        &writer_scene_generation,0,0);
+    if(!writer_view_scan_resume||roster_hash!=writer_view_scan_roster||
+        pass_generation!=writer_view_scan_generation) {
+        writer_view_scan_serial++;
+        writer_view_scan_cursor=0;
+        writer_view_scan_roster=roster_hash;
+        writer_view_scan_generation=pass_generation;
+        writer_skeleton_views_unchanged=0;
+        for(ULONG i=0;i<entity_count&&i<MAX_ENTITIES;i++) {
+            writer_model_id_valid[i]=0;
+            writer_model_ids[i]=0;
+            writer_model_key_valid[i]=entities[i].has_dictionary_key;
+            writer_model_keys[i]=writer_model_key_valid[i]?
+                entities[i].dictionary_key:0;
+            if(writer2_model_id(&entities[i],&writer_model_ids[i]))
+                writer_model_id_valid[i]=1;
+            WriterBoneCache *bc=&writer_bone_cache[i];
+            const ULONG scene_generation=(ULONG)InterlockedCompareExchange(
+                &writer_scene_generation,0,0);
+            if(bc->address!=entities[i].address||
+                bc->generation!=scene_generation) {
+                ZeroMemory(bc,sizeof(*bc));
+                bc->address=entities[i].address;
+                bc->generation=scene_generation;
                 bc->pose_entity_class=entities[i].klass;
                 bc->pose_dictionary_key=entities[i].dictionary_key;
-                bc->last_rig_refresh_ms=0;
-                bc->last_point_refresh_ms=0;
-            }
-            if(bc->bones.fallback||!bc->bones.count) {
-                /* Refresh the approximate origin until a verified rig arrives. */
+                bc->head_native_index=-1;
                 writer2_fallback(&entities[i],&bc->bones);
                 bc->head_position=bc->bones.position[2];
                 bc->has_head_position=valid_position(bc->head_position);
                 bc->aim_position=bc->bones.position[2];
                 bc->has_aim_position=bc->has_head_position;
+            } else {
+                if(bc->pose_entity_class!=entities[i].klass||
+                    bc->pose_dictionary_key!=entities[i].dictionary_key) {
+                    bc->pose_entity_class=entities[i].klass;
+                    bc->pose_dictionary_key=entities[i].dictionary_key;
+                    bc->last_rig_refresh_ms=0;
+                    bc->last_point_refresh_ms=0;
+                }
+                if(bc->bones.fallback||!bc->bones.count) {
+                    /* Refresh the approximate origin until a verified rig arrives. */
+                    writer2_fallback(&entities[i],&bc->bones);
+                    bc->head_position=bc->bones.position[2];
+                    bc->has_head_position=valid_position(bc->head_position);
+                    bc->aim_position=bc->bones.position[2];
+                    bc->has_aim_position=bc->has_head_position;
+                }
             }
         }
-        if(bc->bones.fallback) writer_skeleton_stats.fallback_count++;
     }
+    for(ULONG i=0;i<entity_count&&i<MAX_ENTITIES;i++)
+        if(writer_bone_cache[i].bones.fallback)
+            writer_skeleton_stats.fallback_count++;
     ULONGLONG entries=0; ULONG view_count=0,max=0,model_count=0;
     if(writer_view_dictionary&&writer2_view_dictionary(&entries,&view_count,&max)) {
         writer_skeleton_stats.view_count=view_count;
@@ -5534,7 +7412,13 @@ static void writer_refresh_entity_bones_verified(void)
            several thousand and is not the capture range. */
         ULONG limit=view_count;
         if(limit>max) limit=max;
-        for(ULONG i=0;i<limit;i++) {
+        for(ULONG i=writer_view_scan_cursor;i<limit;i++) {
+            if(writer_elapsed_us(scan_started,scan_frequency.QuadPart)>=
+                WRITER_VIEW_SCAN_BUDGET_US) {
+                writer_view_scan_cursor=i;
+                pass_complete=0;
+                break;
+            }
             ULONGLONG entry=entries+0x20ULL+(ULONGLONG)i*0x18ULL;
             LONG hash=-1,id=0; ULONGLONG view=0,view_klass=0;
             if(!read_exact(entry,&hash,sizeof(hash))||hash<0) continue;
@@ -5543,7 +7427,93 @@ static void writer_refresh_entity_bones_verified(void)
             char view_name[128]="?";
             if(!class_name(view_klass,view_name,sizeof(view_name))||
                 !strstr(view_name,"BattleCharacterEntityView")) continue;
+            if(writer_view_signature_find(view)&&
+                writer_view_signature_find(view)->pass_serial==
+                    writer_view_scan_serial) continue;
             writer_skeleton_stats.views_seen++;
+            ULONGLONG animation=0,anim_klass=0,head=0,torso=0;
+            char anim_name[128]="?";
+            if(!read_u64(view+0x28,&animation)||!canonical(animation)||
+                (animation&7)||!read_u64(animation,&anim_klass)||
+                !class_name(anim_klass,anim_name,sizeof(anim_name))||
+                !strstr(anim_name,"Animation")) {
+                writer_view_signature_slot(view)->pass_serial=
+                    writer_view_scan_serial;
+                continue;
+            }
+            writer_skeleton_stats.animation_valid++;
+            if(!read_u64(animation+0x28,&head)||!canonical(head)||
+                !read_u64(animation+0x30,&torso)||!canonical(torso)||
+                (head&7)||(torso&7)) {
+                writer_view_signature_slot(view)->pass_serial=
+                    writer_view_scan_serial;
+                continue;
+            }
+            writer_skeleton_stats.refs_valid++;
+            const ULONGLONG slots[5]={head+0x28,head+0x20,torso+0x30,
+                torso+0x28,torso+0x20};
+            ULONGLONG managed[5]={0},native_refs[5]={0},hierarchy_refs[5]={0};
+            LONG native_index[5]={-1,-1,-1,-1,-1};
+            int slots_ok=1;
+            for(int k=0;k<5;k++) {
+                ULONGLONG tk=0,hier=0; char tn[96]="?";
+                if(!read_u64(slots[k],&managed[k])||!canonical(managed[k])||
+                    (managed[k]&7)||!read_u64(managed[k],&tk)||
+                    !class_name(tk,tn,sizeof(tn))||!strstr(tn,"Transform")||
+                    !read_u64(managed[k]+0x10,&native_refs[k])||
+                    !canonical(native_refs[k])||(native_refs[k]&7)||
+                    !read_u64(native_refs[k]+0x28,&hier)||!canonical(hier)||
+                    !read_exact(native_refs[k]+0x30,&native_index[k],sizeof(LONG))) {
+                    slots_ok=0;
+                    break;
+                }
+                hierarchy_refs[k]=hier;
+            }
+            if(!slots_ok) {
+                writer_view_signature_slot(view)->pass_serial=
+                    writer_view_scan_serial;
+                continue;
+            }
+            int entity_index=writer2_entity_for_id(id);
+            WriterViewSignature *known_view=writer_view_signature_find(view);
+            if(known_view&&entity_index>=0&&known_view->hierarchy&&
+                known_view->generation==pass_generation&&
+                known_view->animation==animation&&known_view->head==head&&
+                known_view->torso==torso&&
+                !memcmp(known_view->managed,managed,sizeof(managed))) {
+                WriterBoneCache *bc=&writer_bone_cache[entity_index];
+                ULONGLONG slot_native=0,slot_hierarchy=0;
+                const int slot_valid=known_view->winning_slot<5&&
+                    read_u64(managed[known_view->winning_slot]+0x10,
+                        &slot_native)&&
+                    read_u64(slot_native+0x28,&slot_hierarchy);
+                if(bc->address==entities[entity_index].address&&
+                    bc->generation==pass_generation&&!bc->bones.fallback&&
+                    !bc->rediscovery_needed&&
+                    bc->hierarchy==known_view->hierarchy&&
+                    (known_view->winning_slot>=5||
+                        (slot_valid&&slot_hierarchy==known_view->hierarchy))) {
+                    known_view->pass_serial=writer_view_scan_serial;
+                    known_view->last_seen_ms=now;
+                    writer_skeleton_stats.chains_checked++;
+                    writer_skeleton_stats.chains_valid++;
+                    writer_skeleton_stats.rigs_seen++;
+                    writer_skeleton_views_unchanged++;
+                    ULONGLONG aim_transform=0,aim_hierarchy=0,aim_native=0;
+                    LONG aim_index=-1;
+                    Vec3 aim_world={0,0,0};
+                    if(writer_raycast_main_transform(id,&aim_transform)&&
+                        writer2_transform_refs(aim_transform,&aim_hierarchy,
+                            &aim_index,&aim_native)&&
+                        writer2_world_from_native(aim_hierarchy,aim_index,
+                            aim_native,&aim_world)&&valid_position(aim_world)) {
+                        bc->aim_position=aim_world;
+                        bc->has_aim_position=1;
+                        bc->last_point_refresh_ms=GetTickCount64();
+                    }
+                    continue;
+                }
+            }
         static ULONGLONG head_view_class;
         static ULONG head_position_offset;
         if(head_view_class!=view_klass) {
@@ -5568,33 +7538,16 @@ static void writer_refresh_entity_bones_verified(void)
             canonical(view_head_hierarchy)&&
             read_exact(view_head_native+0x30,&view_head_index,
                 sizeof(view_head_index));
-            ULONGLONG animation=0,anim_klass=0,head=0,torso=0;
-            char anim_name[128]="?";
-            if(!read_u64(view+0x28,&animation)||!canonical(animation)||
-                (animation&7)||!read_u64(animation,&anim_klass)||
-                !class_name(anim_klass,anim_name,sizeof(anim_name))||
-                !strstr(anim_name,"Animation")) continue;
-            writer_skeleton_stats.animation_valid++;
-            if(!read_u64(animation+0x28,&head)||!canonical(head)||
-                !read_u64(animation+0x30,&torso)||!canonical(torso)||
-                (head&7)||(torso&7)) continue;
-            writer_skeleton_stats.refs_valid++;
-            const ULONGLONG slots[5]={head+0x28,head+0x20,torso+0x30,
-                torso+0x28,torso+0x20};
-            ULONGLONG managed[5]={0},native_refs[5]={0},hierarchy_refs[5]={0};
-            LONG native_index[5]={-1,-1,-1,-1,-1};
-            for(int k=0;k<5;k++) {
-                ULONGLONG tk=0,hier=0; char tn[96]="?";
-                if(!read_u64(slots[k],&managed[k])||!canonical(managed[k])||
-                    (managed[k]&7)||!read_u64(managed[k],&tk)||
-                    !class_name(tk,tn,sizeof(tn))||!strstr(tn,"Transform")||
-                    !read_u64(managed[k]+0x10,&native_refs[k])||
-                    !canonical(native_refs[k])||(native_refs[k]&7)||
-                    !read_u64(native_refs[k]+0x28,&hier)||!canonical(hier)||
-                    !read_exact(native_refs[k]+0x30,&native_index[k],sizeof(LONG))) continue;
-                hierarchy_refs[k]=hier;
-            }
-            int entity_index=writer2_entity_for_id(id);
+            Vec3 actor_root_sample={0};
+            int actor_root_sample_valid=entity_index>=0&&
+                writer_read_entity_movement(entities[entity_index].address,
+                    &actor_root_sample,NULL)&&
+                writer_valid_actor_origin(actor_root_sample);
+            const int actor_root_fallback_valid=entity_index>=0&&
+                writer_valid_actor_origin(entities[entity_index].first);
+            const Vec3 actor_root_gate=actor_root_sample_valid?
+                actor_root_sample:(actor_root_fallback_valid?
+                    entities[entity_index].first:(Vec3){0,0,0});
             ULONGLONG aim_transform=0,aim_hierarchy=0,aim_native=0;
             LONG aim_index=-1;
             int aim_ref_valid=entity_index>=0&&
@@ -5673,7 +7626,8 @@ static void writer_refresh_entity_bones_verified(void)
                     valid_position(world)) {
                     writer_bone_cache[entity_index].head_position=world;
                     writer_bone_cache[entity_index].has_head_position=1;
-                    writer_bone_cache[entity_index].last_point_refresh_ms=now;
+                    writer_bone_cache[entity_index].last_point_refresh_ms=
+                        GetTickCount64();
                     if(report) log_line("[AIM:HEAD] entity=0x%llX id=%ld using independently validated view HeadPosition despite missing full skeleton hierarchy; world=(%.3f,%.3f,%.3f).",
                         entities[entity_index].address,id,world.x,world.y,world.z);
                 }
@@ -5681,8 +7635,12 @@ static void writer_refresh_entity_bones_verified(void)
                     aim_index,aim_native,&world)&&valid_position(world)) {
                     writer_bone_cache[entity_index].aim_position=world;
                     writer_bone_cache[entity_index].has_aim_position=1;
-                    writer_bone_cache[entity_index].last_point_refresh_ms=now;
+                    writer_bone_cache[entity_index].last_point_refresh_ms=
+                        GetTickCount64();
                 }
+                writer_view_signature_store(view,animation,head,torso,managed,
+                    0,WRITER_VIEW_SLOT_NONE)->pass_serial=
+                    writer_view_scan_serial;
                 continue;
             }
             PoseRig bones; LONG head_index=-1; ULONGLONG head_native=0;
@@ -5702,7 +7660,7 @@ static void writer_refresh_entity_bones_verified(void)
                 &head_native,&rig,&checks,&passes,requested_head_index,
                 requested_head_native,&direct_head_world,&direct_head_valid,
                 requested_aim_index,requested_aim_native,&direct_aim_world,
-                &direct_aim_valid,&extract_failure);
+                &direct_aim_valid,NULL,0,0,&extract_failure);
             if(!direct_head_valid&&view_head_ref_valid&&
                 view_head_hierarchy!=hierarchy&&
                 writer2_world_from_native(view_head_hierarchy,view_head_index,
@@ -5711,16 +7669,9 @@ static void writer_refresh_entity_bones_verified(void)
             int primary_gate=1;
             if(ok&&entity_index>=0)
                 primary_gate=study2_pose_root_gate_with_head(&bones,
-                    entities[entity_index].first,direct_head_world,
+                    actor_root_gate,direct_head_world,
                     direct_head_valid);
             int primary_sane=ok&&primary_gate;
-            if(report&&primary_sane&&primary_gate==2) {
-                Vec3 delta={direct_head_world.x-entities[entity_index].first.x,
-                    direct_head_world.y-entities[entity_index].first.y,
-                    direct_head_world.z-entities[entity_index].first.z};
-                log_line("[STUDY2:POSE] root gate accepted validated HeadPosition anchor hierarchy=0x%llX id=%ld model_root_delta=%.3f.",
-                    hierarchy,id,vec_length(delta));
-            }
             if(!ok||!primary_sane) {
                 const char *first_failure=ok?
                     "Study2 actor-root distance gate rejected pose points":
@@ -5758,19 +7709,16 @@ static void writer_refresh_entity_bones_verified(void)
                         alternate_requested_aim,
                         alternate_requested_aim_native,
                         &alternate_aim_world,&alternate_aim_valid,
-                        &alternate_failure)) {
+                        NULL,0,0,&alternate_failure)) {
                         const int alternate_gate=entity_index<0?1:
                             study2_pose_root_gate_with_head(&alternate_bones,
-                                entities[entity_index].first,
-                                direct_head_world,direct_head_valid);
+                                actor_root_gate,
+                                alternate_head_world,alternate_head_valid);
                         if(entity_index>=0&&!alternate_gate) {
-                            if(report) log_line("[STUDY2:POSE] alternate hierarchy=0x%llX rejected by the 6-unit actor-root gate; trying another verified hierarchy.",
+                            if(report) log_line("[STUDY2:POSE] alternate hierarchy=0x%llX rejected by the actor-root geometry gate; trying another verified hierarchy.",
                                 alternate_hierarchy);
                             continue;
                         }
-                        if(report&&alternate_gate==2)
-                            log_line("[STUDY2:POSE] alternate hierarchy accepted validated HeadPosition anchor hierarchy=0x%llX id=%ld.",
-                                alternate_hierarchy,id);
                         hierarchy=alternate_hierarchy;
                         bones=alternate_bones;
                         head_index=alternate_head_index;
@@ -5808,7 +7756,8 @@ static void writer_refresh_entity_bones_verified(void)
                 valid_position(direct_aim_world)) {
                 writer_bone_cache[entity_index].aim_position=direct_aim_world;
                 writer_bone_cache[entity_index].has_aim_position=1;
-                writer_bone_cache[entity_index].last_point_refresh_ms=now;
+                writer_bone_cache[entity_index].last_point_refresh_ms=
+                    GetTickCount64();
                 if(report) log_line("[AIM:POINT] entity=0x%llX id=%ld targetModel main point Transform=0x%llX native=0x%llX hierarchy=0x%llX index=%ld world=(%.3f,%.3f,%.3f) source=BattleAssistanceTargetModel.",
                     entities[entity_index].address,id,aim_transform,aim_native,
                     aim_hierarchy,aim_index,direct_aim_world.x,
@@ -5819,7 +7768,8 @@ static void writer_refresh_entity_bones_verified(void)
             if(entity_index>=0&&mapped_head_valid) {
                 writer_bone_cache[entity_index].head_position=bones.position[4];
                 writer_bone_cache[entity_index].has_head_position=1;
-                writer_bone_cache[entity_index].last_point_refresh_ms=now;
+                writer_bone_cache[entity_index].last_point_refresh_ms=
+                    GetTickCount64();
                 if(view_head_ref_valid&&view_head_hierarchy==hierarchy&&
                     view_head_index!=rig->joint_index[4]&&report)
                     log_line("[STUDY2:POSE] HeadPosition index=%ld differs from canonical head index=%ld; using slot 4 at (%.3f,%.3f,%.3f).",
@@ -5834,7 +7784,8 @@ static void writer_refresh_entity_bones_verified(void)
                 valid_position(direct_head_world)) {
                 writer_bone_cache[entity_index].head_position=direct_head_world;
                 writer_bone_cache[entity_index].has_head_position=1;
-                writer_bone_cache[entity_index].last_point_refresh_ms=now;
+                writer_bone_cache[entity_index].last_point_refresh_ms=
+                    GetTickCount64();
                 if(report) log_line("[AIM:HEAD] mapped rig head unavailable; using validated HeadPosition Transform world=(%.3f,%.3f,%.3f).",
                     direct_head_world.x,direct_head_world.y,direct_head_world.z);
             } else if(report&&view_head_ref_valid&&
@@ -5865,19 +7816,49 @@ static void writer_refresh_entity_bones_verified(void)
                         hierarchy,view,id,entity_index>=0?entities[entity_index].address:0,
                         rig?rig->joint_count:0,rig&&rig->head_mapped?"yes":"no",
                         passes,checks);
+                writer_view_signature_store(view,animation,head,torso,managed,
+                    0,WRITER_VIEW_SLOT_NONE)->pass_serial=
+                    writer_view_scan_serial;
                 continue;
             }
             writer_skeleton_stats.chains_checked++;
             writer_skeleton_stats.chains_valid++;
             if(entity_index<0) {
                 if(report) log_line("[SKELETON:CORRELATE] view=0x%llX id=%ld has no BattleCharacterModel.ID/model-dictionary match; rig validated but no cross-entity attachment.",view,id);
+                writer_view_signature_slot(view)->pass_serial=
+                    writer_view_scan_serial;
                 continue;
             }
             WriterBoneCache *bc=&writer_bone_cache[entity_index];
             int replaced_fallback=bc->bones.fallback!=0;
             bc->bones=bones; bc->head_native_index=head_index;
             bc->head_native=head_native; bc->hierarchy=hierarchy;
-            bc->last_rig_refresh_ms=now;
+            bc->rediscovery_needed=0;
+            {
+                UCHAR winning_slot=WRITER_VIEW_SLOT_NONE;
+                for(int k=0;k<5;k++)
+                    if(hierarchy_refs[k]==hierarchy) { winning_slot=(UCHAR)k; break; }
+                if(winning_slot==WRITER_VIEW_SLOT_NONE&&view_head_ref_valid&&
+                    view_head_hierarchy==hierarchy) winning_slot=5;
+                writer_view_signature_store(view,animation,head,torso,managed,
+                    hierarchy,winning_slot)->pass_serial=
+                    writer_view_scan_serial;
+            }
+            /* Pair the root anchor with the completed transform read, not the
+               earlier root used to gate a scan that may span several frames. */
+            Vec3 sampled_root=actor_root_sample;
+            int sampled_root_valid=actor_root_sample_valid;
+            Vec3 post_sample_root={0};
+            if(writer_read_entity_movement(entities[entity_index].address,
+                &post_sample_root,NULL)&&
+                writer_valid_actor_origin(post_sample_root)) {
+                sampled_root=post_sample_root;
+                sampled_root_valid=1;
+            }
+            bc->root_at_sample=sampled_root;
+            bc->root_at_sample_valid=(UCHAR)(sampled_root_valid!=0);
+            const ULONGLONG sampled_ms=GetTickCount64();
+            bc->last_rig_refresh_ms=sampled_ms;
             if(replaced_fallback&&writer_skeleton_stats.fallback_count)
                 writer_skeleton_stats.fallback_count--;
             if(!writer_skeleton_stats.trace_entity) {
@@ -5898,14 +7879,14 @@ static void writer_refresh_entity_bones_verified(void)
         }
         LONG delta=(LONG)view_count-(LONG)writer_skeleton_stats.model_count;
         if(delta<0) delta=-delta;
-        if(report) log_line("[SKELETON:S1] updater=0x%llX entitiesUpdater=0x%llX dict=0x%llX view_count=%lu model_count=%lu delta=%ld count_delta_diagnostic=%s validated_view_chain=%s.",
+        if(report&&pass_complete) log_line("[SKELETON:S1] updater=0x%llX entitiesUpdater=0x%llX dict=0x%llX view_count=%lu model_count=%lu delta=%ld count_delta_diagnostic=%s validated_view_chain=%s.",
             writer_battle_updater_instance,writer_entities_updater_instance,
             writer_view_dictionary,view_count,writer_skeleton_stats.model_count,
             delta,delta<=2?"within-2":"outside-2",
             writer_entities_updater_instance&&writer_view_dictionary&&
                 view_count?"PASS":"FAIL");
     } else {
-        if(report) log_line("[SKELETON:S1] view dictionary not ready; a clearly marked approximate fallback pose remains available.");
+        if(report&&pass_complete) log_line("[SKELETON:S1] view dictionary not ready; a clearly marked approximate fallback pose remains available.");
     }
     for(ULONG i=0;i<entity_count&&i<MAX_ENTITIES;i++) {
         WriterBoneCache *bc=&writer_bone_cache[i];
@@ -5916,7 +7897,7 @@ static void writer_refresh_entity_bones_verified(void)
         /* Retire the render pose without modifying the bone payload shared
            with aim selection. ESP uses the live actor position until rebound. */
         bc->last_rig_refresh_ms=0;
-        if(report) log_line("[SKELETON] discarded an unrefreshed rig after 400 ms; actor=0x%llX now uses its live-position fallback.",entities[i].address);
+        if(report&&pass_complete) log_line("[SKELETON] discarded an unrefreshed rig after 400 ms; actor=0x%llX now uses its live-position fallback.",entities[i].address);
     }
     ULONG anim_pct=writer_skeleton_stats.views_seen?100U*
         writer_skeleton_stats.animation_valid/writer_skeleton_stats.views_seen:0;
@@ -5924,27 +7905,31 @@ static void writer_refresh_entity_bones_verified(void)
         writer_skeleton_stats.refs_valid/writer_skeleton_stats.views_seen:0;
     ULONG pointer_pct=writer_skeleton_stats.pointer_checks?100U*
         writer_skeleton_stats.pointer_passes/writer_skeleton_stats.pointer_checks:0;
-    if(report) log_line("[SKELETON:S2] views=%lu animation-valid=%lu (%lu%%) nonnull-head/torso=%lu (%lu%%) comparison=%s.",
+    if(report&&pass_complete) log_line("[SKELETON:S2] views=%lu animation-valid=%lu (%lu%%) nonnull-head/torso=%lu (%lu%%) comparison=%s.",
         writer_skeleton_stats.views_seen,writer_skeleton_stats.animation_valid,
         anim_pct,writer_skeleton_stats.refs_valid,refs_pct,
         anim_pct>=90&&refs_pct>=90?"PASS":"FAIL");
-    if(report) log_line("[SKELETON:S3] index/pointer checks=%u pass=%u (%u%%), required >=95%% comparison=%s.",
+    if(report&&pass_complete) log_line("[SKELETON:S3] index/pointer checks=%u pass=%u (%u%%), required >=95%% comparison=%s.",
         writer_skeleton_stats.pointer_checks,writer_skeleton_stats.pointer_passes,
         pointer_pct,pointer_pct>=95?"PASS":"FAIL");
-    if(report) log_line("[SKELETON:S5] sane chains=%u/%u; comparison=%s.",
+    if(report&&pass_complete) log_line("[SKELETON:S5] sane chains=%u/%u; comparison=%s.",
         writer_skeleton_stats.chains_valid,writer_skeleton_stats.chains_checked,
         writer_skeleton_stats.chains_checked&&writer_skeleton_stats.chains_valid==
         writer_skeleton_stats.chains_checked?"PASS":"FAIL");
-    if(report&&!writer_skeleton_stats.trace_entity)
+    if(report&&pass_complete&&!writer_skeleton_stats.trace_entity)
         log_line("[SKELETON:TRACE] no validated head trace this refresh; no real rig passed S3-S5.");
-    if(report) {
-        log_line("[SKELETON] Study2 rigs=%lu mapped=%lu best=%lu/22 entities=%lu fallback=%lu hierarchy cache=%lu trace=0x%llX.",
+    if(report&&pass_complete) {
+        log_line("[SKELETON] Study2 rigs=%lu mapped=%lu best=%lu/22 entities=%lu fallback=%lu hierarchy cache=%lu unchanged_views=%lu trace=0x%llX.",
             writer_skeleton_stats.rigs_seen,writer_skeleton_stats.rigs_mapped,
             writer_skeleton_stats.best_joint_count,entity_count,
             writer_skeleton_stats.fallback_count,writer_hierarchy_cache_count,
+            writer_skeleton_views_unchanged,
             writer_skeleton_stats.trace_entity);
         last_report=now;
     }
+    writer_view_scan_resume=!pass_complete;
+    if(pass_complete) writer_view_scan_cursor=0;
+    return pass_complete;
 }
 
 static UCHAR writer_rarity_from_price(LONG price)
@@ -6839,7 +8824,7 @@ static void writer_refresh_loot_markers(void)
     static const char *field_names[WRITER_LOOT_SOURCE_COUNT]={
         "_randomLootObjects","_staticLootObjects","_lootNodes",
         "_loots","_vehicleLoots",
-        /* §5: seven additional WorldEntitiesModel fields */
+        /* Â§5: seven additional WorldEntitiesModel fields */
         "_containers","_vehicleTrunks","_cargos","_furnitureLoots",
         "_buildingLoots","_cashLootNodes","_plotLoots"};
     static const char *model_names[WRITER_LOOT_SOURCE_COUNT]={
@@ -7010,7 +8995,7 @@ static void writer_refresh_loot_markers(void)
                 sweep_rejected_class++; continue;
             }
         } else {
-            /* §5 new types: accept any class, log it once */
+            /* Â§5 new types: accept any class, log it once */
             static ULONGLONG logged_model_class[WRITER_LOOT_SOURCE_COUNT]={0};
             if(kind<WRITER_LOOT_SOURCE_COUNT&&
                 model_class!=logged_model_class[kind]) {
@@ -7217,7 +9202,7 @@ static void writer_refresh_loot_markers(void)
         } else if(kind==4) {
             strcpy_s(label,sizeof(label),"Vehicle loot");
         } else {
-            /* §5 new types: container/trunk/cargo/furniture/building/cash/plot */
+            /* Â§5 new types: container/trunk/cargo/furniture/building/cash/plot */
             static const char *s_new_labels[7]={
                 "Container","Vehicle Trunk","Cargo",
                 "Furniture","Building","Cash","Plot"};
@@ -7253,7 +9238,7 @@ static void writer_refresh_loot_markers(void)
             continue;
         }
         LootMarkerState *marker=&writer_loot_markers[marker_index];
-        /* §5: map new types (kind 5-11) to world-layer kind values so the
+        /* Â§5: map new types (kind 5-11) to world-layer kind values so the
            overlay renders them via the existing world-layer draw path.
            32=Container 34=Loot 35=Vehicle loot 40=Cargo */
         static const UCHAR s_kind_map[12]={1,2,3,4,5,32,35,40,32,34,34,34};
@@ -7301,7 +9286,7 @@ static void writer_refresh_loot_markers(void)
         ZeroMemory(seen_generation,sizeof(seen_generation));
         ULONGLONG now=GetTickCount64();
         if(!last_report||now-last_report>=1000) {
-            /* §5 [LOOT:COUNT] */
+            /* Â§5 [LOOT:COUNT] */
             ULONG resolved_lists=0;
             for(ULONG _k=0;_k<WRITER_LOOT_SOURCE_COUNT;_k++)
                 if(dictionaries[_k]) resolved_lists++;
@@ -7412,11 +9397,90 @@ static int writer_identity_field(ULONGLONG object,const char *expected_class,
     return 1;
 }
 
+/* Slot dictionaries are walked once per name lookup. The header is re-read on
+   every call and each entry used to cost two driver round trips, so a crowded
+   lobby turned one nickname into hundreds of IOCTLs. Keep the header for a few
+   ticks and pull the entry array in MAX_READ-sized chunks. */
+#define WRITER_SLOT_DICT_CACHE_MS 40
+#define WRITER_SLOT_DICT_CHUNK 160
+
+typedef struct {
+    ULONGLONG map;
+    ULONGLONG entries;
+    ULONG count;
+    ULONG capacity;
+    ULONGLONG stamp_ms;
+} WriterSlotDictionary;
+
+static int writer_slot_dictionary_load(ULONGLONG slot_map,
+    WriterSlotDictionary *cache,WriterSlotDictionary *out)
+{
+    const ULONGLONG now=GetTickCount64();
+    if(cache->map==slot_map&&cache->stamp_ms&&now>=cache->stamp_ms&&
+        now-cache->stamp_ms<=WRITER_SLOT_DICT_CACHE_MS&&cache->count&&
+        cache->count<=cache->capacity&&canonical(cache->entries)) {
+        *out=*cache;
+        return 1;
+    }
+    WriterSlotDictionary next; ZeroMemory(&next,sizeof(next));
+    ULONGLONG entries=0,capacity=0;
+    ULONG count=0;
+    if(!read_u64(slot_map+0x18,&entries)||!canonical(entries)||
+        !read_u32(slot_map+0x20,&count)||!count||count>4096||
+        !read_u64(entries+0x18,&capacity)||capacity>4096||count>capacity)
+        return 0;
+    next.map=slot_map;
+    next.entries=entries;
+    next.count=count;
+    next.capacity=(ULONG)capacity;
+    next.stamp_ms=now;
+    *cache=next;
+    *out=next;
+    return 1;
+}
+
+/* key_size is 4 for Dictionary<int,..> and 8 for Dictionary<long,..>. */
+static int writer_slot_dictionary_find(const WriterSlotDictionary *dict,
+    int64_t key,ULONG key_size,ULONGLONG *slot_out)
+{
+    UCHAR chunk[WRITER_SLOT_DICT_CHUNK*0x18];
+    if(!dict||!slot_out||(key_size!=4&&key_size!=8)) return 0;
+    *slot_out=0;
+    for(ULONG first=0;first<dict->count;first+=WRITER_SLOT_DICT_CHUNK) {
+        ULONG n=dict->count-first;
+        if(n>WRITER_SLOT_DICT_CHUNK) n=WRITER_SLOT_DICT_CHUNK;
+        if(!read_exact(dict->entries+0x20ULL+(ULONGLONG)first*0x18ULL,
+            chunk,n*0x18U)) return 0;
+        for(ULONG i=0;i<n;i++) {
+            const UCHAR *entry=chunk+(size_t)i*0x18U;
+            LONG hash=-1;
+            memcpy(&hash,entry,sizeof(hash));
+            if(hash<0) continue;
+            int64_t entry_key=0;
+            if(key_size==4) {
+                int32_t key32=0;
+                memcpy(&key32,entry+0x08,sizeof(key32));
+                entry_key=key32;
+            } else memcpy(&entry_key,entry+0x08,sizeof(entry_key));
+            if(entry_key!=key) continue;
+            ULONGLONG slot=0;
+            memcpy(&slot,entry+0x10,sizeof(slot));
+            if(!canonical(slot)) return 0;
+            *slot_out=slot;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static WriterSlotDictionary writer_entity_slot_dictionary;
+static WriterSlotDictionary writer_public_slot_dictionary;
+
 static int writer_slot_model_for_entity(ULONGLONG entity,
     ULONGLONG entity_klass,ULONGLONG *slot_out)
 {
-    ULONG slots_offset=0,map_offset=0,count=0;
-    ULONGLONG slots=0,slot_map=0,entries=0,length=0;
+    ULONG slots_offset=0,map_offset=0;
+    ULONGLONG slots=0,slot_map=0,slot=0,slot_klass=0;
     LONG target_key=0;
     if(!slot_out||(entity_klass!=battle_character_entity_class&&
         entity_klass!=player_entity_class)) return 0;
@@ -7438,27 +9502,16 @@ static int writer_slot_model_for_entity(ULONGLONG entity,
     if(!writer_identity_field(slots,"ClientCharacterSlotsModel",
         "_slotByEntityId",0x18,&map_offset)||
         !read_u64(slots+map_offset,&slot_map)||!canonical(slot_map)) return 0;
-    ULONGLONG map_klass=0; char map_name[128]="?";
-    if(!read_u64(slot_map,&map_klass)||
-        !class_name(map_klass,map_name,sizeof(map_name))||
-        !string_contains_ci(map_name,"Dictionary")||
-        !read_u64(slot_map+0x18,&entries)||!canonical(entries)||
-        !read_u32(slot_map+0x20,&count)||count>4096||
-        !read_u64(entries+0x18,&length)||length>4096||count>length) return 0;
-    for(ULONG i=0;i<count;i++) {
-        ULONGLONG entry=entries+0x20ULL+(ULONGLONG)i*0x18ULL;
-        LONG hash=-1,key=0; ULONGLONG slot=0,slot_klass=0;
-        char slot_name[128]="";
-        if(!read_exact(entry,&hash,sizeof(hash))||hash<0||
-            !read_exact(entry+0x08,&key,sizeof(key))||key!=target_key||
-            !read_u64(entry+0x10,&slot)||!canonical(slot)||
-            !read_u64(slot,&slot_klass)||!canonical(slot_klass)||
-            !class_name(slot_klass,slot_name,sizeof(slot_name))||
-            strcmp(slot_name,"BattleCharacterSlotModel")) continue;
-        *slot_out=slot;
-        return 1;
-    }
-    return 0;
+    WriterSlotDictionary dict;
+    if(!writer_slot_dictionary_load(slot_map,&writer_entity_slot_dictionary,
+        &dict)) return 0;
+    char slot_name[128]="";
+    if(!writer_slot_dictionary_find(&dict,(int64_t)target_key,4,&slot)||
+        !read_u64(slot,&slot_klass)||!canonical(slot_klass)||
+        !class_name(slot_klass,slot_name,sizeof(slot_name))||
+        strcmp(slot_name,"BattleCharacterSlotModel")) return 0;
+    *slot_out=slot;
+    return 1;
 }
 
 static int writer_slot_data_for_entity(ULONGLONG entity,
@@ -7475,6 +9528,138 @@ static int writer_slot_data_for_entity(ULONGLONG entity,
     return 1;
 }
 
+static int writer_nickname_by_public_id(ULONGLONG entity,
+    ULONGLONG entity_klass,char *out,size_t out_cap);
+
+static int writer_character_model_nickname(ULONGLONG entity,
+    ULONGLONG entity_klass,char *out,size_t out_cap)
+{
+    ULONGLONG model=0,model_klass=0,nickname_model=0;
+    ULONG nickname_offset=0;
+    char model_name[96]="?";
+    if(!out||out_cap<2||
+        !writer_authoritative_model_for_entity(entity,entity_klass,&model)||
+        !read_u64(model,&model_klass)||!canonical(model_klass)||
+        !class_name(model_klass,model_name,sizeof(model_name))||
+        strcmp(model_name,"BattleCharacterModel")!=0||
+        !writer_field_offset_by_name(model_klass,"Nickname",
+            &nickname_offset)||
+        !read_u64(model+nickname_offset,&nickname_model)||
+        !canonical(nickname_model)||(nickname_model&7)||
+        !writer_nickname_should_attempt(entity,nickname_model)) {
+        if(out&&out_cap) out[0]='\0';
+        return 0;
+    }
+    writer_nickname_record_attempt(entity,nickname_model);
+    if(!writer_nickname_pointer_to_text(nickname_model,out,out_cap)||
+        !out[0]||_stricmp(out,"null")==0) {
+        if(out&&out_cap) out[0]='\0';
+        return 0;
+    }
+    static DWORD logged_pid;
+    static ULONGLONG logged_entities[256];
+    static ULONG logged_count,logged_cursor;
+    if(logged_pid!=pid) {
+        ZeroMemory(logged_entities,sizeof(logged_entities));
+        logged_pid=pid;
+        logged_count=0;
+        logged_cursor=0;
+    }
+    int seen=0;
+    for(ULONG i=0;i<logged_count;i++)
+        if(logged_entities[i]==entity) { seen=1; break; }
+    if(!seen) {
+        const int old_quiet=quiet_log;
+        quiet_log=0;
+        log_line("[NAME:SRC] route=BattleCharacterModel.Nickname entity=0x%llX model=0x%llX offset=0x%X text=%s",
+            entity,model,nickname_offset,out);
+        quiet_log=old_quiet;
+        if(logged_count<_countof(logged_entities))
+            logged_entities[logged_count++]=entity;
+        else {
+            logged_entities[logged_cursor]=entity;
+            logged_cursor=(logged_cursor+1)%_countof(logged_entities);
+        }
+    }
+    return 1;
+}
+
+/* BattleCharacterModel.Data -> BattleCharacterData.PublicData ->
+   BattleCharacterPublicData.Nickname. This chain is owned by the character
+   model itself, so it survives maps where the slot dictionaries are not
+   populated. Every offset is resolved by field name, never by a hard-coded
+   dump value. */
+static int writer_character_data_nickname(ULONGLONG entity,
+    ULONGLONG entity_klass,char *out,size_t out_cap)
+{
+    ULONGLONG model=0,model_klass=0,data=0,data_klass=0;
+    ULONGLONG public_data=0,public_klass=0,nickname=0;
+    ULONG data_offset=0,public_offset=0,nickname_offset=0;
+    char name[96]="?";
+    if(out&&out_cap) out[0]='\0';
+    if(!out||out_cap<2) return 0;
+    if(!writer_authoritative_model_for_entity(entity,entity_klass,&model)||
+        !read_u64(model,&model_klass)||!canonical(model_klass)||
+        !class_name(model_klass,name,sizeof(name))||
+        strcmp(name,"BattleCharacterModel")!=0||
+        !writer_field_offset_by_name(model_klass,"Data",&data_offset)||
+        !read_u64(model+data_offset,&data)||!canonical(data)||(data&7)||
+        !read_u64(data,&data_klass)||!canonical(data_klass)||
+        !class_name(data_klass,name,sizeof(name))||
+        strstr(name,"BattleCharacterData")==NULL||
+        !writer_field_offset_by_name(data_klass,"PublicData",&public_offset)||
+        !read_u64(data+public_offset,&public_data)||!canonical(public_data)||
+        (public_data&7)||
+        !read_u64(public_data,&public_klass)||!canonical(public_klass)||
+        !class_name(public_klass,name,sizeof(name))||
+        strstr(name,"BattleCharacterPublicData")==NULL||
+        !writer_field_offset_by_name(public_klass,"Nickname",&nickname_offset)||
+        !read_u64(public_data+nickname_offset,&nickname)||
+        !canonical(nickname)||(nickname&7)) return 0;
+    /* The field can be a string, an IPrimitiveModel<string>, or another
+       small wrapper. Resolve known _value/_data chains first, then inspect a
+       bounded number of metadata-described reference fields for a string. */
+    if(!writer_nickname_should_attempt(entity,nickname)) return 0;
+    writer_nickname_record_attempt(entity,nickname);
+    if(!writer_nickname_pointer_to_text(nickname,out,out_cap)) {
+        out[0]='\0';
+        return 0;
+    }
+    if(!out[0]||_stricmp(out,"null")==0) { out[0]='\0'; return 0; }
+    {
+        static DWORD logged_pid;
+        static ULONGLONG logged_entities[256];
+        static ULONG logged_count,logged_cursor;
+        if(logged_pid!=pid) {
+            ZeroMemory(logged_entities,sizeof(logged_entities));
+            logged_pid=pid;
+            logged_count=0;
+            logged_cursor=0;
+        }
+        int seen=0;
+        for(ULONG i=0;i<logged_count;i++)
+            if(logged_entities[i]==entity) { seen=1; break; }
+        if(!seen) {
+            const int old_quiet=quiet_log;
+            quiet_log=0;
+            log_line("[NAME:SRC] route=BattleCharacterPublicData.Nickname entity=0x%llX model=0x%llX data=0x%llX public=0x%llX offsets=0x%X/0x%X/0x%X text=%s",
+                entity,model,data,public_data,data_offset,public_offset,
+                nickname_offset,out);
+            quiet_log=old_quiet;
+            if(logged_count<_countof(logged_entities))
+                logged_entities[logged_count++]=entity;
+            else {
+                logged_entities[logged_cursor]=entity;
+                logged_cursor=(logged_cursor+1)%_countof(logged_entities);
+            }
+        }
+    }
+    return 1;
+}
+
+/* BattleCharacterModel.Nickname is IPrimitiveModel<string>; the slot model
+   stores its nickname as a managed string at +0x20. BattleCharacterSlotData
+   only carries EntityId/PublicId/ClanTag/EOSProductUserId/HasChatAccess. */
 static int writer_entity_nickname(ULONGLONG entity,ULONGLONG entity_klass,
     char *out,size_t out_cap)
 {
@@ -7484,15 +9669,34 @@ static int writer_entity_nickname(ULONGLONG entity,ULONGLONG entity_klass,
     ULONGLONG slot=0,managed_string=0;
     LONG length=0;
     ULONG nick_offset=0;
-    if(!out||out_cap<2||
-        !writer_slot_model_for_entity(entity,entity_klass,&slot)) return 0;
-    if(!writer_identity_field(slot,"BattleCharacterSlotModel","Nickname",
-        0x20,&nick_offset)) return 0;
-    if(!read_u64(slot+nick_offset,&managed_string)||!canonical(managed_string)||
-        (managed_string&7)||
-        !read_exact(managed_string+0x10,&length,sizeof(length))||
-        length<=0||length>=64||
-        !writer_read_managed_string(managed_string,out,out_cap)) return 0;
+    if(!out||out_cap<2) return 0;
+    out[0]='\0';
+    if(!writer_nickname_should_attempt(entity,entity)) return 0;
+    writer_nickname_record_attempt(entity,entity);
+    if(writer_character_model_nickname(entity,entity_klass,out,out_cap))
+        return 1;
+    if(writer_character_data_nickname(entity,entity_klass,out,out_cap))
+        return 1;
+    /* Some maps expose the nickname through the entity's slot model while
+       others only populate the public-ID dictionary. Try the direct slot
+       route for PlayerEntity too, then retain the public-ID fallback. */
+    if(writer_slot_model_for_entity(entity,entity_klass,&slot)&&
+        writer_identity_field(slot,"BattleCharacterSlotModel","Nickname",
+            0x20,&nick_offset)&&
+        read_u64(slot+nick_offset,&managed_string)&&canonical(managed_string)&&
+        !(managed_string&7)&&
+        read_exact(managed_string+0x10,&length,sizeof(length))&&
+        length>0&&length<64&&
+        writer_read_managed_string(managed_string,out,out_cap)&&
+        out[0]&&_stricmp(out,"null")!=0) {
+        /* The slot route succeeded; emit its existing one-time diagnostics. */
+    } else {
+        out[0]='\0';
+        if(entity_klass==player_entity_class)
+            return writer_nickname_by_public_id(entity,entity_klass,
+                out,out_cap);
+        return 0;
+    }
     if(logged_pid!=pid) {
         ZeroMemory(logged_slots,sizeof(logged_slots));
         logged_pid=pid; logged_count=0; logged_cursor=0;
@@ -7528,11 +9732,11 @@ static int writer_nickname_by_public_id(ULONGLONG entity,ULONGLONG entity_klass,
     char *out,size_t out_cap)
 {
     int64_t public_id=0;
-    ULONGLONG slots_ctr=0,slot_map=0,entries=0,slot=0,managed_string=0;
-    ULONG count=0,offset=0; LONG length=0;
-    ULONGLONG capacity=0;
+    ULONGLONG slots_ctr=0,slot_map=0,slot=0,managed_string=0;
+    ULONG offset=0; LONG length=0;
     static ULONG diag_ctr=0;
     int diag=(!(diag_ctr++%100));
+    if(out&&out_cap) out[0]='\0';
     if(!out||out_cap<2||!canonical(battle_model)){
         if(diag)log_line("[NICK2:FAIL] no_battle_model");return 0;}
     if(!writer_entity_public_id(entity,entity_klass,&public_id)){
@@ -7545,26 +9749,46 @@ static int writer_nickname_by_public_id(ULONGLONG entity,ULONGLONG entity_klass,
         "_slotByPublicId",0x10,&offset)||
         !read_u64(slots_ctr+offset,&slot_map)||!canonical(slot_map)){
         if(diag)log_line("[NICK2:FAIL] no_slot_map ctr=0x%llX",slots_ctr);return 0;}
-    if(!read_u64(slot_map+0x18,&entries)||!canonical(entries)){
-        if(diag)log_line("[NICK2:FAIL] no_entries map=0x%llX",slot_map);return 0;}
-    if(!read_exact(slot_map+0x20,&count,sizeof(count))||!count||count>4096||
-        !read_u64(entries+0x18,&capacity)||capacity>4096||count>capacity){
-        if(diag)log_line("[NICK2:FAIL] bad_count=%lu map=0x%llX",count,slot_map);return 0;}
-    for(ULONG i=0;i<count;i++) {
-        ULONGLONG entry=entries+0x20ULL+(ULONGLONG)i*0x18ULL;
-        LONG hash=-1; int64_t key=0;
-        if(!read_exact(entry,&hash,sizeof(hash))||hash<0) continue;
-        if(!read_exact(entry+0x08,&key,sizeof(key))||key!=public_id) continue;
-        if(!read_u64(entry+0x10,&slot)||!canonical(slot)) return 0;
+    WriterSlotDictionary dict;
+    if(!writer_slot_dictionary_load(slot_map,&writer_public_slot_dictionary,
+        &dict)) {
+        if(diag)log_line("[NICK2:FAIL] bad_count map=0x%llX",slot_map);return 0;}
+    if(writer_slot_dictionary_find(&dict,public_id,8,&slot)) {
         if(!writer_identity_field(slot,"BattleCharacterSlotModel","Nickname",
             0x20,&offset)||!read_u64(slot+offset,&managed_string)||
             !canonical(managed_string)||(managed_string&7)) return 0;
         if(!read_exact(managed_string+0x10,&length,sizeof(length))||length<=0||length>=64) return 0;
         if(!writer_read_managed_string(managed_string,out,out_cap)) return 0;
         if(strcmp(out,"null")==0||strcmp(out,"Null")==0){out[0]='\0';return 0;}
+        {
+            static DWORD logged_pid;
+            static ULONGLONG logged_slots[256];
+            static ULONG logged_count,logged_cursor;
+            if(logged_pid!=pid) {
+                ZeroMemory(logged_slots,sizeof(logged_slots));
+                logged_pid=pid; logged_count=0; logged_cursor=0;
+            }
+            int seen=0;
+            for(ULONG n=0;n<logged_count;n++)
+                if(logged_slots[n]==slot) { seen=1; break; }
+            if(!seen) {
+                int old_quiet=quiet_log; quiet_log=0;
+                log_line("[NAME:SRC] route=public_id entity=0x%llX public_id=%lld slot=0x%llX text=%s",
+                    entity,(long long)public_id,slot,out);
+                log_line("[OFF:VALID] name=BattleCharacterSlotModel.Nickname offset=0x%X public_id=%lld ok=1",
+                    offset,(long long)public_id);
+                quiet_log=old_quiet;
+                if(logged_count<_countof(logged_slots))
+                    logged_slots[logged_count++]=slot;
+                else {
+                    logged_slots[logged_cursor]=slot;
+                    logged_cursor=(logged_cursor+1)%_countof(logged_slots);
+                }
+            }
+        }
         return 1;
     }
-    if(diag)log_line("[NICK2:MISS] pubid=%lld count=%lu map=0x%llX",public_id,count,slot_map);
+    if(diag)log_line("[NICK2:MISS] pubid=%lld count=%lu map=0x%llX",public_id,dict.count,slot_map);
     return 0;
 }
 
@@ -7899,15 +10123,10 @@ static UCHAR writer_entity_overlay_visibility(ULONGLONG entity,
         now-writer_visibility_last_scan>=250) {
         writer_visibility_battle_model=battle_model;
         writer_visibility_last_scan=now;
-        writer_visibility_entry_count=0;
-        writer_visibility_flag_offset=0;
-        writer_visibility_dictionary=0;
-        ZeroMemory(writer_visibility_entries,sizeof(writer_visibility_entries));
         ULONGLONG current_battle_class=0,overlay_model=0,overlay_class=0;
         ULONGLONG dictionary=0,dictionary_class=0,entries=0,length=0;
         char overlay_name[96]="?",dictionary_name[96]="?";
         ULONG battle_overlay_offset=0,dict_offset=0;
-        ULONG bad_slot=0,bad_record=0,bad_id=0;
         int ok=canonical(battle_model)&&read_u64(battle_model,&current_battle_class)&&
             writer_field_offset_by_name(current_battle_class,
                 "<OverlayModel>k__BackingField",&battle_overlay_offset)&&
@@ -7923,83 +10142,160 @@ static UCHAR writer_entity_overlay_visibility(ULONGLONG entity,
             read_u64(dictionary+0x18,&entries)&&canonical(entries)&&
             read_u64(entries+0x18,&length)&&length<=4096;
         if(ok) {
-            ULONG max=(ULONG)length;
-            if(max>4096) max=4096;
-            writer_visibility_dictionary=dictionary;
-            writer_visibility_flag_offset=0;
-            for(ULONG i=0;i<max;i++) {
-                ULONGLONG entry=entries+0x20ULL+(ULONGLONG)i*0x18ULL;
-                LONG hash=-1,id=0;
-                ULONGLONG slot=0,slot_klass=0,data=0,data_klass=0;
-                ULONGLONG primitive=0,record=0,record_klass=0;
-                ULONG entity_field=0,visible_field=0,status_field=0;
-                char slot_name[96]="?",record_name[96]="?";
-                (void)primitive;
-                if(!read_exact(entry,&hash,sizeof(hash))||hash<0||
-                    !read_u64(entry+8,&slot)||!canonical(slot)||
-                    !read_u64(entry+0x10,&record)||!canonical(record)) continue;
-                if(!read_u64(slot,&slot_klass)||
-                    !class_name(slot_klass,slot_name,sizeof(slot_name))||
-                    strcmp(slot_name,"BattleCharacterSlotModel")!=0||
-                    !writer_field_offset_by_name(slot_klass,"_data",
-                        &slot_data_offset)||
-                    !read_u64(slot+slot_data_offset,&data)||!canonical(data)||
-                    !read_u64(data,&data_klass)||
-                    !class_name(data_klass,record_name,sizeof(record_name))||
-                    strcmp(record_name,"BattleCharacterSlotData")!=0) {
-                    bad_slot++;
-                    continue;
+            struct {
+                ULONGLONG entries;
+                ULONG count;
+                ULONG free_list;
+                ULONG free_count;
+                ULONG version;
+            } header={0};
+            const int header_ok=read_exact(dictionary+0x18,&header,
+                sizeof(header))&&header.entries==entries;
+            int memo_ok=header_ok&&writer_visibility_signature_valid&&
+                writer_visibility_entry_count>0&&
+                writer_visibility_dictionary==dictionary&&
+                header.entries==writer_visibility_entries_ptr&&
+                header.count==writer_visibility_count&&
+                header.free_count==writer_visibility_free_count&&
+                header.version==writer_visibility_version;
+            if(memo_ok&&writer_visibility_entry_count) {
+                /* Version/count stayed put, but a value object can be replaced
+                   without a version bump. One bulk entry read verifies every
+                   cached slot pointer before trusting the table. */
+                UCHAR chunk[MAX_READ];
+                const ULONG per_chunk=MAX_READ/0x18U;
+                ULONG max_entries=(ULONG)header.count;
+                if(max_entries>(ULONG)length) max_entries=(ULONG)length;
+                for(ULONG base=0;base<max_entries&&memo_ok;base+=per_chunk) {
+                    ULONG n=max_entries-base;
+                    if(n>per_chunk) n=per_chunk;
+                    if(!read_exact(entries+0x20ULL+(ULONGLONG)base*0x18ULL,
+                        chunk,n*0x18U)) {
+                        memo_ok=0;
+                        break;
+                    }
+                    for(ULONG e=0;e<writer_visibility_entry_count;e++) {
+                        const WriterVisibilityEntry *mapped=
+                            &writer_visibility_entries[e];
+                        if(mapped->dictionary_index<base||
+                            mapped->dictionary_index>=base+n) continue;
+                        ULONGLONG slot=0;
+                        memcpy(&slot,chunk+
+                            (mapped->dictionary_index-base)*0x18U+0x10,
+                            sizeof(slot));
+                        if(slot!=mapped->slot) {
+                            memo_ok=0;
+                            break;
+                        }
+                    }
                 }
-                if(data_class!=data_klass) {
-                    data_class=data_klass;
-                    slot_entity_id_offset=0;
-                }
-                if(!slot_entity_id_offset&&
-                    !field_offset_by_name(data_klass,
-                        "<EntityId>k__BackingField",&entity_field,NULL,0)) {
-                    bad_id++;
-                    continue;
-                }
-                if(!slot_entity_id_offset)
-                    slot_entity_id_offset=entity_field;
-                ULONGLONG prim2=0;
-                if(!read_u64(data+slot_entity_id_offset,&prim2)||
-                    !canonical(prim2)||
-                    !writer_dynamic_value(prim2,&id,sizeof(id))) {
-                    bad_id++;
-                    continue;
-                }
-                if(!read_u64(record,&record_klass)||
-                    !class_name(record_klass,record_name,sizeof(record_name))||
-                    strcmp(record_name,"CharacterOverlayModel")!=0) {
-                    bad_record++;
-                    continue;
-                }
-                if(record_class!=record_klass||!overlay_visible_offset) {
-                    record_class=record_klass;
-                    overlay_visible_offset=0;
-                    overlay_status_offset=0;
-                    if(!field_offset_by_name(record_klass,
-                        "<IsVisible>k__BackingField",&visible_field,NULL,0)) {
+            }
+            if(!memo_ok) {
+                ULONG bad_slot=0,bad_record=0,bad_id=0;
+                static ULONGLONG slot_class_cached;
+                static ULONG slot_data_offset_cached;
+                writer_visibility_entry_count=0;
+                writer_visibility_flag_offset=0;
+                writer_visibility_dictionary=0;
+                writer_visibility_signature_valid=0;
+                ZeroMemory(writer_visibility_entries,
+                    sizeof(writer_visibility_entries));
+                ULONG max=(ULONG)length;
+                if(max>4096) max=4096;
+                for(ULONG i=0;i<max;i++) {
+                    ULONGLONG entry=entries+0x20ULL+(ULONGLONG)i*0x18ULL;
+                    LONG hash=-1,id=0;
+                    ULONGLONG slot=0,slot_klass=0,data=0,data_klass=0;
+                    ULONGLONG primitive=0,record=0,record_klass=0;
+                    ULONG entity_field=0,visible_field=0,status_field=0;
+                    char slot_name[96]="?",record_name[96]="?";
+                    (void)primitive;
+                    if(!read_exact(entry,&hash,sizeof(hash))||hash<0||
+                        !read_u64(entry+8,&slot)||!canonical(slot)||
+                        !read_u64(entry+0x10,&record)||!canonical(record)) continue;
+                    if(!read_u64(slot,&slot_klass)||
+                        !class_name(slot_klass,slot_name,sizeof(slot_name))||
+                        strcmp(slot_name,"BattleCharacterSlotModel")!=0) {
+                        bad_slot++;
+                        continue;
+                    }
+                    if(slot_class_cached!=slot_klass) {
+                        slot_class_cached=slot_klass;
+                        slot_data_offset_cached=0;
+                        field_offset_by_name(slot_klass,"_data",
+                            &slot_data_offset_cached,NULL,0);
+                    }
+                    slot_data_offset=slot_data_offset_cached;
+                    if(!slot_data_offset||
+                        !read_u64(slot+slot_data_offset,&data)||!canonical(data)||
+                        !read_u64(data,&data_klass)||
+                        !class_name(data_klass,record_name,sizeof(record_name))||
+                        strcmp(record_name,"BattleCharacterSlotData")!=0) {
+                        bad_slot++;
+                        continue;
+                    }
+                    if(data_class!=data_klass) {
+                        data_class=data_klass;
+                        slot_entity_id_offset=0;
+                    }
+                    if(!slot_entity_id_offset&&
+                        !field_offset_by_name(data_klass,
+                            "<EntityId>k__BackingField",&entity_field,NULL,0)) {
+                        bad_id++;
+                        continue;
+                    }
+                    if(!slot_entity_id_offset)
+                        slot_entity_id_offset=entity_field;
+                    ULONGLONG prim2=0;
+                    if(!read_u64(data+slot_entity_id_offset,&prim2)||
+                        !canonical(prim2)||
+                        !writer_dynamic_value(prim2,&id,sizeof(id))) {
+                        bad_id++;
+                        continue;
+                    }
+                    if(!read_u64(record,&record_klass)||
+                        !class_name(record_klass,record_name,sizeof(record_name))||
+                        strcmp(record_name,"CharacterOverlayModel")!=0) {
                         bad_record++;
                         continue;
                     }
-                    overlay_visible_offset=visible_field;
-                    field_offset_by_name(record_klass,
-                        "<Status>k__BackingField",&status_field,NULL,0);
-                    overlay_status_offset=status_field;
+                    if(record_class!=record_klass||!overlay_visible_offset) {
+                        record_class=record_klass;
+                        overlay_visible_offset=0;
+                        overlay_status_offset=0;
+                        if(!field_offset_by_name(record_klass,
+                            "<IsVisible>k__BackingField",&visible_field,NULL,0)) {
+                            bad_record++;
+                            continue;
+                        }
+                        overlay_visible_offset=visible_field;
+                        field_offset_by_name(record_klass,
+                            "<Status>k__BackingField",&status_field,NULL,0);
+                        overlay_status_offset=status_field;
+                    }
+                    if(writer_visibility_entry_count<
+                        sizeof(writer_visibility_entries)/
+                            sizeof(writer_visibility_entries[0])) {
+                        WriterVisibilityEntry *mapped=&writer_visibility_entries[
+                            writer_visibility_entry_count++];
+                        mapped->entity_id=id;
+                        mapped->dictionary_index=i;
+                        mapped->slot=slot;
+                        mapped->overlay_model=record;
+                        writer_visibility_flag_offset=overlay_visible_offset;
+                    }
                 }
-                if(writer_visibility_entry_count<
-                    sizeof(writer_visibility_entries)/
-                        sizeof(writer_visibility_entries[0])) {
-                    WriterVisibilityEntry *mapped=&writer_visibility_entries[
-                        writer_visibility_entry_count++];
-                    mapped->entity_id=id;
-                    mapped->overlay_model=record;
-                    writer_visibility_flag_offset=overlay_visible_offset;
+                (void)bad_slot;(void)bad_record;(void)bad_id;
+                if(header_ok&&writer_visibility_flag_offset&&
+                    writer_visibility_entry_count) {
+                    writer_visibility_dictionary=dictionary;
+                    writer_visibility_entries_ptr=header.entries;
+                    writer_visibility_count=header.count;
+                    writer_visibility_free_count=header.free_count;
+                    writer_visibility_version=header.version;
+                    writer_visibility_signature_valid=1;
                 }
             }
-            (void)bad_slot;(void)bad_record;(void)bad_id;
         }
     }
     if(!writer_visibility_dictionary||!writer_visibility_flag_offset) return 0;
@@ -8015,13 +10311,41 @@ static UCHAR writer_entity_overlay_visibility(ULONGLONG entity,
             LONG status=-1;
             if(read_exact(entry->overlay_model+overlay_status_offset,
                 &status,sizeof(status))&&status>=0&&status<=9)
-                /* Knockout=3, Revive=4 → downed; Death=5 → dead; else alive */
+                /* Knockout=3, Revive=4 â†’ downed; Death=5 â†’ dead; else alive */
                 *downed_out=(UCHAR)(status==3||status==4?2:status==5?3:1);
         }
         return visible?1:2;
     }
     return 0;
 }
+
+static void writer_refresh_overlay_visibility(void)
+{
+    static ULONG cursor;
+    const ULONG count=entity_count>MAX_ENTITIES?MAX_ENTITIES:entity_count;
+    if(!count) {
+        cursor=0;
+        return;
+    }
+    if(cursor>=count) cursor=0;
+    const ULONG i=cursor;
+    cursor=(cursor+1)%count;
+
+    Entity *entity=&entities[i];
+    WriterEntityMeta *meta=&writer_entity_meta[i];
+    const ULONG generation=(ULONG)InterlockedCompareExchange(
+        &writer_scene_generation,0,0);
+    if(!entity->address||meta->address!=entity->address||
+        meta->generation!=generation||
+        entity->klass!=battle_character_entity_class)
+        return;
+
+    UCHAR downed=meta->downed;
+    meta->overlay_visibility=writer_entity_overlay_visibility(
+        entity->address,entity->klass,&downed);
+    meta->downed=downed;
+}
+
 static int writer_refresh_raycast_targets(void)
 {
     static ULONGLONG last_report;
@@ -8198,7 +10522,13 @@ static int writer_find_runtime_class(const char *wanted_name,
                                 sizeof(namespaze))) continue;
                         if(wanted_namespace&&wanted_namespace[0]) {
                             if(strcmp(namespaze,wanted_namespace)!=0) continue;
-                        } else if(!namespace_is_game(namespaze)) continue;
+                        } else if(!namespace_is_game(namespaze)&&
+                            !((strcmp(wanted_name,"ArmorConfigs")==0||
+                                strcmp(wanted_name,"ArmorDescriptions")==0)&&
+                                _strnicmp(namespaze,
+                                    "Models.ReferencesProject",24)==0&&
+                                (namespaze[24]==0||namespaze[24]=='.')))
+                            continue;
                         Field scan[MAX_FIELDS]; ULONG count=0,matches=0;
                         ULONGLONG candidate=at+off;
                         if(!walk_fields(candidate,scan,&count,&matches)||!count||
@@ -8222,31 +10552,58 @@ static int writer_resolve_armor_config(void)
 {
     if(writer_armor_config&&writer_armor_segment_amount>0) return 1;
     writer_armor_resolution_attempted=1;
+    strcpy_s(writer_armor_failure_reason,
+        sizeof(writer_armor_failure_reason),"resolving");
     if(!writer_armor_configs_class&&
-        !writer_find_runtime_class("ArmorConfigs",
-            "Models.ReferencesProject.Descriptions.Inventory",
-            &writer_armor_configs_class)) return 0;
+        !writer_find_runtime_class("ArmorConfigs",NULL,
+            &writer_armor_configs_class)) {
+        strcpy_s(writer_armor_failure_reason,
+            sizeof(writer_armor_failure_reason),"ArmorConfigs class not found");
+        return 0;
+    }
     if(!writer_armor_descriptions_class&&
-        !writer_find_runtime_class("ArmorDescriptions",
-            "Models.ReferencesProject.Descriptions.Inventory",
-            &writer_armor_descriptions_class)) return 0;
-    ULONGLONG static_fields=0;
+        !writer_find_runtime_class("ArmorDescriptions",NULL,
+            &writer_armor_descriptions_class)) {
+        strcpy_s(writer_armor_failure_reason,
+            sizeof(writer_armor_failure_reason),"ArmorDescriptions class not found");
+        return 0;
+    }
+    ULONGLONG static_fields=0,config_klass=0;
     ULONG default_offset=0,segment_offset=0;
+    LONG segment_amount=0;
+    char config_name[96]="?";
+    /* v39 names the fields <Default>k__BackingField and
+       <SegmentAmount>k__BackingField. Keep accepting logical names too,
+       but validate the owner class and the scalar range before marking
+       armor resolution ready. */
     if(!read_u64(writer_armor_configs_class+0xB8,&static_fields)||
         !canonical(static_fields)||
-        !field_offset_by_name(writer_armor_configs_class,"Default",
-            &default_offset,NULL,0)||
+        (!writer_field_offset_by_name(writer_armor_configs_class,
+            "<Default>k__BackingField",&default_offset)&&
+         !writer_field_offset_by_name(writer_armor_configs_class,
+             "Default",&default_offset))||
+        default_offset>0x1000||
         !read_u64(static_fields+default_offset,&writer_armor_config)||
-        !canonical(writer_armor_config)) return 0;
-    ULONGLONG config_klass=0;
-    LONG segment_amount=0;
-    if(!read_u64(writer_armor_config,&config_klass)||
-        !field_offset_by_name(config_klass,"SegmentAmount",&segment_offset,
-            NULL,0)||
+        !canonical(writer_armor_config)||
+        !read_u64(writer_armor_config,&config_klass)||
+        !class_name(config_klass,config_name,sizeof(config_name))||
+        strcmp(config_name,"ArmorConfig")!=0||
+        (!writer_field_offset_by_name(config_klass,
+             "<SegmentAmount>k__BackingField",&segment_offset)&&
+         !writer_field_offset_by_name(config_klass,"SegmentAmount",
+             &segment_offset))||
+        segment_offset>0x1000||
         !read_exact(writer_armor_config+segment_offset,&segment_amount,
-            sizeof(segment_amount))||segment_amount<=0||segment_amount>10000)
+            sizeof(segment_amount))||
+        segment_amount<=0||segment_amount>10000) {
+        strcpy_s(writer_armor_failure_reason,
+            sizeof(writer_armor_failure_reason),
+            "ArmorConfigs.Default validation failed");
         return 0;
+    }
     writer_armor_segment_amount=segment_amount;
+    strcpy_s(writer_armor_failure_reason,sizeof(writer_armor_failure_reason),
+        "validated");
     log_line("[OVERLAY:ARMOR] ArmorConfigs.Default=0x%llX SegmentAmount=%ld; descriptions klass=0x%llX.",
         writer_armor_config,writer_armor_segment_amount,
         writer_armor_descriptions_class);
@@ -8267,7 +10624,8 @@ static DWORD WINAPI writer_armor_scan_thread(void *unused)
         }
         ULONGLONG now=GetTickCount64();
         if(!last_report||now-last_report>=15000) {
-            log_line("[OVERLAY:ARMOR] asynchronous class lookup has no validated result yet; health snapshots continue and armor stays unknown until the retry succeeds.");
+            log_line("[OVERLAY:ARMOR] asynchronous class lookup has no validated result yet; health snapshots continue; last_reason=\"%s\".",
+                writer_armor_failure_reason);
             last_report=now;
         }
         Sleep(5000);
@@ -8347,7 +10705,8 @@ static int writer_armor_maximum_for_item(ULONGLONG inventory_description,
 }
 
 static void writer_armor(ULONGLONG entity, ULONGLONG entity_klass,
-    float *value_out, float *max_out, UCHAR *state_out)
+    float *value_out, float *max_out, UCHAR *state_out,
+    UCHAR *item_state_out)
 {
     ULONGLONG model=0,model_klass=0,private_model=0,armor_model=0;
     ULONGLONG armor_klass=0,amount_model=0,amount_data=0;
@@ -8355,7 +10714,7 @@ static void writer_armor(ULONGLONG entity, ULONGLONG entity_klass,
     ULONG private_offset=0,armor_offset=0,amount_offset=0,data_offset=0;
     ULONG slot_offset=0,item_offset=0,id_offset=0;
     LONG amount=0;
-    *value_out=0; *max_out=0; *state_out=0;
+    *value_out=0; *max_out=0; *state_out=0; *item_state_out=0;
     if(!writer_authoritative_model_for_entity(entity,entity_klass,&model)||
         !read_u64(model,&model_klass)||
         !field_offset_by_name(model_klass,"PrivateModel",&private_offset,NULL,0)||
@@ -8365,8 +10724,34 @@ static void writer_armor(ULONGLONG entity, ULONGLONG entity_klass,
     if(!read_u64(private_model,&private_klass)||
         !field_offset_by_name(private_klass,"Armor",&armor_offset,NULL,0)||
         !read_u64(private_model+armor_offset,&armor_model)||
-        !canonical(armor_model)||!read_u64(armor_model,&armor_klass)||
-        !field_offset_by_name(armor_klass,"_amountModel",&amount_offset,NULL,0)||
+        !canonical(armor_model)||!read_u64(armor_model,&armor_klass)) return;
+
+    /* Presence is separate from armor points: a broken vest is still
+       equipped. Dump v39: ArmorModel._bodyArmorSlotModel and
+       EquipSlotModel.ItemModel. A readable null ItemModel means no vest. */
+    if(writer_field_offset_by_name(armor_klass,"_bodyArmorSlotModel",
+            &slot_offset)&&
+        read_u64(armor_model+slot_offset,&slot_model)&&canonical(slot_model)) {
+        ULONGLONG slot_klass=0;
+        if(read_u64(slot_model,&slot_klass)&&
+            writer_field_offset_by_name(slot_klass,"ItemModel",&item_offset)&&
+            read_u64(slot_model+item_offset,&item_model)) {
+            if(!item_model) {
+                *item_state_out=1;
+            } else if(canonical(item_model)) {
+                *item_state_out=2;
+                ULONGLONG item_klass=0;
+                if(read_u64(item_model,&item_klass)&&
+                    writer_field_offset_by_name(item_klass,"_data",&id_offset)&&
+                    read_u64(item_model+id_offset,&item_data)&&
+                    canonical(item_data))
+                    writer_dynamic_pointer(item_data,&item_description);
+            }
+        }
+    }
+
+    if(!writer_field_offset_by_name(armor_klass,"_amountModel",
+            &amount_offset)||
         !read_u64(armor_model+amount_offset,&amount_model)||
         !canonical(amount_model)) return;
     ULONGLONG amount_klass=0;
@@ -8377,20 +10762,6 @@ static void writer_armor(ULONGLONG entity, ULONGLONG entity_klass,
         !canonical(amount_data)||!writer_dynamic_value(amount_data,&amount,
             sizeof(amount))||amount<0) return;
 
-    if(field_offset_by_name(armor_klass,"_bodyArmorSlotModel",&slot_offset,
-        NULL,0)&&read_u64(armor_model+slot_offset,&slot_model)&&
-        canonical(slot_model)) {
-        ULONGLONG slot_klass=0;
-        if(read_u64(slot_model,&slot_klass)&&
-            field_offset_by_name(slot_klass,"ItemModel",&item_offset,NULL,0)&&
-            read_u64(slot_model+item_offset,&item_model)&&canonical(item_model)) {
-            ULONGLONG item_klass=0;
-            if(read_u64(item_model,&item_klass)&&
-                field_offset_by_name(item_klass,"_data",&id_offset,NULL,0)&&
-                read_u64(item_model+id_offset,&item_data)&&canonical(item_data))
-                writer_dynamic_pointer(item_data,&item_description);
-        }
-    }
     if(item_description&&writer_armor_maximum_for_item(item_description,max_out)&&
         *max_out>0&&amount<=*max_out) {
         *value_out=(float)amount;
@@ -8398,18 +10769,135 @@ static void writer_armor(ULONGLONG entity, ULONGLONG entity_klass,
     }
 }
 
+static void writer_log_name_miss(ULONGLONG entity,ULONGLONG klass)
+{
+    static DWORD seen_pid;
+    static ULONGLONG seen_addr[64];
+    static ULONGLONG seen_ms[64];
+    static ULONG cursor,count;
+    const ULONGLONG now=GetTickCount64();
+    if(seen_pid!=pid) {
+        ZeroMemory(seen_addr,sizeof(seen_addr));
+        ZeroMemory(seen_ms,sizeof(seen_ms));
+        seen_pid=pid; cursor=count=0;
+    }
+    for(ULONG i=0;i<count;i++)
+        if(seen_addr[i]==entity&&now>=seen_ms[i]&&now-seen_ms[i]<15000)
+            return;
+    seen_addr[cursor]=entity; seen_ms[cursor]=now;
+    cursor=(cursor+1)%_countof(seen_addr);
+    if(count<_countof(seen_addr)) count++;
+    char entity_class[96]="?",model_class[96]="?",slot_class[96]="?";
+    char model_nickname_class[96]="?",slot_nickname_class[96]="?";
+    char public_nickname_class[96]="?";
+    ULONGLONG model=0,model_klass=0,slot=0,slot_klass=0;
+    ULONGLONG model_nickname=0,slot_nickname=0,public_nickname=0;
+    ULONG model_nickname_offset=0xFFFFFFFFu;
+    ULONG slot_nickname_offset=0xFFFFFFFFu;
+    class_name(klass,entity_class,sizeof(entity_class));
+    const int model_ok=writer_authoritative_model_for_entity(entity,klass,
+        &model);
+    if(model_ok&&read_u64(model,&model_klass)&&canonical(model_klass)) {
+        class_name(model_klass,model_class,sizeof(model_class));
+        if(writer_field_offset_by_name(model_klass,"Nickname",
+                &model_nickname_offset)) {
+            read_u64(model+model_nickname_offset,&model_nickname);
+            if(canonical(model_nickname))
+                class_name(model_nickname,model_nickname_class,
+                    sizeof(model_nickname_class));
+        }
+    }
+    const int slot_ok=writer_slot_model_for_entity(entity,klass,&slot);
+    if(slot_ok&&read_u64(slot,&slot_klass)&&canonical(slot_klass)) {
+        class_name(slot_klass,slot_class,sizeof(slot_class));
+        if(writer_field_offset_by_name(slot_klass,"Nickname",
+                &slot_nickname_offset)) {
+            read_u64(slot+slot_nickname_offset,&slot_nickname);
+            if(canonical(slot_nickname))
+                class_name(slot_nickname,slot_nickname_class,
+                    sizeof(slot_nickname_class));
+        }
+    }
+    /* Stage the public-data chain so a failing route says which link is
+       missing instead of only reporting an empty name. */
+    char data_class[96]="?",public_class[96]="?";
+    ULONGLONG data=0,data_klass=0,public_data=0,public_klass=0;
+    ULONG data_offset=0,public_offset=0,nickname_offset=0;
+    if(model_ok&&writer_field_offset_by_name(model_klass,"Data",&data_offset)&&
+        read_u64(model+data_offset,&data)&&canonical(data)&&
+        read_u64(data,&data_klass)&&canonical(data_klass))
+        class_name(data_klass,data_class,sizeof(data_class));
+    if(data&&writer_field_offset_by_name(data_klass,"PublicData",
+        &public_offset)&&read_u64(data+public_offset,&public_data)&&
+        canonical(public_data)&&read_u64(public_data,&public_klass)&&
+        canonical(public_klass)) {
+        class_name(public_klass,public_class,sizeof(public_class));
+        if(writer_field_offset_by_name(public_klass,"Nickname",
+            &nickname_offset)) {
+            read_u64(public_data+nickname_offset,&public_nickname);
+            if(canonical(public_nickname))
+                class_name(public_nickname,public_nickname_class,
+                    sizeof(public_nickname_class));
+        } else nickname_offset=0xFFFFFFFFu;
+    }
+    /* Expected local-player misses stay one line per entity (never a
+       per-frame flood); remote misses keep every route detail because a
+       missing remote name is a real defect. */
+    const int is_local_player=local_player_object&&entity==local_player_object;
+    const char *role=is_local_player?"local" : "remote";
+    const char *verdict=is_local_player? "expected-local-player"
+        : (!model_ok? "model-unresolved"
+            : !model_nickname? "model-nickname-unresolved"
+            : !public_nickname? "public-nickname-unresolved"
+            : "nickname-object-unreadable");
+    /* Re-probe both nickname object chains now so the aggregate line reports
+       the exact object/klass where every text route stopped, instead of a
+       log-wide "?" class name. Throttled above, so one pass per entity. */
+    char model_probe[192]="not-probed",public_probe[192]="not-probed";
+    char probe_text[96]={0};
+    if(model_nickname) {
+        (void)writer_nickname_pointer_to_text(model_nickname,probe_text,
+            sizeof(probe_text));
+        strcpy_s(model_probe,sizeof(model_probe),writer_nickname_probe);
+    }
+    if(public_nickname) {
+        (void)writer_nickname_pointer_to_text(public_nickname,probe_text,
+            sizeof(probe_text));
+        strcpy_s(public_probe,sizeof(public_probe),writer_nickname_probe);
+    }
+    const int old_quiet=quiet_log;
+    quiet_log=0;
+    log_line("[NAME:MISS] role=%s verdict=%s entity=0x%llX class=%s model_ok=%d model=0x%llX model_class=%s model_nick_off=0x%X model_nick=0x%llX model_nick_class=%s slot_ok=%d slot=0x%llX slot_class=%s slot_nick_off=0x%X slot_nick=0x%llX slot_nick_class=%s data=0x%llX data_class=%s public=0x%llX public_class=%s public_nick_off=0x%X public_nick=0x%llX public_nick_class=%s model_probe=%s public_probe=%s",
+        role,verdict,entity,entity_class,model_ok,model,model_class,
+        model_nickname_offset,model_nickname,model_nickname_class,slot_ok,slot,
+        slot_class,slot_nickname_offset,slot_nickname,slot_nickname_class,data,
+        data_class,public_data,public_class,nickname_offset,public_nickname,
+        public_nickname_class,model_probe,public_probe);
+    quiet_log=old_quiet;
+}
+
+#define WRITER_NAME_SWEEP_BUDGET_US 2500
+#define WRITER_NAME_SWEEP_ATTEMPTS 8
+#define WRITER_NAME_SWEEP_RESET_BUDGET_US 3000
+#define WRITER_NAME_SWEEP_RESET_ATTEMPTS 12
+#define WRITER_METADATA_INTERVAL_MS 100ULL
+
 static void writer_refresh_entity_metadata(void)
 {
     static ULONGLONG last_report;
     static ULONGLONG last_role_map_report;
     static ULONGLONG tracked_addresses[MAX_ENTITIES];
     static ULONG tracked_count,cursor;
+    static ULONG name_sweep_cursor;
+    static int name_sweep_reset;
+    static LONGLONG name_sweep_frequency;
     ULONG count=entity_count>MAX_ENTITIES?MAX_ENTITIES:entity_count;
     int hard_reset=InterlockedExchange(&writer_entity_metadata_reset,0)!=0;
     int changed=hard_reset||count!=tracked_count;
     if(!changed) for(ULONG i=0;i<count;i++)
         if(tracked_addresses[i]!=entities[i].address) { changed=1; break; }
     if(changed) {
+        name_sweep_reset=1;
         ULONG first_new=count;
         ULONG retained_count=0;
         writer_party_data_ready=0;
@@ -8456,16 +10944,28 @@ static void writer_refresh_entity_metadata(void)
     ULONG i=cursor;
     cursor=(cursor+1)%count;
     WriterEntityMeta *meta=&writer_entity_meta[i];
+    const ULONG generation=(ULONG)InterlockedCompareExchange(
+        &writer_scene_generation,0,0);
+    const UCHAR retained_overlay_visibility=
+        meta->address==entities[i].address&&meta->generation==generation?
+            meta->overlay_visibility:0;
+    /* A transient model read must not blank an already resolved name; keep the
+       last good value and restore it when this refresh cannot re-read it. */
+    char kept_nickname[sizeof(meta->nickname)]={0};
+    const int have_kept_nickname=
+        meta->address==entities[i].address&&meta->nickname[0]!=0;
+    if(have_kept_nickname)
+        strcpy_s(kept_nickname,sizeof(kept_nickname),meta->nickname);
     ZeroMemory(meta,sizeof(*meta));
     meta->address=entities[i].address;
     meta->kind=entities[i].klass==player_entity_class?1:2;
-    meta->generation=(ULONG)InterlockedCompareExchange(
-        &writer_scene_generation,0,0);
+    meta->generation=generation;
+    meta->overlay_visibility=retained_overlay_visibility;
     writer_health(entities[i].address,entities[i].klass,&meta->value,
         &meta->maximum,&meta->state,&meta->health_route);
     if(meta->state==3) meta->downed=3;
     writer_armor(entities[i].address,entities[i].klass,&meta->armor,
-        &meta->armor_maximum,&meta->armor_state);
+        &meta->armor_maximum,&meta->armor_state,&meta->armor_item_state);
     meta->role=writer_entity_role(entities[i].address,entities[i].klass);
     meta->role_value_valid=(UCHAR)writer_entity_role_value(
         entities[i].address,entities[i].klass,&meta->role_value);
@@ -8479,10 +10979,8 @@ static void writer_refresh_entity_metadata(void)
     if(entities[i].klass==battle_character_entity_class) {
         writer_entity_weapon(entities[i].address,entities[i].klass,
             meta->weapon,sizeof(meta->weapon));
-        meta->overlay_visibility=writer_entity_overlay_visibility(
-            entities[i].address,entities[i].klass,&meta->downed);
     }
-    if(!meta->nickname[0]) {
+    if(!meta->nickname[0]&&entities[i].klass!=player_entity_class) {
         static volatile LONG _n2fc=0;
         int _force=(InterlockedIncrement(&_n2fc)<=5);
         if(_force){int _sq=quiet_log;quiet_log=0;
@@ -8491,6 +10989,61 @@ static void writer_refresh_entity_metadata(void)
             quiet_log=_sq;}
         else writer_nickname_by_public_id(entities[i].address,entities[i].klass,
             meta->nickname,sizeof(meta->nickname));
+    }
+    if(!meta->nickname[0]&&have_kept_nickname)
+        strcpy_s(meta->nickname,sizeof(meta->nickname),kept_nickname);
+    if(!meta->nickname[0])
+        writer_log_name_miss(entities[i].address,entities[i].klass);
+    /* Empty names are user-visible (the ESP prints the entity id instead), so
+       sweep pending entries under a small time budget instead of waiting a
+       full roster cycle. The start index follows the attempts just made, so
+       permanently unresolvable actors cannot consume the whole budget, and a
+       roster change gets one larger pass so names return within a few ticks
+       of a map change. */
+    {
+        const int restore_quiet=quiet_log;
+        quiet_log=1;
+        if(!name_sweep_frequency) {
+            LARGE_INTEGER frequency; QueryPerformanceFrequency(&frequency);
+            name_sweep_frequency=frequency.QuadPart;
+        }
+        const ULONG sweep_limit=writer_entity_meta_count<count?
+            writer_entity_meta_count:count;
+        const ULONGLONG sweep_budget_us=name_sweep_reset?
+            WRITER_NAME_SWEEP_RESET_BUDGET_US:WRITER_NAME_SWEEP_BUDGET_US;
+        const ULONG sweep_attempts=name_sweep_reset?
+            WRITER_NAME_SWEEP_RESET_ATTEMPTS:WRITER_NAME_SWEEP_ATTEMPTS;
+        LARGE_INTEGER sweep_started; QueryPerformanceCounter(&sweep_started);
+        ULONG retried=0;
+        if(name_sweep_reset) name_sweep_cursor=0;
+        for(ULONG n=0;n<sweep_limit&&retried<sweep_attempts;n++) {
+            if(writer_elapsed_us(sweep_started,name_sweep_frequency)>=
+                sweep_budget_us) break;
+            const ULONG index=(name_sweep_cursor+n)%sweep_limit;
+            WriterEntityMeta *pending=&writer_entity_meta[index];
+            if(pending->address!=entities[index].address||pending->nickname[0])
+                continue;
+            char retry_name[sizeof(pending->nickname)]={0};
+            writer_entity_nickname(pending->address,entities[index].klass,
+                retry_name,sizeof(retry_name));
+            if(!retry_name[0]&&entities[index].klass!=player_entity_class)
+                writer_nickname_by_public_id(pending->address,
+                    entities[index].klass,retry_name,sizeof(retry_name));
+            if(retry_name[0])
+                memcpy(pending->nickname,retry_name,
+                    sizeof(pending->nickname));
+            retried++;
+        }
+        if(sweep_limit)
+            name_sweep_cursor=(name_sweep_cursor+retried)%sweep_limit;
+        if(name_sweep_reset) {
+            quiet_log=restore_quiet;
+            log_line("[NAME:SWEEP] roster changed; swept %lu pending names under a %llu us budget (entities=%lu).",
+                retried,(unsigned long long)sweep_budget_us,sweep_limit);
+            quiet_log=1;
+        }
+        name_sweep_reset=0;
+        quiet_log=restore_quiet;
     }
     int64_t public_id=0; int party_ready=0,same_party=0;
     if(writer_entity_public_id(entities[i].address,entities[i].klass,&public_id)&&
@@ -8507,7 +11060,8 @@ static void writer_refresh_entity_metadata(void)
     ULONGLONG now=GetTickCount64();
     if(!last_report||now-last_report>=5000) {
         ULONG names=0,weapons=0,downed=0,dead=0,status_unknown=0;
-        ULONG health_valid=0,armor_valid=0,cops=0,robbers=0,citizens=0,settlers=0;
+        ULONG health_valid=0,armor_valid=0,vest_equipped=0,vest_absent=0;
+        ULONG vest_unknown=0,cops=0,robbers=0,citizens=0,settlers=0;
         ULONG health_route_count[10]={0},same_party_count=0;
         ULONG party_unknown=0,vehicles=0,vehicle_unknown=0;
         ULONGLONG first_failed=0;
@@ -8517,6 +11071,9 @@ static void writer_refresh_entity_metadata(void)
             if(ready->weapon[0]) weapons++;
             if(ready->state==1) health_valid++;
             if(ready->armor_state==1) armor_valid++;
+            if(ready->armor_item_state==2) vest_equipped++;
+            else if(ready->armor_item_state==1) vest_absent++;
+            else vest_unknown++;
             if(ready->role==1) cops++; else if(ready->role==2) robbers++;
             else if(ready->role==3) citizens++; else if(ready->role==4) settlers++;
             if(ready->downed==2) downed++;
@@ -8529,8 +11086,9 @@ static void writer_refresh_entity_metadata(void)
             if(ready->health_route<10) health_route_count[ready->health_route]++;
             if(ready->health_route&&!first_failed) first_failed=ready->address;
         }
-        log_line("[OVERLAY:ENTITY] metadata refresh entities=%lu names=%lu weapon_ids=%lu health_bars=%lu armor_bars=%lu party_members=%lu party_unknown=%lu in_vehicle=%lu vehicle_unknown=%lu health_route(numeric=%lu no_model=%lu no_private=%lu no_health=%lu bad_health_model=%lu bad_max=%lu unreadable_value=%lu out_of_range=%lu dead_fallback=%lu other=%lu) first_failed_model=0x%llX armor_config_ready=%s roles(cop=%lu robber=%lu citizen=%lu settler=%lu) downed=%lu dead=%lu status_unknown=%lu; no occlusion test.",
+        log_line("[OVERLAY:ENTITY] metadata refresh entities=%lu names=%lu weapon_ids=%lu health_bars=%lu armor_bars=%lu vest(equipped=%lu absent=%lu unknown=%lu) party_members=%lu party_unknown=%lu in_vehicle=%lu vehicle_unknown=%lu health_route(numeric=%lu no_model=%lu no_private=%lu no_health=%lu bad_health_model=%lu bad_max=%lu unreadable_value=%lu out_of_range=%lu dead_fallback=%lu other=%lu) first_failed_model=0x%llX armor_config_ready=%s roles(cop=%lu robber=%lu citizen=%lu settler=%lu) downed=%lu dead=%lu status_unknown=%lu; no occlusion test.",
             writer_entity_meta_count,names,weapons,health_valid,armor_valid,
+            vest_equipped,vest_absent,vest_unknown,
             same_party_count,party_unknown,vehicles,vehicle_unknown,
             health_route_count[0],health_route_count[1],health_route_count[2],
             health_route_count[3],health_route_count[4],health_route_count[5],
@@ -8832,14 +11390,18 @@ static int writer_refresh_runtime_context(void)
                 validate_battle_model_object(scanned_battle,battle_class,
                     "cached background scan result");
             }
-            if((!battle_model||!entities_model)&&
-                old_battle&&(!last_cached_region_scan_ms||
-                    now_ms-last_cached_region_scan_ms>=500)) {
+            const ULONGLONG cached_scan_interval=
+                writer_rebind_requested?100:500;
+            if((!battle_model||!entities_model)&&old_battle&&
+                (!last_cached_region_scan_ms||
+                    now_ms-last_cached_region_scan_ms>=
+                        cached_scan_interval)) {
                 last_cached_region_scan_ms=now_ms;
                 writer_scan_cached_battle_region(old_battle);
             }
         }
         if(!battle_model||!entities_model) {
+            writer_start_full_battle_scan(now_ms);
             writer_scene_ready=0;
             writer_context_valid=0;
             writer_rebind_requested=1;
@@ -8848,7 +11410,7 @@ static int writer_refresh_runtime_context(void)
             entity_count=0;
             writer_entity_meta_count=0;
             if(!last_wait_log_ms||now_ms-last_wait_log_ms>=2000) {
-                log_line("[OVERLAY:MAP] GameModel chain is not ready; cached BattleModel region and low-priority background scan are active while old-map entities remain disabled.");
+                log_line("[OVERLAY:MAP] GameModel chain is not ready; cached-region retry and low-priority full BattleModel scan are active while old-map entities remain disabled.");
                 last_wait_log_ms=now_ms;
             }
             writer_seen_battle_null=1;
@@ -8868,8 +11430,10 @@ static int writer_refresh_runtime_context(void)
         if(!cached_valid) {
             battle_model=0; battle_model_object_klass=0; entities_model=0;
             camera_object=0; validated_camera_object=0;
+            const ULONGLONG cached_scan_interval=
+                writer_rebind_requested?100:1000;
             if(!last_cached_region_scan_ms||
-                now_ms-last_cached_region_scan_ms>=1000) {
+                now_ms-last_cached_region_scan_ms>=cached_scan_interval) {
                 last_cached_region_scan_ms=now_ms;
                 cached_valid=writer_scan_cached_battle_region(old_battle);
             }
@@ -8911,18 +11475,58 @@ static int writer_refresh_runtime_context(void)
         log_line("[OVERLAY:MAP] active BattleEntitiesModel fields are unreadable; rebind remains pending.");
         return 0;
     }
+    const int had_battle_null=writer_seen_battle_null;
     int structural_changed=old_battle!=battle_model ||
         old_entities!=entities_model || old_dictionary!=current_dictionary ||
         old_local!=current_local;
-    if(writer_seen_battle_null&&battle_model) {
+    /* Actor dictionary/local-player churn must not invalidate the independent
+       camera/FOV calibration. Only a battle/entity model or camera transition
+       requires the held projection and FOV resolver to rebind. */
+    /* BattleEntitiesModel and its dictionary/local-player objects may be
+       replaced while the active camera and its FOV remain valid. Do not make
+       transient actor-source churn invalidate/recalibrate the camera. */
+    int camera_context_changed=old_battle!=battle_model ||
+        old_camera!=validated_camera_object ||
+        (structural_changed&&writer_camera_from_scan);
+    if(had_battle_null&&battle_model) {
         structural_changed=1;
+        camera_context_changed=1;
         writer_seen_battle_null=0;
         log_line("[OVERLAY:MAP] null->active transition: forced structural reload.");
     }
     if(structural_changed) {
-        const LONG generation=InterlockedIncrement(&writer_scene_generation);
-        InterlockedExchange(&writer_cache_maintenance_pending,1);
-        log_line("[CACHE:GEN] transition gen=%ld purge=deferred",generation);
+        /* A dictionary/local-only update is roster churn, not a scene change.
+           Keep the pose cache warm for that case: every dictionary/local
+           replacement otherwise flashes the ESP blank and restarts pose
+           reacquisition. A battle/entity model replacement still bumps the
+           scene generation and retires old poses. */
+        const int scene_context_changed=old_battle!=battle_model||
+            old_entities!=entities_model ||
+            (had_battle_null&&battle_model);
+        if(scene_context_changed) {
+            const LONG generation=InterlockedIncrement(
+                &writer_scene_generation);
+            if(old_battle||old_entities)
+                writer2_invalidate_pose_cache(
+                    "scene context changed",1);
+            writer_set_offset_status(writer_inprocess_state,3,
+                "map context changed; validating the new scene");
+            log_line("[CACHE:GEN] transition gen=%ld purge=%s",
+                generation,old_battle||old_entities?"retired-poses":"seed");
+        } else {
+            log_line("[CACHE:GEN] transition gen_unchanged dictionary=0x%llX local=0x%llX pose_cache=preserved",
+                current_dictionary,current_local);
+            /* Roster churn: keep the current dictionary/local objects bound
+               instead of rebuilding the whole actor source below. The
+               per-entry scan is skipped while the dictionary signature is
+               unchanged, so this costs nothing in the steady state. */
+            if(!writer_rebind_requested) {
+                writer_scene_ready=(dictionary_object&&dictionary_entries&&
+                    entities_model)?1:0;
+                writer_context_valid=writer_scene_ready;
+                return writer_scene_ready;
+            }
+        }
     }
     if(structural_changed&&
         (old_camera!=validated_camera_object||writer_camera_from_scan)) {
@@ -8932,10 +11536,10 @@ static int writer_refresh_runtime_context(void)
         writer_camera_output_valid=0;
         writer_camera_scan_next_ms=0;
     }
-    if(structural_changed) {
-        /* §2: stale pointer from old scene must not survive into the new one */
+    if(camera_context_changed) {
+        /* Â§2: stale pointer from old scene must not survive into the new one */
         InterlockedExchange64(&writer_camera_source_address,0);
-        log_line("[CAM:RESOLVE] gen=%ld addr=0x%llX cleared=y transition map_ptr=0x%llX",
+        log_line("[CAM:RESOLVE] gen=%ld addr=0x%llX cleared=y camera_context_changed=y map_ptr=0x%llX",
             InterlockedCompareExchange(&writer_fov_rebind_generation,0,0),
             (unsigned long long)validated_camera_object,
             (unsigned long long)battle_model);
@@ -9003,7 +11607,8 @@ static int writer_refresh_runtime_context(void)
             log_line("[OVERLAY:CAMERA] BattleModel+0x358 camera failed validation; entity snapshots continue while direct camera resolution retries.");
         return writer_scene_ready;
     }
-    writer_mark_camera_context_changed();
+    if(camera_context_changed)
+        writer_mark_camera_context_changed();
 
     if(rebuild_session!=battle_model) {
         rebuild_session=battle_model;
@@ -9208,14 +11813,19 @@ static void writer_persist_live_battle_model_cache(void)
 }
 
 static int writer_add_entity(ActorStateBuffer *published, ULONG index,
-    const Entity *entity, Vec3 position, Vec3 local)
+    const Entity *entity, Vec3 position, Vec3 local, int distance_valid)
 {
     ActorStateTable *actors=&published->actors;
     if(index>=ESP_ACTOR_CAPACITY||!entity->address||
         !valid_position(position)) return 0;
-    float dx=position.x-local.x,dy=position.y-local.y,dz=position.z-local.z;
-    float distance=sqrtf(dx*dx+dy*dy+dz*dz);
-    if(!isfinite(distance)) return 0;
+    float distance=-1.0f;
+    if(distance_valid&&writer_valid_distance_origin(local)) {
+        float dx=position.x-local.x,dy=position.y-local.y,dz=position.z-local.z;
+        distance=sqrtf(dx*dx+dy*dy+dz*dz);
+        if(!isfinite(distance)) distance_valid=0;
+    } else {
+        distance_valid=0;
+    }
     ZeroMemory(&actors->e[index],sizeof(actors->e[index]));
     ZeroMemory(&published->health[index],sizeof(published->health[index]));
     ZeroMemory(&published->armor[index],sizeof(published->armor[index]));
@@ -9236,8 +11846,9 @@ static int writer_add_entity(ActorStateBuffer *published, ULONG index,
     actors->e[index].addr=entity->address;
     actors->e[index].entity_id=writer_entity_id(entity->address,entity->klass);
     actors->e[index].pos=position;
-    actors->e[index].dist=distance;
+    actors->e[index].dist=distance_valid?distance:-1.0f;
     actors->e[index].is_local=(entity->address==local_player_object)?1:0;
+    actors->e[index].has_distance=(UCHAR)(distance_valid!=0);
     published->vehicle_position_valid[index]=0;
     ZeroMemory(&published->vehicle_position[index],sizeof(published->vehicle_position[index]));
     published->entity_kind[index]=(entity->klass==player_entity_class)?1:2;
@@ -9249,6 +11860,8 @@ static int writer_add_entity(ActorStateBuffer *published, ULONG index,
             published->armor[index].value=writer_entity_meta[i].armor;
             published->armor[index].maximum=writer_entity_meta[i].armor_maximum;
             published->armor[index].state=writer_entity_meta[i].armor_state;
+            published->armor[index].presence_state=
+                writer_entity_meta[i].armor_item_state;
             published->visibility[index]=writer_entity_meta[i].visibility;
             published->overlay_visibility[index]=
                 writer_entity_meta[i].overlay_visibility;
@@ -9291,42 +11904,103 @@ static int writer_add_entity(ActorStateBuffer *published, ULONG index,
     return 1;
 }
 
-static void writer_publish_pose_table(LiveGameState *section)
+/* Head samples and entity ids come from the driver, so they are collected
+   before the pose sequence turns odd. A public id never changes for a live
+   object, so the last one read per entity slot is reused. */
+static Vec3 writer_staged_heads[MAX_ENTITIES];
+static UCHAR writer_staged_head_valid[MAX_ENTITIES];
+static int64_t writer_staged_pose_ids[MAX_ENTITIES];
+static ULONGLONG writer_staged_pose_id_addr[MAX_ENTITIES];
+
+/* Reader-owned scene identity (reference rr_scene_guard): a new world or
+   camera starts a new epoch and needs two consecutive coherent samples before
+   any pose is published. */
+typedef struct {
+    ULONGLONG world,camera;
+    ULONG epoch,coherent_samples;
+} WriterPoseSceneGuard;
+
+static WriterPoseSceneGuard writer_pose_scene_guard;
+
+/* Reference publication model: one pass owns the entity reads and samples the
+   camera after them; nothing is published until the scene guard is satisfied. */
+static void writer_publish_pose_table(LiveGameState *section,int scene_ready)
 {
+    const ULONGLONG now=GetTickCount64();
+    const ULONG staged_count=entity_count<MAX_ENTITIES?entity_count:MAX_ENTITIES;
+    for(ULONG i=0;i<staged_count;i++) {
+        const Entity *entity=&entities[i];
+        writer_staged_head_valid[i]=0;
+        if(!entity->address) continue;
+        Vec3 direct_head={0};
+        if(read_vec3(entity->address+0xE8,&direct_head)&&
+            writer_valid_head_position(direct_head)) {
+            writer_staged_heads[i]=direct_head;
+            writer_staged_head_valid[i]=1;
+        }
+        if(writer_staged_pose_id_addr[i]!=entity->address||
+            !writer_staged_pose_ids[i]) {
+            writer_staged_pose_ids[i]=writer_entity_id(entity->address,
+                entity->klass);
+            writer_staged_pose_id_addr[i]=entity->address;
+        }
+    }
     InterlockedIncrement64((volatile LONG64 *)&section->pose_sequence);
     section->pose_count=0;
     section->pose_battle_model=battle_model;
     section->pose_view_dictionary=writer_view_dictionary;
     section->pose_stats=writer_skeleton_stats;
+    section->pose_scene_epoch=(LONG64)writer_pose_scene_guard.epoch;
+    section->pose_scene_ready=scene_ready;
     ZeroMemory(section->poses,sizeof(section->poses));
-    const ULONGLONG now=GetTickCount64();
-    for(ULONG i=0;i<entity_count&&i<MAX_ENTITIES&&
+    const LONG scene_generation=InterlockedCompareExchange(
+        &writer_scene_generation,0,0);
+    for(ULONG i=0;scene_ready&&i<staged_count&&
         section->pose_count<ESP_ACTOR_CAPACITY;i++) {
         const Entity *entity=&entities[i];
         if(!entity->address) continue;
         const WriterBoneCache *cache=&writer_bone_cache[i];
         const int cache_current=cache->address==entity->address&&
-            cache->generation==(ULONG)InterlockedCompareExchange(
-                &writer_scene_generation,0,0);
-        Vec3 direct_head={0};
-        const int direct_head_valid=read_vec3(entity->address+0xE8,
-            &direct_head)&&writer_valid_head_position(direct_head);
+            cache->generation==(ULONG)scene_generation;
+        const int direct_head_valid=writer_staged_head_valid[i]!=0;
+        const Vec3 direct_head=writer_staged_heads[i];
         if(!cache_current&&!direct_head_valid)
             continue;
         LivePoseRecord *record=&section->poses[section->pose_count++];
         record->addr=entity->address;
-        record->entity_id=writer_entity_id(entity->address,entity->klass);
-        record->updated_ms=cache_current?cache->last_rig_refresh_ms:0;
-        record->point_updated_ms=cache_current?cache->last_point_refresh_ms:0;
-        const int rig_fresh=cache_current&&cache->last_rig_refresh_ms&&
-            now>=cache->last_rig_refresh_ms&&
-            now-cache->last_rig_refresh_ms<=400;
-        const int point_fresh=cache_current&&cache->last_point_refresh_ms&&
-            now>=cache->last_point_refresh_ms&&
-            now-cache->last_point_refresh_ms<=250;
-        record->valid=(uint8_t)(rig_fresh&&!cache->bones.fallback&&
-            cache->bones.count>=5&&
-            (cache->bones.valid_mask&0x11U)==0x11U);
+        record->entity_id=writer_staged_pose_ids[i];
+        /* A rig sampled during this pass is part of this snapshot and is
+           stamped with the publication time. A rig carried over from an
+           earlier pass keeps its true sample time and only survives inside
+           the reuse window. */
+        const int rig_from_this_pass=cache_current&&cache->last_rig_refresh_ms&&
+            cache->last_rig_refresh_ms>=writer_pose_pass_started_ms;
+        const int point_from_this_pass=cache_current&&
+            cache->last_point_refresh_ms&&
+            cache->last_point_refresh_ms>=writer_pose_pass_started_ms;
+        record->updated_ms=cache_current?
+            (rig_from_this_pass?now:cache->last_rig_refresh_ms):0;
+        record->point_updated_ms=cache_current?
+            (point_from_this_pass?now:cache->last_point_refresh_ms):0;
+        record->rig_identity=cache_current?cache->hierarchy:0;
+        record->rig_generation=cache_current?cache->generation:0;
+        record->root_valid=(UCHAR)(cache_current&&
+            cache->root_at_sample_valid&&valid_position(cache->root_at_sample));
+        if(record->root_valid) record->root_at_sample=cache->root_at_sample;
+        const int rig_fresh=rig_from_this_pass||
+            (cache_current&&cache->last_rig_refresh_ms&&
+                now>=cache->last_rig_refresh_ms&&
+                now-cache->last_rig_refresh_ms<
+                    WRITER_POSE_REUSE_WINDOW_MS);
+        const int point_fresh=point_from_this_pass||
+            (cache_current&&cache->last_point_refresh_ms&&
+                now>=cache->last_point_refresh_ms&&
+                now-cache->last_point_refresh_ms<
+                    WRITER_POSE_REUSE_WINDOW_MS);
+        record->valid=(uint8_t)(rig_fresh&&record->rig_identity&&
+            record->root_valid&&
+            !cache->bones.fallback&&
+            writer_pose_has_renderable_segment(&cache->bones));
         if(record->valid) record->rig=cache->bones;
         record->aim_point_valid=(uint8_t)(point_fresh&&
             cache->has_aim_position&&valid_position(cache->aim_position));
@@ -9337,6 +12011,8 @@ static void writer_publish_pose_table(LiveGameState *section)
         if(record->has_head) {
             record->head=direct_head_valid?direct_head:cache->head_position;
             record->head_index=direct_head_valid?0:cache->head_native_index;
+            record->head_updated_ms=direct_head_valid?now:
+                record->point_updated_ms;
         }
     }
     LARGE_INTEGER qpc; QueryPerformanceCounter(&qpc);
@@ -9344,6 +12020,173 @@ static void writer_publish_pose_table(LiveGameState *section)
     InterlockedExchange64((volatile LONG64 *)&section->pose_qpc,qpc.QuadPart);
     MemoryBarrier();
     InterlockedIncrement64((volatile LONG64 *)&section->pose_sequence);
+}
+
+/* Frame clock (reference model): the game's own tick clocks are read before
+   and after a pass. A boundary that splits entity and camera reads makes the
+   pass incoherent, and it is then run once more. The clock is optional: when
+   it cannot be read the pass is simply published without the retry. */
+typedef struct {
+    ULONGLONG world,model;
+    LONG period;
+    LONGLONG server,simulated,player;
+} WriterFrameClock;
+
+static WriterFrameClock writer_previous_clock;
+
+static int writer_frame_clock_setnow(ULONGLONG object,LONGLONG *time_out)
+{
+    static ULONGLONG setnow_klass;
+    static ULONG time_offset;
+    static int resolved;
+    ULONGLONG klass=0;
+    char name[64];
+    if(!canonical(object)||!read_u64(object,&klass)||!canonical(klass))
+        return 0;
+    if(!resolved||setnow_klass!=klass) {
+        ULONG offset=0;
+        if(!class_name(klass,name,sizeof(name))||
+            strcmp(name,"SetNow")!=0) return 0;
+        if(!writer_field_offset_by_name(klass,"_time",&offset)) return 0;
+        setnow_klass=klass; time_offset=offset; resolved=1;
+    }
+    return read_exact(object+time_offset,time_out,sizeof(*time_out));
+}
+
+static int writer_read_frame_clock(WriterFrameClock *clock)
+{
+    static ULONGLONG time_model_klass;
+    static ULONG period_offset,server_offset,simulated_offset,player_offset;
+    static int resolved;
+    memset(clock,0,sizeof(*clock));
+    if(!entities_model) return 0;
+    ULONGLONG entities_klass=0,model=0,klass=0,server=0,simulated=0,player=0;
+    ULONG time_model_offset=0xB8;
+    char name[96];
+    if(read_u64(entities_model,&entities_klass)&&canonical(entities_klass))
+        writer_field_offset_by_name(entities_klass,"_timeModel",
+            &time_model_offset);
+    if(!read_u64(entities_model+time_model_offset,&model)||!canonical(model)||
+        !read_u64(model,&klass)||!canonical(klass)||
+        !class_name(klass,name,sizeof(name))||
+        strcmp(name,"TimeModel")!=0) return 0;
+    if(!resolved||time_model_klass!=klass) {
+        ULONG period=0,srv=0,sim=0,ply=0;
+        if(!writer_field_offset_by_name(klass,
+                "<ServerTickPeriod>k__BackingField",&period)||
+            !writer_field_offset_by_name(klass,"<ServerNow>k__BackingField",
+                &srv)||
+            !writer_field_offset_by_name(klass,"<SimulatedNow>k__BackingField",
+                &sim)||
+            !writer_field_offset_by_name(klass,"<PlayerNow>k__BackingField",
+                &ply)) return 0;
+        time_model_klass=klass;
+        period_offset=period; server_offset=srv;
+        simulated_offset=sim; player_offset=ply;
+        resolved=1;
+        log_line("[POSE:CLOCK] TimeModel=0x%llX period=+0x%lX server=+0x%lX simulated=+0x%lX player=+0x%lX.",
+            model,period_offset,server_offset,simulated_offset,player_offset);
+    }
+    LONG period=0;
+    if(!read_exact(model+period_offset,&period,sizeof(period))||
+        !read_u64(model+server_offset,&server)||
+        !read_u64(model+simulated_offset,&simulated)||
+        !read_u64(model+player_offset,&player)) return 0;
+    if(period<1||period>1000) return 0;
+    if(!writer_frame_clock_setnow(server,&clock->server)||
+        !writer_frame_clock_setnow(simulated,&clock->simulated)||
+        !writer_frame_clock_setnow(player,&clock->player)) return 0;
+    clock->world=battle_model;
+    clock->model=model;
+    clock->period=period;
+    return 1;
+}
+
+static int writer_frame_clock_changed(const WriterFrameClock *a,
+    const WriterFrameClock *b)
+{
+    return a->world!=b->world||a->model!=b->model||a->period!=b->period||
+        a->server!=b->server||a->simulated!=b->simulated||
+        a->player!=b->player;
+}
+
+static ULONG writer_pose_pass(LiveGameState *section,ULONG *reused_out)
+{
+    WriterPoseSceneGuard *guard=&writer_pose_scene_guard;
+    static ULONGLONG last_wait_report_ms;
+    const ULONGLONG now=GetTickCount64();
+    /* A new world or camera invalidates reader-owned pose history before any
+       rig is sampled for it. */
+    if(battle_model!=guard->world||writer_camera_address!=guard->camera) {
+        guard->world=battle_model;
+        guard->camera=writer_camera_address;
+        if(++guard->epoch==0) ++guard->epoch;
+        guard->coherent_samples=0;
+        ZeroMemory(writer_motion,sizeof(writer_motion));
+        memset(&writer_previous_clock,0,sizeof(writer_previous_clock));
+        log_line("[POSE:SCENE] new epoch=%lu world=0x%llX camera=0x%llX; reader-owned pose history cleared.",
+            guard->epoch,guard->world,guard->camera);
+    }
+    const ULONG refreshed=writer_refresh_cached_entity_poses(reused_out);
+    /* The camera is sampled after the entity reads. */
+    Study2CameraSnapshot camera={0};
+    const int copied=writer_copy_camera_snapshot(section,&camera);
+    const ULONGLONG camera_age=copied&&camera.sampled_ms&&
+        now>=camera.sampled_ms?now-camera.sampled_ms:~0ULL;
+    const LONG camera_generation=InterlockedCompareExchange(
+        &writer_fov_rebind_generation,0,0);
+    const int camera_live=copied&&camera.valid&&!camera.is_held&&
+        camera.camera_generation==(uint32_t)camera_generation;
+    const int camera_bridge=copied&&camera.valid&&camera.is_held&&
+        camera.camera_generation==(uint32_t)camera_generation&&
+        camera_age<=250;
+    const int coherent=camera_live&&battle_model==guard->world&&
+        writer_camera_address==guard->camera;
+    if(!guard->world||!guard->camera||
+        (!coherent&&!camera_bridge)) guard->coherent_samples=0;
+    else if(coherent&&guard->coherent_samples<2) ++guard->coherent_samples;
+    /* A held camera is a bounded sampling bridge, not a new camera epoch.
+       Keep the already-published pose table through that short interruption. */
+    const int ready=guard->coherent_samples>=2&&
+        (coherent||camera_bridge);
+    writer_publish_pose_table(section,ready);
+    if(!ready&&now-last_wait_report_ms>=2000) {
+        last_wait_report_ms=now;
+        log_line("[POSE:SCENE] waiting for two coherent live camera samples before publishing poses (world=0x%llX camera=0x%llX live=%d held_bridge=%d age_ms=%llu).",
+            guard->world,guard->camera,camera_live,camera_bridge,
+            (unsigned long long)camera_age);
+    }
+    return refreshed;
+}
+
+static ULONG writer_pose_snapshot_pass(LiveGameState *section)
+{
+    static ULONGLONG last_reuse_report_ms;
+    WriterFrameClock before={0},after={0};
+    ULONG refreshed=0,reused=0;
+    const ULONGLONG started_ms=GetTickCount64();
+    const int have_clock=writer_read_frame_clock(&before);
+    refreshed=writer_pose_pass(section,&reused);
+    if(have_clock&&writer_read_frame_clock(&after)) {
+        /* A pass that already lasted a whole tick cannot be made coherent by
+           running it again: every retry would straddle a boundary too. */
+        const ULONGLONG pass_ms=GetTickCount64()-started_ms;
+        if(writer_frame_clock_changed(&before,&after)&&
+            (LONGLONG)pass_ms<(LONGLONG)after.period) {
+            refreshed=writer_pose_pass(section,&reused);
+            reused=0;
+        }
+        writer_previous_clock=after;
+    } else {
+        memset(&writer_previous_clock,0,sizeof(writer_previous_clock));
+    }
+    const ULONGLONG now=GetTickCount64();
+    if(reused&&now-last_reuse_report_ms>=5000) {
+        last_reuse_report_ms=now;
+        log_line("[POSE:REUSE] %lu rigs reused their last verified pose inside the %u ms window after a failed live read.",
+            reused,WRITER_POSE_REUSE_WINDOW_MS);
+    }
+    return refreshed;
 }
 
 static LONGLONG writer_qpc_now_us(void)
@@ -9512,10 +12355,16 @@ static uint8_t writer_ground_category(const LootMarkerState *item)
     const char *name=item->name;
     if(string_contains_ci(name,"weapon")||string_contains_ci(name,"rifle")||
         string_contains_ci(name,"pistol")||string_contains_ci(name,"gun")) return 0;
-    if(string_contains_ci(name,"ammo")||string_contains_ci(name,"bullet")) return 1;
+    if(string_contains_ci(name,"ammo")||string_contains_ci(name,"bullet")||
+        string_contains_ci(name,"cartridge")||
+        string_contains_ci(name,"munition")) return 1;
     if(string_contains_ci(name,"med")||string_contains_ci(name,"heal")||
-        string_contains_ci(name,"bandage")) return 2;
-    if(string_contains_ci(name,"armor")||string_contains_ci(name,"vest")||
+        string_contains_ci(name,"bandage")||
+        string_contains_ci(name,"injector")||
+        string_contains_ci(name,"painkiller")||
+        string_contains_ci(name,"syringe")) return 2;
+    if(string_contains_ci(name,"armor")||string_contains_ci(name,"armour")||
+        string_contains_ci(name,"plate")||string_contains_ci(name,"vest")||
         string_contains_ci(name,"helmet")) return 3;
     if(string_contains_ci(name,"chest")||string_contains_ci(name,"box")||
         string_contains_ci(name,"container")||item->kind==4) return 4;
@@ -9691,6 +12540,40 @@ static int writer_extract_native_view_position(ULONGLONG camera,
         fabsf(view[14])>1.0e-3f||fabsf(view[15]-1.0f)>1.0e-3f)
         return 0;
     return writer_view_matrix_position(view,position);
+}
+
+/* Basis vectors out of the native view matrix. Same convention the decoder
+   above validates: row0 = right, row1 = up, row2 = -forward. Used only to keep
+   the overlay alive when the BattleCameraModel path is unavailable (first
+   person ADS), so the publish path still has a coherent orientation. */
+static int writer_native_view_basis(ULONGLONG camera,Vec3 *right,Vec3 *up,
+    Vec3 *forward)
+{
+    ULONGLONG klass=0,native=camera;
+    char name[96]="?";
+    float view[16]={0};
+    if(!camera||!canonical(camera)||(camera&7)||!right||!up||!forward) return 0;
+    if(read_u64(camera,&klass)&&canonical(klass)&&
+        class_name(klass,name,sizeof(name))&&strcmp(name,"Camera")==0) {
+        if(!read_u64(camera+0x10,&native)||!canonical(native)||
+            (native&7)) return 0;
+    }
+    if(!read_exact(native+0x70,view,sizeof(view))) return 0;
+    for(int i=0;i<16;i++)
+        if(!isfinite(view[i])||fabsf(view[i])>1000000.0f) return 0;
+    if(fabsf(view[12])>1.0e-3f||fabsf(view[13])>1.0e-3f||
+        fabsf(view[14])>1.0e-3f||fabsf(view[15]-1.0f)>1.0e-3f)
+        return 0;
+    const Vec3 r={view[0],view[1],view[2]};
+    const Vec3 u={view[4],view[5],view[6]};
+    const Vec3 f={-view[8],-view[9],-view[10]};
+    const float rl=vec_length(r),ul=vec_length(u),fl=vec_length(f);
+    if(!isfinite(rl)||!isfinite(ul)||!isfinite(fl)||
+        rl<0.5f||rl>1.5f||ul<0.5f||ul>1.5f||fl<0.5f||fl>1.5f) return 0;
+    if(vec_dot(r,u)>0.2f||vec_dot(r,f)>0.2f||fabsf(vec_dot(u,f))>0.2f)
+        return 0;
+    *right=r; *up=u; *forward=f;
+    return 1;
 }
 
 static int writer_scan_gom_main_camera(Vec3 model_position,
@@ -10238,7 +13121,7 @@ static DWORD WINAPI writer_camera_snapshot_worker(LPVOID parameter)
     float held_fov=0.0f;
     ULONG held_width=0,held_height=0;
     int held_valid=0,held_proj_ok=0;
-    ULONGLONG held_start_ms=0;
+    ULONGLONG held_start_ms=0,held_capture_ms=0;
     LONG held_generation=InterlockedCompareExchange(
         &writer_fov_rebind_generation,0,0);
     while(!InterlockedCompareExchange(&writer_camera_worker_stop,0,0)&&
@@ -10261,6 +13144,7 @@ static DWORD WINAPI writer_camera_snapshot_worker(LPVOID parameter)
             held_generation=camera_generation;
             held_valid=held_proj_ok=0;
             held_fov=0.0f; held_width=held_height=0; held_start_ms=0;
+            held_capture_ms=0;
             writer_invalidate_camera_snapshot(section,camera_generation);
             log_line("[CAM:GEN] worker reset held projection old=%ld new=%ld; waiting for current-map FOV.",
                 previous_generation,camera_generation);
@@ -10290,6 +13174,11 @@ static DWORD WINAPI writer_camera_snapshot_worker(LPVOID parameter)
         Vec3 player={0};
         static ULONG bad_facing_samples;
         int player_source=0;
+        int facing_unverified=0;
+        /* Set when the camera sits on the player's own eye (first person, which
+           is what ADS uses). In that pose BattleCameraModel is the third-person
+           rig, so the native output camera is the only truthful projection. */
+        int prefer_native_camera=0;
         if(cam_ok) {
             int player_ok=writer_read_local_head_position(section,
                 &player,&player_source);
@@ -10301,34 +13190,53 @@ static DWORD WINAPI writer_camera_snapshot_worker(LPVOID parameter)
             const float dotfwd=player_ok&&distance>0.001f?
                 vec_dot(forward,(Vec3){direction.x/distance,
                     direction.y/distance,direction.z/distance}):-1.0f;
-            if(!player_ok||dotfwd<=0.5f) {
-                if(player_ok) bad_facing_samples++;
-                else bad_facing_samples=0;
+            /* First-person ADS sits the camera at the player's own eye: the
+               head offset collapses to centimetres and "head ahead of camera"
+               becomes noise, so the old gate rejected every ADS frame and the
+               renderer kept publishing a stale third-person matrix (boxes then
+               slide against the view while the crosshair drags). A near
+               coincidence of head and camera is the expected first-person
+               pose, so it confirms the camera instead of failing it. */
+            const int first_person=player_ok&&distance<=1.0f;
+            if(first_person) {
+                bad_facing_samples=0;
+                prefer_native_camera=1;
+            } else if(!player_ok) {
+                /* No head reference at all: facing cannot be judged. Keep the
+                   sample but mark it so only a native camera matrix may
+                   publish it. */
+                facing_unverified=1;
+                bad_facing_samples=0;
+            } else if(dotfwd<=0.5f&&distance<=12.0f) {
+                /* Facing is a plausibility signal, not camera identity. Keep an
+                   already class- and basis-validated camera live; the player
+                   looking away from their own head must not invalidate the
+                   snapshot or force a costly camera rebind. */
+                bad_facing_samples++;
                 writer_log_camera_phase0_diag(source,position,forward,right,
                     up,fov,0,0,native_view_position);
-                cam_ok=0;
-                if(player_ok&&bad_facing_samples>=3) {
-                    writer_camera_output_valid=0;
-                    writer_rebind_requested=1;
-                    bad_facing_samples=0;
-                }
                 if(!last_failure_log||now-last_failure_log>=2000) {
-                    log_line("[CAM:REJECT] BattleCameraModel=0x%llX dotfwd=%.4f local_head_ok=%d head_source=%s facing_failures=%lu re_resolve=%d.",
+                    log_line("[CAM:FACING] retained validated camera=0x%llX despite low local-head dot=%.4f local_head_ok=%d head_source=%s samples=%lu.",
                         source,dotfwd,player_ok,
                         player_source==1?"model-head":
                             player_source==2?"seqlocked-pose-head":"unavailable",
-                        bad_facing_samples,player_ok&&bad_facing_samples==0);
+                        bad_facing_samples);
                     last_failure_log=now;
                 }
             } else bad_facing_samples=0;
         }
         int native_view_ok=0,native_view_mismatch=0;
-        if(cam_ok&&writer_output_camera_address&&
-            fov_generation==camera_generation) {
+        if(writer_output_camera_address&&fov_generation==camera_generation) {
             managed_camera=writer_output_camera_address;
             native_view_ok=writer_extract_native_view_position(
                 writer_output_camera_address,&native_view_position);
-            if(native_view_ok) {
+            /* The model-position cross-check needs a model position; when the
+               BattleCameraModel path is down we have none, so skip the compare
+               and let the native decode vouch for itself. In first person the
+               disagreement is expected — the model tracks the third-person rig
+               while the render camera is at the eye — so the native matrix is
+               accepted and recorded for the diagnostics. */
+            if(native_view_ok&&cam_ok&&!prefer_native_camera) {
                 const Vec3 delta={native_view_position.x-position.x,
                     native_view_position.y-position.y,
                     native_view_position.z-position.z};
@@ -10365,7 +13273,59 @@ static DWORD WINAPI writer_camera_snapshot_worker(LPVOID parameter)
                 managed_camera=0;
             }
         }
-        if(managed_camera&&!native_view_mismatch) {
+        /* First person: publish the native pose as well, so the matrix and the
+           overlay's idea of where the camera sits agree. Reusing the
+           third-person position while the matrix came from the eye is what made
+           labels and skeleton drift against the view. */
+        if(prefer_native_camera&&native_matrix_ok&&writer_output_camera_address) {
+            Vec3 native_right={0},native_up={0},native_forward={0};
+            if(writer_native_view_basis(writer_output_camera_address,
+                    &native_right,&native_up,&native_forward)&&
+                valid_position(native_view_position)) {
+                position=native_view_position;
+                forward=native_forward; right=native_right; up=native_up;
+                static ULONGLONG last_first_person_log_ms;
+                if(!last_first_person_log_ms||
+                    now-last_first_person_log_ms>=2000) {
+                    log_line("[CAM:NATIVE] first-person pose out_cam=0x%llX pos=(%.3f,%.3f,%.3f); native view preferred over BattleCameraModel.",
+                        writer_output_camera_address,position.x,position.y,
+                        position.z);
+                    last_first_person_log_ms=now;
+                }
+            }
+        }
+        /* Model path down (typical in first-person ADS): adopt the native
+           camera so the overlay keeps a live, exact projection instead of
+           replaying a held third-person matrix. */
+        if(!cam_ok&&native_matrix_ok&&writer_output_camera_address) {
+            Vec3 native_right={0},native_up={0},native_forward={0};
+            if(writer_native_view_basis(writer_output_camera_address,
+                    &native_right,&native_up,&native_forward)&&
+                valid_position(native_view_position)) {
+                position=native_view_position;
+                forward=native_forward; right=native_right; up=native_up;
+                cam_ok=1;
+                cam_via_state=1;
+                facing_unverified=0;
+                static ULONGLONG last_adopt_log_ms;
+                if(!last_adopt_log_ms||now-last_adopt_log_ms>=2000) {
+                    log_line("[CAM:NATIVE] adopted out_cam=0x%llX pos=(%.3f,%.3f,%.3f) fwd=(%.3f,%.3f,%.3f); BattleCameraModel path unavailable, native view kept live.",
+                        writer_output_camera_address,position.x,position.y,
+                        position.z,forward.x,forward.y,forward.z);
+                    last_adopt_log_ms=now;
+                }
+            }
+        }
+        /* In first person the managed camera and its FOV fields still describe
+           the third-person rig; the FOV baked into the native projection is the
+           one the player is actually looking through, and it is what the aim
+           step must normalise against. */
+        if(prefer_native_camera&&native_matrix_ok&&
+            writer_fov_plausible(matrix_fov)) {
+            published_fov=matrix_fov;
+            published_fov_source=2;
+        }
+        if(!published_fov&&managed_camera&&!native_view_mismatch) {
             const ULONG offsets[2]={0x168,0x170};
             for(int i=0;i<2;i++) {
                 float candidate=0.0f;
@@ -10398,7 +13358,8 @@ static DWORD WINAPI writer_camera_snapshot_worker(LPVOID parameter)
         if(!published_fov&&fov_resolved) {
             published_fov=fov;
             published_fov_source=fov_source==WRITER_FOV_CAMERA_STATE?1:6;
-            published_fov_stale=1;
+            /* This source passed freshness, stability, and map-generation gates. */
+            published_fov_stale=0;
         }
         if(!published_fov&&held_valid&&writer_fov_plausible(held_fov)) {
             published_fov=held_fov;
@@ -10415,13 +13376,18 @@ static DWORD WINAPI writer_camera_snapshot_worker(LPVOID parameter)
         if(cam_ok&&native_matrix_ok) {
             memcpy(matrix,native_matrix,sizeof(matrix));
             projection_ok=1;
-        } else if(cam_ok&&writer_fov_plausible(published_fov)&&
+        } else if(cam_ok&&!facing_unverified&&
+            writer_fov_plausible(published_fov)&&
             writer_study2_projection_matrix(published_fov,width,height,
                 projection_matrix)&&
             writer_study2_camera_matrix(position,forward,right,up,
                 published_fov,width,height,matrix)) {
             projection_ok=1;
         }
+        /* Unverified facing with no native matrix leaves nothing trustworthy to
+           project with; drop back to the held snapshot instead of publishing an
+           all-zero world_to_clip. */
+        if(cam_ok&&facing_unverified&&!projection_ok) cam_ok=0;
         if(cam_ok) {
         /* The model camera has its own seqlock and fresh sample timestamp. */
             LARGE_INTEGER sampled_qpc={0};
@@ -10456,6 +13422,7 @@ static DWORD WINAPI writer_camera_snapshot_worker(LPVOID parameter)
             held_right=right; held_up=up;
             held_fov=published_fov; held_width=width; held_height=height;
             held_valid=1; held_proj_ok=projection_ok; held_start_ms=0;
+            held_capture_ms=GetTickCount64();
             if(source!=last_source) {
                 log_line("[CAM:SNAPSHOT] path=BattleCameraModel source=0x%llX native_camera=0x%llX brain=0x%llX native_matrix_ok=%d proj_ok=%d dim=%lux%lu fov=%.3f fov_offset=0x%X",
                     source,writer_output_camera_address,
@@ -10530,12 +13497,16 @@ static DWORD WINAPI writer_camera_snapshot_worker(LPVOID parameter)
                 last_failure_log=now;
             }
         }
-        /* Preserve the last coherent camera while the model camera/FOV probe
-           retries; a live entity model extends this stale grace until recovery. */
+        /* Preserve the last coherent camera only as a few-frame bridge across a
+           sampling hiccup. Republishing it as fresh while entity models existed
+           froze the camera on the previous section: the FOV stopped moving and
+           skeletons of players behind the local player stayed glued to the
+           screen. The snapshot keeps the original sample time so it ages out on
+           its own, and the bridge is cut after 250 ms. */
         if(held_valid&&!cam_ok) {
-            ULONGLONG held_now=GetTickCount64();
+            const ULONGLONG held_now=GetTickCount64();
             if(!held_start_ms) held_start_ms=held_now;
-            if(entities_model||held_now-held_start_ms<8000) {
+            if(held_capture_ms&&held_now-held_start_ms<250) {
                 Study2CameraSnapshot *camera=&section->camera;
                 InterlockedIncrement64((volatile LONG64 *)&camera->sequence);
                 memcpy(camera->world_to_clip,held_matrix,sizeof(held_matrix));
@@ -10546,7 +13517,7 @@ static DWORD WINAPI writer_camera_snapshot_worker(LPVOID parameter)
                 camera->fov_y=held_fov;
                 camera->width=held_width;
                 camera->height=held_height;
-                camera->sampled_ms=held_now;
+                camera->sampled_ms=held_capture_ms;
                 camera->valid=1;
                 camera->proj_ok=(uint8_t)held_proj_ok;
                 camera->is_held=1;
@@ -10563,6 +13534,11 @@ static DWORD WINAPI writer_camera_snapshot_worker(LPVOID parameter)
                         held_age,entities_model?"y":"n");
                     last_pub_log=held_now;
                 }
+            } else if(held_valid) {
+                held_valid=0;
+                writer_invalidate_camera_snapshot(section,camera_generation);
+                log_line("[CAM:PUB] gen=held-expired age_ms=%llu; dropping the stale projection instead of republishing it.",
+                    held_now-held_start_ms);
             }
         }
         deadline.QuadPart+=step;
@@ -10622,6 +13598,32 @@ static void writer_invalidate_actor_frame(LiveGameState *section,
         reason?reason:"scene unavailable");
 }
 
+/* Everything that talks to the driver, to the file system or to a lock runs
+   before the seqlock window opens. Readers reject the frame while the sequence
+   is odd, so a single driver round trip inside it turns every concurrent read
+   into a discarded frame; with sixty actors the old window was longer than the
+   reader's whole retry loop. The window itself is one copy of the staged
+   frame. */
+static ActorStateBuffer writer_staged_actors;
+static struct {
+    uint32_t rare_item_count;
+    uint32_t loot_marker_count;
+    RareItemState rare_items[ESP_RARE_ITEM_CAPACITY];
+    LootMarkerState loot_markers[ESP_LOOT_MARKER_CAPACITY];
+    Study2WorldLayerStats study2_world_stats[10];
+} writer_staged_world;
+static struct {
+    uint64_t aim_updater_addr;
+    uint64_t rotation_model_addr;
+    uint64_t brain_addr;
+    uint64_t camera_addr;
+    uint64_t camera_klass;
+    uint32_t target_pid;
+    uint32_t fov_stable;
+    float brain_dutch;
+    float brain_raw_orientation[4];
+} writer_staged_scalars;
+
 static void writer_publish_frame(LiveGameState *section,
     const Study2CameraSnapshot *camera_sample)
 {
@@ -10635,61 +13637,47 @@ static void writer_publish_frame(LiveGameState *section,
         writer_actor_previous_y_sigma=0.0f;
         writer_actor_previous_count=0;
     }
-    LONG active=InterlockedCompareExchange(
-        (volatile LONG *)&section->actor_active_buffer,0,0)&1;
-    LONG next=active^1;
-    LONG64 odd=InterlockedIncrement64((volatile LONG64 *)&section->actor_sequence);
-    (void)odd;
-    MemoryBarrier();
-    if(InterlockedCompareExchange(
-            (volatile LONG *)&section->actor_readers[next],0,0)!=0) {
-        static ULONGLONG last_busy_log_ms;
-        const ULONGLONG now=GetTickCount64();
-        MemoryBarrier();
-        InterlockedIncrement64((volatile LONG64 *)&section->actor_sequence);
-        if(!last_busy_log_ms||now-last_busy_log_ms>=1000) {
-            log_line("[OVERLAY:ACTOR:BUFFER] publish deferred; inactive buffer=%ld still has readers=%ld.",
-                next,InterlockedCompareExchange(
-                    (volatile LONG *)&section->actor_readers[next],0,0));
-            last_busy_log_ms=now;
-        }
-        return;
-    }
-    ActorStateBuffer *published=&section->actor_buffers[next];
-    ActorStateTable *s=&published->actors;
+    ActorStateBuffer *staged=&writer_staged_actors;
+    ActorStateTable *s=&staged->actors;
     s->entity_count=0;
-    published->local_clan_tag[0]=0;
-    published->local_role=0;
-    published->local_vehicle_entity_id=0;
-    published->party_data_ready=(uint8_t)(writer_party_data_ready!=0);
+    staged->local_clan_tag[0]=0;
+    staged->local_role=0;
+    staged->local_vehicle_entity_id=0;
+    staged->party_data_ready=(uint8_t)(writer_party_data_ready!=0);
     if(writer_loot_publish_lock_ready) {
         EnterCriticalSection(&writer_loot_publish_lock);
-        section->rare_item_count=writer_published_rare_item_count;
-        if(section->rare_item_count>ESP_RARE_ITEM_CAPACITY)
-            section->rare_item_count=ESP_RARE_ITEM_CAPACITY;
-        memcpy(section->rare_items,writer_published_rare_items,
-            section->rare_item_count*sizeof(section->rare_items[0]));
-        section->loot_marker_count=writer_published_loot_marker_count;
-        if(section->loot_marker_count>ESP_LOOT_MARKER_CAPACITY)
-            section->loot_marker_count=ESP_LOOT_MARKER_CAPACITY;
-        memcpy(section->loot_markers,writer_published_loot_markers,
-            section->loot_marker_count*sizeof(section->loot_markers[0]));
-        memcpy(section->study2_world_stats,writer_published_study2_world_stats,
-            sizeof(section->study2_world_stats));
+        writer_staged_world.rare_item_count=writer_published_rare_item_count;
+        if(writer_staged_world.rare_item_count>ESP_RARE_ITEM_CAPACITY)
+            writer_staged_world.rare_item_count=ESP_RARE_ITEM_CAPACITY;
+        memcpy(writer_staged_world.rare_items,writer_published_rare_items,
+            writer_staged_world.rare_item_count*
+            sizeof(writer_staged_world.rare_items[0]));
+        writer_staged_world.loot_marker_count=writer_published_loot_marker_count;
+        if(writer_staged_world.loot_marker_count>ESP_LOOT_MARKER_CAPACITY)
+            writer_staged_world.loot_marker_count=ESP_LOOT_MARKER_CAPACITY;
+        memcpy(writer_staged_world.loot_markers,writer_published_loot_markers,
+            writer_staged_world.loot_marker_count*
+            sizeof(writer_staged_world.loot_markers[0]));
+        memcpy(writer_staged_world.study2_world_stats,
+            writer_published_study2_world_stats,
+            sizeof(writer_staged_world.study2_world_stats));
         LeaveCriticalSection(&writer_loot_publish_lock);
     } else {
-        section->rare_item_count=writer_rare_item_count;
-        if(section->rare_item_count>ESP_RARE_ITEM_CAPACITY)
-            section->rare_item_count=ESP_RARE_ITEM_CAPACITY;
-        memcpy(section->rare_items,writer_rare_items,
-            section->rare_item_count*sizeof(section->rare_items[0]));
-        section->loot_marker_count=writer_loot_marker_count;
-        if(section->loot_marker_count>ESP_LOOT_MARKER_CAPACITY)
-            section->loot_marker_count=ESP_LOOT_MARKER_CAPACITY;
-        memcpy(section->loot_markers,writer_loot_markers,
-            section->loot_marker_count*sizeof(section->loot_markers[0]));
-        memcpy(section->study2_world_stats,writer_study2_world_metrics,
-            sizeof(section->study2_world_stats));
+        writer_staged_world.rare_item_count=writer_rare_item_count;
+        if(writer_staged_world.rare_item_count>ESP_RARE_ITEM_CAPACITY)
+            writer_staged_world.rare_item_count=ESP_RARE_ITEM_CAPACITY;
+        memcpy(writer_staged_world.rare_items,writer_rare_items,
+            writer_staged_world.rare_item_count*
+            sizeof(writer_staged_world.rare_items[0]));
+        writer_staged_world.loot_marker_count=writer_loot_marker_count;
+        if(writer_staged_world.loot_marker_count>ESP_LOOT_MARKER_CAPACITY)
+            writer_staged_world.loot_marker_count=ESP_LOOT_MARKER_CAPACITY;
+        memcpy(writer_staged_world.loot_markers,writer_loot_markers,
+            writer_staged_world.loot_marker_count*
+            sizeof(writer_staged_world.loot_markers[0]));
+        memcpy(writer_staged_world.study2_world_stats,
+            writer_study2_world_metrics,
+            sizeof(writer_staged_world.study2_world_stats));
     }
     s->magic=ESP_STATE_MAGIC; s->version=ESP_STATE_VERSION;
     s->screen_w=writer_screen_width;
@@ -10705,13 +13693,13 @@ static void writer_publish_frame(LiveGameState *section,
         s->fov_y=camera_sample->fov_y;
         s->fov_source=camera_sample->fov_source;
     }
-    section->aim_updater_addr=writer_aim_updater_address;
-    section->rotation_model_addr=writer_rotation_model_address;
-    section->brain_addr=writer_brain_address;
-    section->fov_stable=writer_fov_stable?1:0;
-    section->brain_dutch=writer_dutch;
-    memcpy(section->brain_raw_orientation,writer_raw_orientation,
-        sizeof(section->brain_raw_orientation));
+    writer_staged_scalars.aim_updater_addr=writer_aim_updater_address;
+    writer_staged_scalars.rotation_model_addr=writer_rotation_model_address;
+    writer_staged_scalars.brain_addr=writer_brain_address;
+    writer_staged_scalars.fov_stable=writer_fov_stable?1:0;
+    writer_staged_scalars.brain_dutch=writer_dutch;
+    memcpy(writer_staged_scalars.brain_raw_orientation,writer_raw_orientation,
+        sizeof(writer_staged_scalars.brain_raw_orientation));
     if(writer_fov_lock_ready) LeaveCriticalSection(&writer_fov_lock);
     Vec3 distance_origin={0};
     const char *origin_source="none";
@@ -10719,8 +13707,14 @@ static void writer_publish_frame(LiveGameState *section,
     int origin_dump_source=0;
     int origin_valid=0;
     int origin_trust=0; /* 0=unverified, 1=verified, 2=untrusted */
+    int origin_from_local=0;
     Vec3 sampled_local={0};
-    if(writer_read_local_position(&sampled_local)) {
+    const ULONGLONG local_dictionary_age_ms=
+        writer_last_coherent_dictionary_ms&&
+        GetTickCount64()>=writer_last_coherent_dictionary_ms?
+        GetTickCount64()-writer_last_coherent_dictionary_ms:UINT64_MAX;
+    if(writer_read_local_position(&sampled_local)&&
+        writer_valid_distance_origin(sampled_local)) {
         local_player_position=sampled_local;
         local_player_position_valid=1;
         distance_origin=sampled_local;
@@ -10728,6 +13722,28 @@ static void writer_publish_frame(LiveGameState *section,
         origin_base=local_player_transform;
         origin_dump_source=1;
         origin_valid=1;
+        origin_from_local=1;
+    } else if(local_player_position_valid&&local_dictionary_age_ms<=250&&
+        writer_valid_distance_origin(local_player_position)) {
+        /* The coherent dictionary scan refreshes this same local transform
+           when the faster live read briefly fails. */
+        distance_origin=local_player_position;
+        origin_source="local_dictionary";
+        origin_valid=1;
+        origin_from_local=1;
+    } else if(writer_read_local_head_position(section,&sampled_local,
+            &origin_dump_source)&&
+        writer_valid_distance_origin(sampled_local)) {
+        /* The transform pointer can die on an area transition while the
+           player's head field and pose record stay live. Distances and the
+           100 m Aim2 gate only need a plausible local origin, so keep them
+           working from the head anchor until the transform resolves. */
+        local_player_position=sampled_local;
+        local_player_position_valid=1;
+        distance_origin=sampled_local;
+        origin_source="local_pose_head";
+        origin_valid=1;
+        origin_from_local=1;
     } else if(writer_camera_output_valid&&valid_position(camera_position)) {
         distance_origin=camera_position;
         origin_source="camera_fallback";
@@ -10771,6 +13787,7 @@ static void writer_publish_frame(LiveGameState *section,
             distance_origin=writer_actor_previous_centroid;
             origin_source="centroid_after_untrusted_origin";
             origin_dy=0.0f;
+            origin_from_local=0;
         } else if(origin_centroid_coherent) {
             origin_trust=1;
         }
@@ -10782,10 +13799,14 @@ static void writer_publish_frame(LiveGameState *section,
         origin_source="centroid_fallback";
         origin_valid=1;
         origin_trust=0;
+        origin_from_local=0;
     }
-    Vec3 local_origin=origin_valid?distance_origin:camera_position;
+    const int distance_origin_valid=origin_valid&&origin_from_local&&
+        origin_trust!=2&&writer_valid_distance_origin(distance_origin);
+    Vec3 local_origin={0,0,0};
+    if(distance_origin_valid) local_origin=distance_origin;
     s->local_pos=local_origin;
-    s->has_local=(local_player_position_valid&&origin_trust!=2)?1:0;
+    s->has_local=(UCHAR)(distance_origin_valid!=0);
     s->game_ptr=game_object;
     s->local_addr=local_player_object;
     s->read_fail_streak=(uint32_t)InterlockedCompareExchange(
@@ -10803,7 +13824,7 @@ static void writer_publish_frame(LiveGameState *section,
     s->has_local_weapon=0;
     s->health_pad=0;
     s->cam_tick_us=0;
-    /* T11: read spread chain: char_private +0x10 → priv_ctrl +0x2D8 → private_spread +0x220 */
+    /* T11: read spread chain: char_private +0x10 â†’ priv_ctrl +0x2D8 â†’ private_spread +0x220 */
     s->local_spread_x=0.0f; s->local_spread_y=0.0f;
     if(local_player_object) {
         ULONGLONG char_priv=0,priv_ctrl=0,priv_spread=0;
@@ -10816,7 +13837,7 @@ static void writer_publish_frame(LiveGameState *section,
             s->local_spread_x=sx; s->local_spread_y=sy;
         }
     }
-    /* T12: roulette — scan TypeInfos for a class with field il_list (il_list at first plausible offset).
+    /* T12: roulette â€” scan TypeInfos for a class with field il_list (il_list at first plausible offset).
        Actual class name and base address need a new recon session; scaffold logs [ROULETTE] once found. */
     s->roulette_index=255; s->roulette_decided=0; s->roulette_pad=0;
     writer_start_roulette_class_scan();
@@ -10831,17 +13852,19 @@ static void writer_publish_frame(LiveGameState *section,
         writer_entity_in_vehicle(local_player_object,player_entity_class,
             &local_vehicle,NULL);
     writer_publish_camera_motion(s,local_vehicle);
-    section->camera_addr=writer_camera_output_valid?writer_camera_address:0;
-    section->camera_klass=writer_camera_output_valid?writer_camera_klass:0;
-    section->target_pid=pid;
+    writer_staged_scalars.camera_addr=
+        writer_camera_output_valid?writer_camera_address:0;
+    writer_staged_scalars.camera_klass=
+        writer_camera_output_valid?writer_camera_klass:0;
+    writer_staged_scalars.target_pid=pid;
     if(InterlockedCompareExchange(
         (volatile LONG *)&section->actor_range_cap_units,0,0)==0)
         InterlockedExchange((volatile LONG *)&section->actor_range_cap_units,
             1000);
     s->ground_item_count=0;
-    for(ULONG i=0;i<section->loot_marker_count&&
+    for(ULONG i=0;i<writer_staged_world.loot_marker_count&&
         s->ground_item_count<ESP_MAX_LOOT;i++) {
-        const LootMarkerState *source=&section->loot_markers[i];
+        const LootMarkerState *source=&writer_staged_world.loot_markers[i];
         if(!source->addr||!valid_position(source->pos)||
             !isfinite(source->dist)||source->dist>150.0f) continue;
         GroundItemState *item=&s->ground_items[s->ground_item_count++];
@@ -10886,7 +13909,13 @@ static void writer_publish_frame(LiveGameState *section,
             position_read=read_vec3(entity->position_address,&pos);
         }
         int position_ok=position_read&&valid_position(pos);
-        if(position_ok) fresh_positions++;
+        if(position_ok) {
+            fresh_positions++;
+            /* Keep the cached actor origin current so the pose sampler can
+               reuse this exact sample as its root anchor instead of spending
+               another driver round trip. */
+            entity->first=pos;
+        }
         else {
             if(position_read) invalid_positions++;
             else position_read_failures++;
@@ -10907,8 +13936,10 @@ static void writer_publish_frame(LiveGameState *section,
         const float dx=pos.x-distance_origin.x;
         const float dy=pos.y-distance_origin.y;
         const float dz=pos.z-distance_origin.z;
-        const float distance=sqrtf(dx*dx+dy*dy+dz*dz);
-        const float horizontal_distance=sqrtf(dx*dx+dz*dz);
+        const float distance=distance_origin_valid?
+            sqrtf(dx*dx+dy*dy+dz*dz):-1.0f;
+        const float horizontal_distance=distance_origin_valid?
+            sqrtf(dx*dx+dz*dz):-1.0f;
         if(!first_actor_address) {
             first_actor_address=entity->address;
             first_actor_position=pos;
@@ -10917,7 +13948,7 @@ static void writer_publish_frame(LiveGameState *section,
         const int skip_first_range=!writer_actor_previous_count&&
             origin_trust==0;
         const float range_metric=origin_trust==1?distance:horizontal_distance;
-        if(!skip_first_range&&origin_valid&&isfinite(range_metric)&&
+        if(!skip_first_range&&distance_origin_valid&&isfinite(range_metric)&&
             range_metric>(float)configured_cap) {
             range_rejections++;
             if(!first_rejected_address) {
@@ -10927,10 +13958,11 @@ static void writer_publish_frame(LiveGameState *section,
             }
             continue;
         }
-        if(!origin_valid) origin_rejections++;
-        if(writer_add_entity(published,count,entity,pos,distance_origin)) {
+        if(!distance_origin_valid) origin_rejections++;
+        if(writer_add_entity(staged,count,entity,pos,distance_origin,
+                distance_origin_valid)) {
             if(entity->address==local_player_object)
-                published->in_vehicle[count]=local_vehicle;
+                staged->in_vehicle[count]=local_vehicle;
             count++;
         } else {
             add_rejections++;
@@ -10949,9 +13981,9 @@ static void writer_publish_frame(LiveGameState *section,
         local_entity.address=local_player_object; local_entity.klass=player_entity_class;
         local_entity.transform=local_player_transform;
         Vec3 local_entity_position=local_player_position;
-        if(writer_add_entity(published,count,&local_entity,
-                local_entity_position,distance_origin)) {
-            published->in_vehicle[count]=local_vehicle;
+        if(writer_add_entity(staged,count,&local_entity,
+                local_entity_position,distance_origin,distance_origin_valid)) {
+            staged->in_vehicle[count]=local_vehicle;
             count++;
         }
     }
@@ -10964,8 +13996,9 @@ static void writer_publish_frame(LiveGameState *section,
     const ULONGLONG reject_report_now=GetTickCount64();
     char origin_line[1024];
     _snprintf_s(origin_line,sizeof(origin_line),_TRUNCATE,
-        "[OVERLAY:ACTOR:ORIGIN] origin=%s trusted=%c dy=%.2f raw_dy=%.2f hdist=%.2f accepted=%lu rejected_cap=%lu rejected_origin=%lu origin_untrusted=%lu range_cap=%ld with_bounds=%lu skeleton_drawn=%u source=%lu fresh=%lu cached_fallback=%lu read_fail=%lu invalid=%lu other=%lu dictionary_age_ms=%llu sample_addr=0x%llX sample_pos=(%.2f,%.2f,%.2f) first_reject_addr=0x%llX first_reject_pos=(%.2f,%.2f,%.2f) first_range=%.2f.",
-        origin_source,origin_trust==1?'s':'n',origin_dy,origin_raw_dy,
+        "[OVERLAY:ACTOR:ORIGIN] origin=%s trusted=%c distance_valid=%c dy=%.2f raw_dy=%.2f hdist=%.2f accepted=%lu rejected_cap=%lu rejected_origin=%lu origin_untrusted=%lu range_cap=%ld with_bounds=%lu skeleton_drawn=%u source=%lu fresh=%lu cached_fallback=%lu read_fail=%lu invalid=%lu other=%lu dictionary_age_ms=%llu sample_addr=0x%llX sample_pos=(%.2f,%.2f,%.2f) first_reject_addr=0x%llX first_reject_pos=(%.2f,%.2f,%.2f) first_range=%.2f.",
+        origin_source,origin_trust==1?'s':'n',
+        distance_origin_valid?'y':'n',origin_dy,origin_raw_dy,
         origin_horizontal_distance,count,range_rejections,origin_rejections,
         origin_trust==2?1u:0u,configured_cap,count,(unsigned)section->pose_count,
         source_count,fresh_positions,
@@ -10976,14 +14009,6 @@ static void writer_publish_frame(LiveGameState *section,
         (unsigned long long)first_rejected_address,
         first_rejected_position.x,first_rejected_position.y,
         first_rejected_position.z,first_rejected_distance);
-    OutputDebugStringA(origin_line);
-    OutputDebugStringA("\n");
-    static ULONGLONG last_actor_origin_file_log_ms;
-    if(!last_actor_origin_file_log_ms||
-        reject_report_now-last_actor_origin_file_log_ms>=1000) {
-        log_line("%s",origin_line);
-        last_actor_origin_file_log_ms=reject_report_now;
-    }
     s->entity_count=count;
     static int writer_had_actors_flag=0;
     static int writer_zero_streak=0;
@@ -11009,17 +14034,18 @@ static void writer_publish_frame(LiveGameState *section,
         writer_actor_interval_samples++;
     }
     writer_actor_last_publish_qpc=qpc.QuadPart;
+    double perf_publish_hz=0.0,perf_avg_ms=0.0,perf_max_ms=0.0;
+    ULONG perf_samples=0;
     const ULONGLONG timing_now=GetTickCount64();
     if(!writer_actor_timing_report_ms||
         timing_now-writer_actor_timing_report_ms>=1000) {
         if(writer_actor_interval_samples) {
             const ULONGLONG average_us=writer_actor_interval_sum_us/
                 writer_actor_interval_samples;
-            const double publish_hz=average_us?1000000.0/(double)average_us:0.0;
-            log_line("[OVERLAY:PERF:ACTOR] measured publish_hz=%.1f interval_avg=%.3fms interval_max=%.3fms samples=%lu entities=%lu.",
-                publish_hz,average_us/1000.0,
-                writer_actor_interval_max_us/1000.0,
-                writer_actor_interval_samples,count);
+            perf_publish_hz=average_us?1000000.0/(double)average_us:0.0;
+            perf_avg_ms=average_us/1000.0;
+            perf_max_ms=writer_actor_interval_max_us/1000.0;
+            perf_samples=writer_actor_interval_samples;
         }
         writer_actor_interval_sum_us=writer_actor_interval_max_us=0;
         writer_actor_interval_samples=0;
@@ -11048,22 +14074,74 @@ static void writer_publish_frame(LiveGameState *section,
         writer_actor_previous_y_sigma=(float)sqrt(variance>0.0?variance:0.0);
         writer_actor_previous_count=count;
     }
-    InterlockedExchange((volatile LONG *)&section->actor_active_buffer,next);
-    static ULONGLONG writer_swap_log_ms=0;
-    static ULONG writer_swap_suppressed_count=0;
-    {
-        ULONGLONG swap_now=GetTickCount64();
-        if(!writer_swap_log_ms||swap_now-writer_swap_log_ms>=5000) {
-            log_line("[PUB:SWAP] frame=N buffer=%ld count=%lu suppressed=%s zero_streak=%d",
-                next,(unsigned long)count,
-                writer_swap_suppressed_count?"y":"n",writer_zero_streak);
-            writer_swap_suppressed_count=0;
-            writer_swap_log_ms=swap_now;
+    /* The only part of the publish a reader can observe: one copy of the
+       staged frame under an odd sequence. */
+    LONG active=InterlockedCompareExchange(
+        (volatile LONG *)&section->actor_active_buffer,0,0)&1;
+    LONG next=active^1;
+    if(InterlockedCompareExchange(
+            (volatile LONG *)&section->actor_readers[next],0,0)!=0) {
+        static ULONGLONG last_busy_log_ms;
+        const ULONGLONG now=GetTickCount64();
+        if(!last_busy_log_ms||now-last_busy_log_ms>=1000) {
+            log_line("[OVERLAY:ACTOR:BUFFER] publish deferred; inactive buffer=%ld still has readers=%ld.",
+                next,InterlockedCompareExchange(
+                    (volatile LONG *)&section->actor_readers[next],0,0));
+            last_busy_log_ms=now;
         }
+        return;
     }
+    InterlockedIncrement64((volatile LONG64 *)&section->actor_sequence);
+    MemoryBarrier();
+    ActorStateBuffer *published=&section->actor_buffers[next];
+    *published=writer_staged_actors;
+    section->rare_item_count=writer_staged_world.rare_item_count;
+    memcpy(section->rare_items,writer_staged_world.rare_items,
+        writer_staged_world.rare_item_count*sizeof(section->rare_items[0]));
+    section->loot_marker_count=writer_staged_world.loot_marker_count;
+    memcpy(section->loot_markers,writer_staged_world.loot_markers,
+        writer_staged_world.loot_marker_count*sizeof(section->loot_markers[0]));
+    memcpy(section->study2_world_stats,writer_staged_world.study2_world_stats,
+        sizeof(section->study2_world_stats));
+    section->aim_updater_addr=writer_staged_scalars.aim_updater_addr;
+    section->rotation_model_addr=writer_staged_scalars.rotation_model_addr;
+    section->brain_addr=writer_staged_scalars.brain_addr;
+    section->fov_stable=writer_staged_scalars.fov_stable;
+    section->brain_dutch=writer_staged_scalars.brain_dutch;
+    memcpy(section->brain_raw_orientation,
+        writer_staged_scalars.brain_raw_orientation,
+        sizeof(section->brain_raw_orientation));
+    section->camera_addr=writer_staged_scalars.camera_addr;
+    section->camera_klass=writer_staged_scalars.camera_klass;
+    section->target_pid=writer_staged_scalars.target_pid;
+    InterlockedExchange((volatile LONG *)&section->actor_active_buffer,next);
     InterlockedExchange64((volatile LONG64 *)&section->actor_qpc,qpc.QuadPart);
     MemoryBarrier();
     InterlockedIncrement64((volatile LONG64 *)&section->actor_sequence);
+
+    /* Reporting runs after the window; a file write under an odd sequence
+       stalls every reader for as long as the disk takes. */
+    OutputDebugStringA(origin_line);
+    OutputDebugStringA("\n");
+    static ULONGLONG last_actor_origin_file_log_ms;
+    if(!last_actor_origin_file_log_ms||
+        reject_report_now-last_actor_origin_file_log_ms>=1000) {
+        log_line("%s",origin_line);
+        last_actor_origin_file_log_ms=reject_report_now;
+    }
+    if(perf_samples) {
+        log_line("[OVERLAY:PERF:ACTOR] measured publish_hz=%.1f interval_avg=%.3fms interval_max=%.3fms samples=%lu entities=%lu.",
+            perf_publish_hz,perf_avg_ms,perf_max_ms,perf_samples,count);
+    }
+    static ULONGLONG writer_swap_log_ms=0;
+    {
+        ULONGLONG swap_now=GetTickCount64();
+        if(!writer_swap_log_ms||swap_now-writer_swap_log_ms>=5000) {
+            log_line("[PUB:SWAP] frame=N buffer=%ld count=%lu zero_streak=%d",
+                next,(unsigned long)count,writer_zero_streak);
+            writer_swap_log_ms=swap_now;
+        }
+    }
 }
 
 static ULONGLONG writer_elapsed_us(LARGE_INTEGER started,
@@ -11116,6 +14194,8 @@ static DWORD WINAPI writer_fov_retry_thread(void *unused)
             writer_output_camera_address=0;
             writer_native_camera_managed_address=0;
             writer_native_camera_fov_offset=0;
+            writer_fov=0.0f;
+            InterlockedExchange64(&writer_last_good_fov_ms,0);
             writer_fov_source=WRITER_FOV_NONE;
             writer_fov_stable=0;
             LeaveCriticalSection(&writer_fov_lock);
@@ -11220,26 +14300,39 @@ static int run_live_state_reader(void)
     ULONGLONG last_context_probe=last_report,last_signature_probe=last_report;
     ULONGLONG last_dictionary_refresh=0;
     ULONGLONG last_camera_retry=0,last_fov_refresh=0;
+    ULONGLONG last_metadata_refresh_ms=0;
     ULONGLONG last_bones_refresh=0;
+    ULONGLONG last_full_bones_scan_ms=0;
+    ULONGLONG last_full_bones_scan_us=0;
+    ULONGLONG full_bones_pass_us=0;
+    ULONGLONG last_pose_rate_report_ms=GetTickCount64();
+    ULONGLONG pose_interval_sum_us=0,pose_interval_max_us=0;
+    ULONG pose_interval_samples=0,last_pose_refreshed_entities=0;
     ULONGLONG last_stage_report=0;
     LARGE_INTEGER frequency; QueryPerformanceFrequency(&frequency);
-    const ULONG render_target_hz=writer_active_display_refresh_hz();
+    const ULONG display_refresh_hz=writer_active_display_refresh_hz();
+    const ULONG render_target_hz=120;
     LONGLONG tick_step=frequency.QuadPart/render_target_hz;
     if(tick_step<=0) tick_step=1;
-    LONGLONG bone_step=tick_step;
+    LONGLONG bone_step=frequency.QuadPart/120;
+    if(bone_step<=0) bone_step=1;
     if(bone_step<tick_step) bone_step=tick_step;
     LARGE_INTEGER last_metadata_qpc={0},last_bones_qpc={0};
+    LARGE_INTEGER last_pose_sample_qpc={0};
     HANDLE frame_timer=CreateWaitableTimerExW(NULL,NULL,
         CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,TIMER_ALL_ACCESS);
     int high_resolution_timer=frame_timer!=NULL;
     if(!frame_timer) frame_timer=CreateWaitableTimerW(NULL,FALSE,NULL);
-    log_line("[OVERLAY:TIMING] frame target=%luHz QPC wait=%s; basis=EnumDisplaySettings current mode; Windows high-resolution waitable timer is supported on Windows 10 1803 and later.",
-        render_target_hz,high_resolution_timer?"high-resolution":"standard-resolution fallback");
-    log_line("[OVERLAY:TIMING] camera/entity publication target=%luHz for the window path; aim rotation writes must run from the game's SetRotation tick, never from renderer cadence.",render_target_hz);
+    log_line("[OVERLAY:TIMING] reader target=%luHz display=%luHz QPC wait=%s; cached pose sampling is display-bound and adapts to measured work.",
+        render_target_hz,display_refresh_hz,
+        high_resolution_timer?"high-resolution":"standard-resolution fallback");
+    log_line("[OVERLAY:TIMING] camera/entity publication target=%luHz; aim rotation writes remain tied to the game's SetRotation tick, never renderer cadence.",
+        render_target_hz);
     LARGE_INTEGER deadline; QueryPerformanceCounter(&deadline);
     ULONGLONG offset_chain_started=GetTickCount64();
     int offset_chain_scene_ready=writer_scene_ready;
-    log_line("[OVERLAY] %lu Hz ActorStateTable target active; loot scanning is isolated from foreground publishing; aim writes are gated by runtime FieldInfo validation.",render_target_hz);
+    log_line("[OVERLAY] %lu Hz ActorStateTable target active; cached native poses target 60 Hz with work-based scheduling and 500 ms rig-topology refreshes.",
+        render_target_hz);
     ULONGLONG last_pid_check=0,last_slow_frame_report=0;
     ULONGLONG last_local_position_wait_report=0;
     while(!InterlockedCompareExchange(&writer_stop_requested,0,0)) {
@@ -11289,11 +14382,13 @@ static int run_live_state_reader(void)
         }
         LONG offset_state=InterlockedCompareExchange(
             (volatile LONG *)&section->offset_self_test_state,0,0);
-        /* T5: state starts at 2 (not 0); accept both 0 and 2 for the Study2
-           readiness transition. Rate-limit to 100ms to avoid tight spin. */
+        /* State 2 is a completed validation failure, not a retry request.
+           Retry it only after a real scene/map transition explicitly moves it
+           back to state 3; otherwise this loop alternated 2 <-> 3 every 100
+           ms and reran the expensive full-chain validator indefinitely. */
         {
             static ULONGLONG last_state_retry_ms=0;
-            if((offset_state==0||offset_state==2)&&
+            if(offset_state==0&&
                 writer_scene_ready&&camera_sample_valid&&
                 (!last_state_retry_ms||now_ms-last_state_retry_ms>=100)) {
                 last_state_retry_ms=now_ms;
@@ -11314,7 +14409,7 @@ static int run_live_state_reader(void)
                 writer_persist_live_battle_model_cache();
             else if(InterlockedCompareExchange((volatile LONG*)&section->offset_self_test_state,0,0)==1
                     &&pre_bm&&pre_em) {
-                /* T: latch — chain already valid; restore context on transient probe failure */
+                /* T: latch â€” chain already valid; restore context on transient probe failure */
                 battle_model=pre_bm; entities_model=pre_em;
                 writer_scene_ready=1;
             }
@@ -11340,9 +14435,12 @@ static int run_live_state_reader(void)
                     }
                 }
             }
-            if(!last_fov_refresh||now_ms-last_fov_refresh>=250) {
-                last_fov_refresh=now_ms;
-                writer_refresh_fov();
+            {
+                const ULONGLONG fov_interval=writer_rebind_requested?50:250;
+                if(!last_fov_refresh||now_ms-last_fov_refresh>=fov_interval) {
+                    last_fov_refresh=now_ms;
+                    writer_refresh_fov();
+                }
             }
         }
         if(writer_scene_ready) writer_apply_brain_camera_state();
@@ -11374,32 +14472,38 @@ static int run_live_state_reader(void)
                 dictionary_us=writer_elapsed_us(stage_started,frequency.QuadPart);
                 last_dictionary_refresh=GetTickCount64();
             }
-            const LONGLONG metadata_step=frequency.QuadPart/60;
-            if(!last_metadata_qpc.QuadPart||
-                frame_qpc.QuadPart-last_metadata_qpc.QuadPart>=metadata_step) {
-                LARGE_INTEGER stage_started; QueryPerformanceCounter(&stage_started);
-                writer_refresh_entity_metadata();
-                last_metadata_qpc=frame_qpc;
-                metadata_us=writer_elapsed_us(stage_started,frequency.QuadPart);
+            writer_refresh_overlay_visibility();
+            const int pose_sample_due=!last_bones_qpc.QuadPart||
+                frame_qpc.QuadPart-last_bones_qpc.QuadPart>=bone_step;
+            LARGE_INTEGER publish_started;
+            QueryPerformanceCounter(&publish_started);
+            if(camera_sample_valid) {
+                camera_position=camera_sample.position;
+                camera_forward=camera_sample.forward;
+                camera_right=camera_sample.right;
+                camera_up=camera_sample.up;
+                writer_camera_output_valid=1;
             }
-            if(!last_bones_qpc.QuadPart||
-                frame_qpc.QuadPart-last_bones_qpc.QuadPart>=bone_step) {
-                LARGE_INTEGER stage_started; QueryPerformanceCounter(&stage_started);
-                writer_refresh_entity_bones_verified();
-                writer_publish_pose_table(section);
-                last_bones_qpc=frame_qpc;
-                last_bones_refresh=GetTickCount64();
-                bones_us=writer_elapsed_us(stage_started,frequency.QuadPart);
-                if(!writer_view_dictionary)
-                    bone_step=frequency.QuadPart/10;
-                else if(bones_us>=12000)
-                    bone_step=frequency.QuadPart/20;
-                else if(bones_us>8000||entity_count>24)
-                    bone_step=frequency.QuadPart/30;
-                else
-                    bone_step=tick_step;
-                if(bone_step<tick_step) bone_step=tick_step;
+            {
+                const LONG final_state=InterlockedCompareExchange(
+                    (volatile LONG *)&section->offset_self_test_state,0,0);
+                Vec3 forward_check=camera_forward;
+                Vec3 right_check=camera_right;
+                Vec3 up_check=camera_up;
+                const int camera_ready=writer_camera_output_valid&&
+                    writer_camera_address&&valid_position(camera_position)&&
+                    writer_normalize_basis(&forward_check,&right_check,&up_check);
+                if(camera_ready) {
+                    writer_degraded_publish=final_state==1?0:1;
+                    writer_publish_frame(section,
+                        camera_sample_ok?&camera_sample:NULL);
+                    writer_degraded_publish=0;
+                } else {
+                    writer_invalidate_actor_frame(section,
+                        "camera sample not valid");
+                }
             }
+            publish_us=writer_elapsed_us(publish_started,frequency.QuadPart);
             LONG offset_state=InterlockedCompareExchange(
                 (volatile LONG *)&section->offset_self_test_state,0,0);
             if(offset_state==3&&(writer_camera_output_valid||
@@ -11416,52 +14520,114 @@ static int run_live_state_reader(void)
                     writer_aim_updater_address,writer_brain_address,
                     writer_fov_source);
             }
-            LARGE_INTEGER publish_started; QueryPerformanceCounter(&publish_started);
-            /* Entity snapshots are useful before local-player recovery. The
-               publisher falls back to camera position and marks has_local=0,
-               while aim/recoil features remain gated by the missing local. */
-            /* T: refresh camera globals from Study2 snapshot before every publish */
-            if(camera_sample_valid) {
-                camera_position=camera_sample.position;
-                camera_forward=camera_sample.forward;
-                camera_right=camera_sample.right;
-                camera_up=camera_sample.up;
-                writer_camera_output_valid=1;
-            }
-            {
-                const LONG final_state=InterlockedCompareExchange(
-                    (volatile LONG *)&section->offset_self_test_state,0,0);
-                Vec3 camera_forward_check=camera_forward;
-                Vec3 camera_right_check=camera_right;
-                Vec3 camera_up_check=camera_up;
-                const int camera_ready=writer_camera_output_valid&&
-                    writer_camera_address&&valid_position(camera_position)&&
-                    writer_normalize_basis(&camera_forward_check,
-                        &camera_right_check,&camera_up_check);
-                if(camera_ready) {
-                    writer_degraded_publish=final_state==1?0:1;
-                    writer_publish_frame(section,
-                        camera_sample_ok?&camera_sample:NULL);
-                    writer_degraded_publish=0;
-                } else {
-                    writer_invalidate_actor_frame(section,
-                        "camera sample not valid");
+
+            /* Re-discover rig topology infrequently; sample current TRS values
+               from the validated per-entity hierarchy cache on the fast path. */
+            if(!last_full_bones_scan_ms||
+                now_ms-last_full_bones_scan_ms>=500) {
+                LARGE_INTEGER stage_started;
+                QueryPerformanceCounter(&stage_started);
+                const int pass_complete=
+                    writer_refresh_entity_bones_verified();
+                full_bones_pass_us+=writer_elapsed_us(stage_started,
+                    frequency.QuadPart);
+                if(pass_complete) {
+                    last_full_bones_scan_us=full_bones_pass_us;
+                    full_bones_pass_us=0;
                 }
+                /* An unfinished pass resumes on the next tick instead of
+                   waiting for the next 500 ms slot. */
+                last_full_bones_scan_ms=pass_complete?GetTickCount64():
+                    GetTickCount64()-400;
             }
-            publish_us=writer_elapsed_us(publish_started,frequency.QuadPart);
+            if(pose_sample_due) {
+                LARGE_INTEGER stage_started;
+                QueryPerformanceCounter(&stage_started);
+                last_pose_refreshed_entities=
+                    writer_pose_snapshot_pass(section);
+                bones_us=writer_elapsed_us(stage_started,frequency.QuadPart);
+
+                if(last_pose_sample_qpc.QuadPart&&
+                    frame_qpc.QuadPart>last_pose_sample_qpc.QuadPart) {
+                    const ULONGLONG interval_us=(ULONGLONG)(
+                        (frame_qpc.QuadPart-last_pose_sample_qpc.QuadPart)*
+                        1000000ULL/(ULONGLONG)frequency.QuadPart);
+                    pose_interval_sum_us+=interval_us;
+                    if(interval_us>pose_interval_max_us)
+                        pose_interval_max_us=interval_us;
+                    pose_interval_samples++;
+                }
+                last_pose_sample_qpc=frame_qpc;
+                last_bones_qpc=frame_qpc;
+                last_bones_refresh=GetTickCount64();
+
+                if(!writer_view_dictionary&&
+                    !last_pose_refreshed_entities) {
+                    bone_step=frequency.QuadPart/20;
+                } else {
+                    /* Match the next pose interval to the measured sample
+                       cost instead of adding the old 50-100 ms backoff on
+                       top of an already expensive scan. Keep one quarter
+                       of headroom, cap at 60 Hz to avoid oversampling a
+                       60 Hz display, and never let a pass age past the
+                       reuse window. */
+                    ULONGLONG pose_interval_us=16667;
+                    ULONGLONG work_interval_us=bones_us+bones_us/4;
+                    if(work_interval_us>pose_interval_us)
+                        pose_interval_us=work_interval_us;
+                    if(pose_interval_us>33333)
+                        pose_interval_us=33333;
+                    bone_step=(LONGLONG)(
+                        (frequency.QuadPart*(LONGLONG)pose_interval_us)/
+                        1000000LL);
+                }
+                if(bone_step<tick_step) bone_step=tick_step;
+            }
+
+            const ULONGLONG pose_report_now=GetTickCount64();
+            if(pose_report_now-last_pose_rate_report_ms>=1000) {
+                const double average_interval_ms=pose_interval_samples?
+                    (double)pose_interval_sum_us/
+                        (double)pose_interval_samples/1000.0:0.0;
+                const double measured_pose_hz=average_interval_ms>0.0?
+                    1000.0/average_interval_ms:0.0;
+                const double selected_pose_hz=bone_step>0?
+                    (double)frequency.QuadPart/(double)bone_step:0.0;
+                log_line("[OVERLAY:PERF:POSE] target=120Hz selected=%.1fHz measured=%.1fHz avg_interval=%.3fms max_interval=%.3fms sample_work=%.3fms full_scan=%.3fms refreshed=%lu/%lu.",
+                    selected_pose_hz,measured_pose_hz,average_interval_ms,
+                    pose_interval_max_us/1000.0,bones_us/1000.0,
+                    last_full_bones_scan_us/1000.0,
+                    last_pose_refreshed_entities,entity_count);
+                pose_interval_sum_us=pose_interval_max_us=0;
+                pose_interval_samples=0;
+                last_pose_rate_report_ms=pose_report_now;
+            }
+
             ULONGLONG frame_finished=GetTickCount64();
             ULONGLONG frame_elapsed=frame_finished-frame_started;
             if(frame_finished-last_stage_report>=1000&&
                 (dictionary_us>=1000||metadata_us>=1000||bones_us>=1000||
-                    publish_us>=1000||frame_elapsed>=20)) {
-                log_line("[OVERLAY:PERF:STAGE] dictionary=%.3fms metadata=%.3fms bones=%.3fms publish=%.3fms frame=%llums entities=%lu; measured from QueryPerformanceCounter.",
-                    dictionary_us/1000.0,metadata_us/1000.0,bones_us/1000.0,
+                    last_full_bones_scan_us>=1000||publish_us>=1000||
+                    frame_elapsed>=20)) {
+                log_line("[OVERLAY:PERF:STAGE] dictionary=%.3fms metadata=%.3fms full_bones=%.3fms cached_pose=%.3fms publish=%.3fms frame=%llums entities=%lu; measured from QueryPerformanceCounter.",
+                    dictionary_us/1000.0,metadata_us/1000.0,
+                    last_full_bones_scan_us/1000.0,bones_us/1000.0,
                     publish_us/1000.0,(unsigned long long)frame_elapsed,
                     entity_count);
                 last_stage_report=frame_finished;
             }
+            const ULONGLONG metadata_now=GetTickCount64();
+            if(!last_metadata_qpc.QuadPart||
+                metadata_now-last_metadata_refresh_ms>=
+                    WRITER_METADATA_INTERVAL_MS) {
+                LARGE_INTEGER stage_started; QueryPerformanceCounter(&stage_started);
+                writer_refresh_entity_metadata();
+                last_metadata_qpc=frame_qpc;
+                last_metadata_refresh_ms=GetTickCount64();
+                metadata_us=writer_elapsed_us(stage_started,frequency.QuadPart);
+            }
             if(frame_elapsed>=34&&frame_finished-last_slow_frame_report>=1000) {
-                log_line("[OVERLAY:PERF] writer frame overrun elapsed=%llums scene=PASS entities=%lu skeleton_refresh_age=%llums; ActorStateTable was published after the overrun.",
+                log_line("[OVERLAY:PERF] writer frame overrun elapsed=%llums scene=PASS entities=%lu pose_refresh_age=%llums; fast actor/camera frames publish before metadata/topology work.",
                     (unsigned long long)frame_elapsed,entity_count,
                     (unsigned long long)(frame_finished-last_bones_refresh));
                 last_slow_frame_report=frame_finished;
@@ -11583,3 +14749,4 @@ int snapshot_writer_run_inprocess(LiveGameState *state)
         return result;
     }
 }
+

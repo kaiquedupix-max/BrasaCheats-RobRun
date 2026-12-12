@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdarg>
 #include <cstdio>
 #include <cwchar>
@@ -13,16 +14,104 @@ namespace aimbot2 {
 namespace {
 
 constexpr float kPi = 3.14159265358979323846f;
-constexpr uint64_t kPoseFreshMs = 800;
+/* A rig or aim point older than this belongs to a character the writer has
+   stopped reading; aiming at it would chase a position nobody is at. */
+constexpr uint64_t kPoseFreshMs = 150;
 constexpr uint64_t kCameraFreshMs = 250;
+constexpr float kMaxTargetRangeMeters = 100.0f;
 constexpr int kSnapshotRetries = 8;
+/* A step older than this has been applied by the game and is in every camera
+   sample taken since, whatever the game's frame rate. */
+constexpr uint64_t kInflightWindowMs = 80;
 HANDLE g_mouse_device = INVALID_HANDLE_VALUE;
 bool g_mouse_inject_error_logged = false;
 bool g_mouse_device_failed = false;
+bool g_mouse_queue_full = false;
 uint64_t g_mouse_fail_tick = 0;
 uint64_t g_mouse_fail_since = 0;
-constexpr uint64_t kMouseRetryCooldownMs = 250;
-constexpr uint64_t kMouseHandleReopenMs = 4000;
+uint64_t g_mouse_open_attempt_tick = 0;
+uint64_t g_mouse_last_reopen_tick = 0;
+uint64_t g_mouse_last_error_log = 0;
+uint64_t g_mouse_not_found_backoff_ms = 0;
+bool g_mouse_not_found = false;
+bool g_mouse_ring_dump_started = false;
+volatile LONG g_mouse_ring_dump_active = 0;
+bool g_mouse_callback_fallback_active = false;
+bool g_mouse_callback_error_logged = false;
+constexpr uint64_t kMouseRetryCooldownMs = 50;
+constexpr uint64_t kMouseQueueFullCooldownMs = 10;
+constexpr uint64_t kMouseHandleReopenMs = 1000;
+constexpr uint64_t kMouseErrorLogIntervalMs = 1000;
+constexpr uint64_t kMouseNotFoundMaxBackoffMs = 250;
+
+DWORD WINAPI dump_mouclass_ring_thread(void *parameter)
+{
+    HANDLE device = static_cast<HANDLE>(parameter);
+    const DWORD capacity = (DWORD)(offsetof(KDRV4MC_RING_DUMP, data) +
+        KDRV4MC_RING_SIZE);
+    auto *dump = static_cast<KDRV4MC_RING_DUMP *>(
+        HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, capacity));
+    if (dump) {
+        DWORD returned = 0;
+        if (DeviceIoControl(device, IOCTL_KDRV4MC_RING_DUMP, nullptr, 0,
+                dump, capacity, &returned, nullptr) &&
+            returned >= offsetof(KDRV4MC_RING_DUMP, data)) {
+            const ULONG valid = std::min<ULONG>(dump->valid_bytes,
+                KDRV4MC_RING_SIZE);
+            wchar_t local_app_data[MAX_PATH] = {};
+            const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA",
+                local_app_data, (DWORD)_countof(local_app_data));
+            if (n && n < _countof(local_app_data) - 32) {
+                wchar_t parent[MAX_PATH] = {};
+                wchar_t directory[MAX_PATH] = {};
+                wchar_t path[MAX_PATH] = {};
+                _snwprintf_s(parent, _countof(parent), _TRUNCATE,
+                    L"%s\\BrasaCheats", local_app_data);
+                _snwprintf_s(directory, _countof(directory), _TRUNCATE,
+                    L"%s\\RobRun", parent);
+                _snwprintf_s(path, _countof(path), _TRUNCATE,
+                    L"%s\\RtcIoRing.bin", directory);
+                CreateDirectoryW(parent, nullptr);
+                CreateDirectoryW(directory, nullptr);
+                HANDLE file = CreateFileW(path, GENERIC_WRITE, 0, nullptr,
+                    CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (file != INVALID_HANDLE_VALUE) {
+                    DWORD written = 0;
+                    WriteFile(file, dump->data, valid, &written, nullptr);
+                    CloseHandle(file);
+                }
+            }
+        }
+        HeapFree(GetProcessHeap(), 0, dump);
+    }
+    CloseHandle(device);
+    InterlockedExchange(&g_mouse_ring_dump_active, 0);
+    return 0;
+}
+
+void request_mouclass_ring_dump()
+{
+    if (g_mouse_ring_dump_started ||
+        g_mouse_device == INVALID_HANDLE_VALUE) return;
+    if (InterlockedCompareExchange(&g_mouse_ring_dump_active, 1, 0) != 0)
+        return;
+    HANDLE duplicate = nullptr;
+    if (!DuplicateHandle(GetCurrentProcess(), g_mouse_device,
+            GetCurrentProcess(), &duplicate, 0, FALSE,
+            DUPLICATE_SAME_ACCESS)) {
+        InterlockedExchange(&g_mouse_ring_dump_active, 0);
+        return;
+    }
+    HANDLE thread = CreateThread(nullptr, 0, dump_mouclass_ring_thread,
+        duplicate, 0, nullptr);
+    if (!thread) {
+        CloseHandle(duplicate);
+        InterlockedExchange(&g_mouse_ring_dump_active, 0);
+        return;
+    }
+    g_mouse_ring_dump_started = true;
+    CloseHandle(thread);
+}
 
 struct Snapshot {
     ActorStateBuffer actors;
@@ -220,6 +309,29 @@ float fov_radius_px(float fov_deg, float camera_fov_y, uint32_t height)
     return wanted_tan / camera_tan * ((float)height * 0.5f);
 }
 
+/* Mouse counts per screen pixel. The injection path was calibrated at 1080p and
+   a 60-degree vertical FOV, where one count moves the view roughly one pixel.
+   When ADS narrows the FOV the same count rotates much further, so the step has
+   to shrink with tan(fov/2) or the aim overshoots and appears to drag upward.
+   Same normalisation the reference uses against tan(30 deg). With square pixels
+   the horizontal axis needs the identical ratio: tan(hfov/2)/width collapses to
+   tan(vfov/2)/height because tan(hfov/2) = tan(vfov/2) * (width/height). */
+float mouse_scale_px(float camera_fov_y, uint32_t height)
+{
+    if (!height || !std::isfinite(camera_fov_y) ||
+        camera_fov_y < 5.0f || camera_fov_y > 120.0f)
+        return 1.0f;
+    const float camera_half = camera_fov_y * (kPi / 360.0f);
+    const float tan_half = std::tan(camera_half);
+    const float reference_tan = std::tan(30.0f * (kPi / 180.0f));
+    if (!std::isfinite(tan_half) || tan_half <= 0.0f ||
+        reference_tan <= 0.0f)
+        return 1.0f;
+    float scale = (1080.0f / (float)height) * (tan_half / reference_tan);
+    if (!std::isfinite(scale)) return 1.0f;
+    return std::max(0.25f, std::min(2.0f, scale));
+}
+
 uint32_t effective_pool(const Settings &settings)
 {
     return settings.hitboxes & ~settings.ignore & kAllJointBits;
@@ -273,10 +385,11 @@ void log_pool(LogCallback log, uint64_t actor, int selected,
 
 void log_frame(LogCallback log, const Result &result, int smooth)
 {
-    emit(log, "[AIM2:FRAME] target=0x%llX joint=%d residual=%.3f dx=%.3f dy=%.3f step=%.0f,%.0f smooth=%d fov_px=%.3f actors=%u eligible=%u",
+    emit(log, "[AIM2:FRAME] target=0x%llX joint=%d residual=%.3f pred=%.3f dx=%.3f dy=%.3f step=%.0f,%.0f smooth=%d fov_px=%.3f actors=%u eligible=%u",
         (unsigned long long)result.target_addr, result.joint,
-        result.residual, result.dx, result.dy, result.step_x, result.step_y,
-        smooth, result.fov_px, result.actors, result.eligible);
+        result.residual, result.predicted_residual, result.dx, result.dy,
+        result.step_x, result.step_y, smooth, result.fov_px, result.actors,
+        result.eligible);
 }
 
 void clear_target(State &state)
@@ -289,6 +402,14 @@ void clear_target(State &state)
     state.watchdog_joint = -1;
     state.watchdog_frames = 0;
     state.watchdog_anchor_residual = 0.0f;
+    state.stall_until_ms = 0;
+}
+
+void clear_inflight(State &state)
+{
+    for (int i = 0; i < kInflightCapacity; ++i)
+        state.inflight[i].time_ms = 0;
+    state.inflight_next = 0;
 }
 
 bool point_in_view(const ImVec2 &point, uint32_t width, uint32_t height)
@@ -298,106 +419,211 @@ bool point_in_view(const ImVec2 &point, uint32_t width, uint32_t height)
         point.x < (float)width && point.y < (float)height;
 }
 
+void note_mouclass_success(LogCallback log)
+{
+    const uint64_t now = GetTickCount64();
+    if (g_mouse_fail_since && now >= g_mouse_fail_since &&
+        now - g_mouse_fail_since >= 100) {
+        emit(log, "[AIM2:INPUT] MouClass injection recovered after %llu ms",
+            (unsigned long long)(now - g_mouse_fail_since));
+    }
+    g_mouse_fail_since = 0;
+    g_mouse_fail_tick = 0;
+    g_mouse_device_failed = false;
+    g_mouse_inject_error_logged = false;
+    g_mouse_callback_error_logged = false;
+    g_mouse_last_reopen_tick = 0;
+    g_mouse_not_found = false;
+    g_mouse_not_found_backoff_ms = 0;
+    g_mouse_ring_dump_started = false;
+}
+
 } // namespace
 
 bool InitializeInput(LogCallback log)
 {
     if (g_mouse_device != INVALID_HANDLE_VALUE) return true;
+    g_mouse_open_attempt_tick = GetTickCount64();
     g_mouse_device = CreateFileW(L"\\\\.\\RtcIo",
         GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
         nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (g_mouse_device == INVALID_HANDLE_VALUE) {
-        emit(log, "[AIM2:INPUT] RtcIo device open failed win32=%lu; input disabled",
-            GetLastError());
+        const DWORD error = GetLastError();
+        const uint64_t now = GetTickCount64();
+        if (!g_mouse_fail_since) g_mouse_fail_since = now;
+        g_mouse_fail_tick = now;
+        g_mouse_device_failed = true;
+        if (!g_mouse_inject_error_logged) {
+            emit(log, "[AIM2:INPUT] RtcIo device open failed win32=%lu; movement stays off until the driver answers",
+                error);
+            g_mouse_inject_error_logged = true;
+        }
         return false;
     }
     g_mouse_inject_error_logged = false;
     g_mouse_device_failed = false;
-    g_mouse_fail_since = 0;
-    emit(log, "[AIM2:INPUT] path=MouClass device=RtcIo");
+    g_mouse_callback_fallback_active = false;
+    g_mouse_callback_error_logged = false;
+    emit(log, "[AIM2:INPUT] MouClass direct route; device=RtcIo");
     return true;
 }
 
 bool MoveRelative(int32_t dx, int32_t dy, LogCallback log)
 {
     if (dx == 0 && dy == 0) return true;
-    if (g_mouse_device == INVALID_HANDLE_VALUE) return false;
+    uint64_t now = GetTickCount64();
+    bool callback_tried = false;
+    auto try_callback_route = [&]() -> bool {
+        KDRV4MC_INJECT callback_input{};
+        callback_input.requested_count = 1;
+        callback_input.moves[0].dx = dx;
+        callback_input.moves[0].dy = dy;
+        DWORD callback_bytes = 0;
+        const BOOL callback_ok = DeviceIoControl(g_mouse_device,
+            IOCTL_KDRV4MC_INJECT_RAW, &callback_input, sizeof(callback_input),
+            &callback_input, sizeof(callback_input), &callback_bytes, nullptr);
+        if (callback_ok && callback_bytes >= 12 &&
+            callback_input.consumed >= 1) {
+            if (!g_mouse_callback_fallback_active)
+                emit(log, "[AIM2:INPUT] direct MouClass queue unavailable; callback route accepted movement");
+            g_mouse_callback_fallback_active = true;
+            g_mouse_callback_error_logged = false;
+            g_mouse_device_failed = false;
+            g_mouse_queue_full = false;
+            note_mouclass_success(log);
+            return true;
+        }
+        const DWORD callback_error = callback_ok ? ERROR_GEN_FAILURE :
+            GetLastError();
+        if (!g_mouse_callback_error_logged || !g_mouse_last_error_log ||
+            now < g_mouse_last_error_log ||
+            now - g_mouse_last_error_log >= kMouseErrorLogIntervalMs) {
+            emit(log, "[AIM2:INPUT] callback route unavailable win32=%lu consumed=%lu bytes=%lu",
+                callback_error, (unsigned long)callback_input.consumed,
+                callback_bytes);
+            g_mouse_callback_error_logged = true;
+        }
+        return false;
+    };
+
+    if (g_mouse_callback_fallback_active) {
+        callback_tried = true;
+        if (try_callback_route()) return true;
+        g_mouse_callback_fallback_active = false;
+    }
+
     if (g_mouse_device_failed) {
-        const uint64_t now = GetTickCount64();
-        if (now - g_mouse_fail_tick < kMouseRetryCooldownMs) return false;
-        if (g_mouse_fail_since && now - g_mouse_fail_since >= kMouseHandleReopenMs) {
-            /* A driver service restart replaces the device object behind this
-               handle, so every IOCTL on it keeps failing with a stale status.
-               Re-open once the outage stops looking transient. */
-            CloseHandle(g_mouse_device);
+        const uint64_t cooldown = g_mouse_not_found ?
+            g_mouse_not_found_backoff_ms :
+            (g_mouse_queue_full ? kMouseQueueFullCooldownMs
+                : kMouseRetryCooldownMs);
+        if (now < g_mouse_fail_tick || now - g_mouse_fail_tick < cooldown)
+            return false;
+
+        const bool reopen_due = g_mouse_fail_since &&
+            now >= g_mouse_fail_since &&
+            now - g_mouse_fail_since >= kMouseHandleReopenMs &&
+            (!g_mouse_last_reopen_tick ||
+                now < g_mouse_last_reopen_tick ||
+                now - g_mouse_last_reopen_tick >= kMouseHandleReopenMs);
+        if (reopen_due) {
+            /* A stale user-mode handle can keep returning NOT_FOUND after the
+               kernel device has been resolved again. Reopen it quickly and
+               reset the callback/queue state before the next injection.
+               Limit this recovery to once per second during a persistent
+               outage; otherwise every failed frame closes a freshly reopened
+               handle again. */
+            if (g_mouse_device != INVALID_HANDLE_VALUE)
+                CloseHandle(g_mouse_device);
             g_mouse_device = INVALID_HANDLE_VALUE;
-            g_mouse_fail_since = 0;
-            InitializeInput(log);
+            g_mouse_last_reopen_tick = now;
+            g_mouse_open_attempt_tick = 0;
+            g_mouse_queue_full = false;
+            g_mouse_callback_fallback_active = false;
+            g_mouse_callback_error_logged = false;
+            emit(log, "[AIM2:INPUT] reopening RtcIo handle after persistent MouClass failure");
+        }
+        if (g_mouse_device == INVALID_HANDLE_VALUE) {
+            if (g_mouse_open_attempt_tick &&
+                now >= g_mouse_open_attempt_tick &&
+                now - g_mouse_open_attempt_tick < kMouseRetryCooldownMs)
+                return false;
+            if (!InitializeInput(log))
+                return false;
         }
         g_mouse_device_failed = false;
         g_mouse_inject_error_logged = false;
-        emit(log, "[AIM2:INPUT] retrying MouClass injection after cooldown");
+    } else if (g_mouse_device == INVALID_HANDLE_VALUE) {
+        if (g_mouse_open_attempt_tick &&
+            now >= g_mouse_open_attempt_tick &&
+            now - g_mouse_open_attempt_tick < kMouseRetryCooldownMs)
+            return false;
+        if (!InitializeInput(log))
+            return false;
     }
 
+    /* Prefer the direct queue; the service-callback IOCTL is a fallback only
+       when the queue resolver reports its known transient failure statuses. */
     KDRV4MC_INJECT input{};
     input.requested_count = 1;
     input.moves[0].dx = dx;
     input.moves[0].dy = dy;
     DWORD returned = 0;
-    const BOOL ok_svc = DeviceIoControl(g_mouse_device, IOCTL_KDRV4MC_INJECT_RAW,
+    const BOOL ok = DeviceIoControl(g_mouse_device, IOCTL_KDRV4MC_INJECT,
         &input, sizeof(input), &input, sizeof(input), &returned, nullptr);
-    const DWORD svc_err = ok_svc ? 0 : GetLastError();
-    const ULONG svc_consumed = input.consumed;
-
-    if (ok_svc && returned >= 12 && svc_consumed >= 1) {
-        static uint64_t last_diag_ms = 0;
-        const uint64_t now = GetTickCount64();
-        if (!last_diag_ms || now - last_diag_ms >= 500) {
-            emit(log, "[AIM2:INJECT] svc OK consumed=%lu dx=%ld dy=%ld bytes=%lu",
-                svc_consumed, (long)dx, (long)dy, returned);
-            last_diag_ms = now;
-        }
-        if (g_mouse_fail_since) {
-            emit(log, "[AIM2:INPUT] inject recovered after %llu ms (path=service)",
-                (unsigned long long)(GetTickCount64() - g_mouse_fail_since));
-            g_mouse_fail_since = 0;
-        }
+    if (ok && returned >= 12 && input.consumed >= 1) {
+        g_mouse_callback_fallback_active=false;
+        note_mouclass_success(log);
         return true;
     }
 
-    if (!g_mouse_inject_error_logged) {
-        emit(log, "[AIM2:INPUT] RtcIo service-callback failed ok=%d win32=%lu consumed=%lu bytes=%lu; trying INJECT_BUFFERED",
-            ok_svc ? 1 : 0, svc_err, (unsigned long)svc_consumed, returned);
+    DWORD error = ok ? ERROR_GEN_FAILURE : GetLastError();
+    if ((error == ERROR_NOT_FOUND || error == ERROR_DATA_CHECKSUM_ERROR) &&
+        !callback_tried) {
+        callback_tried = true;
+        if (try_callback_route()) return true;
     }
-
-    input = {};
-    input.requested_count = 1;
-    input.moves[0].dx = dx;
-    input.moves[0].dy = dy;
-    returned = 0;
-    const BOOL ok_buf = DeviceIoControl(g_mouse_device, IOCTL_KDRV4MC_INJECT,
-        &input, sizeof(input), &input, sizeof(input), &returned, nullptr);
-    if (ok_buf && returned >= 12 && input.consumed >= 1) {
-        if (!g_mouse_inject_error_logged) {
-            emit(log, "[AIM2:INPUT] INJECT_BUFFERED fallback OK consumed=%lu", input.consumed);
-            g_mouse_inject_error_logged = true;
+    /* DeviceIoControl may take a substantial part of a frame to fail. Start
+       the retry cooldown when the request actually returns, not when it was
+       submitted, or a slow failure can trigger an immediate retry storm. */
+    now = GetTickCount64();
+    /* ERROR_NO_SYSTEM_RESOURCES (1450) is the driver reporting a full MouClass
+       ring: the raw input thread is behind, not a dead device. */
+    g_mouse_queue_full = error == ERROR_NO_SYSTEM_RESOURCES;
+    const bool first_not_found = error == ERROR_NOT_FOUND &&
+        !g_mouse_not_found;
+    if (error == ERROR_NOT_FOUND) {
+        if (!g_mouse_not_found_backoff_ms) {
+            g_mouse_not_found_backoff_ms = kMouseRetryCooldownMs;
+        } else {
+            g_mouse_not_found_backoff_ms = std::min<uint64_t>(
+                g_mouse_not_found_backoff_ms * 2,
+                kMouseNotFoundMaxBackoffMs);
         }
-        if (g_mouse_fail_since) {
-            emit(log, "[AIM2:INPUT] inject recovered after %llu ms (path=buffered)",
-                (unsigned long long)(GetTickCount64() - g_mouse_fail_since));
-            g_mouse_fail_since = 0;
-        }
-        return true;
+        g_mouse_not_found = true;
+        request_mouclass_ring_dump();
+    } else {
+        g_mouse_not_found = false;
+        g_mouse_not_found_backoff_ms = 0;
     }
-
-    if (!g_mouse_inject_error_logged) {
-        emit(log, "[AIM2:INPUT] both paths failed svc=%d/%lu buf=%d/%lu; input disabled",
-            ok_svc ? 1 : 0, svc_err, ok_buf ? 1 : 0, ok_buf ? 0UL : GetLastError());
+    if (first_not_found) {
+        emit(log, "[AIM2:INPUT] MouClass returned NOT_FOUND; retrying after %llu ms (cap %llu ms); stale handles reopen at most once per %llu ms; ring dump requested at %%LOCALAPPDATA%%\\BrasaCheats\\RobRun\\RtcIoRing.bin",
+            (unsigned long long)g_mouse_not_found_backoff_ms,
+            (unsigned long long)kMouseNotFoundMaxBackoffMs,
+            (unsigned long long)kMouseHandleReopenMs);
+    }
+    if (!g_mouse_inject_error_logged || !g_mouse_last_error_log ||
+        now < g_mouse_last_error_log ||
+        now - g_mouse_last_error_log >= kMouseErrorLogIntervalMs) {
+        emit(log, "[AIM2:INPUT] MouClass inject failed ok=%d win32=%lu consumed=%lu bytes=%lu",
+            ok ? 1 : 0, error, (unsigned long)input.consumed, returned);
         g_mouse_inject_error_logged = true;
+        g_mouse_last_error_log = now;
     }
-    if (!g_mouse_fail_since) g_mouse_fail_since = GetTickCount64();
+    if (!g_mouse_fail_since) g_mouse_fail_since = now;
     g_mouse_device_failed = true;
-    g_mouse_fail_tick = GetTickCount64();
+    g_mouse_fail_tick = now;
+    g_mouse_callback_fallback_active = false;
     return false;
 }
 
@@ -408,7 +634,18 @@ void ShutdownInput()
         g_mouse_device = INVALID_HANDLE_VALUE;
     }
     g_mouse_device_failed = false;
+    g_mouse_queue_full = false;
     g_mouse_fail_since = 0;
+    g_mouse_fail_tick = 0;
+    g_mouse_open_attempt_tick = 0;
+    g_mouse_last_reopen_tick = 0;
+    g_mouse_inject_error_logged = false;
+    g_mouse_callback_fallback_active = false;
+    g_mouse_callback_error_logged = false;
+    g_mouse_last_error_log = 0;
+    g_mouse_not_found_backoff_ms = 0;
+    g_mouse_not_found = false;
+    g_mouse_ring_dump_started = false;
 }
 
 Settings DefaultSettings()
@@ -425,6 +662,7 @@ Settings DefaultSettings()
     settings.role_police = -1;
     settings.role_civilian = -1;
     settings.ignore_downed = false;
+    settings.only_visible = false;
     return settings;
 }
 
@@ -479,6 +717,9 @@ void LoadSettings(const wchar_t *ini_path, Settings &settings)
     GetPrivateProfileStringW(L"Aim2", L"IgnoreDowned", L"0", text,
         (DWORD)_countof(text), ini_path);
     settings.ignore_downed = wcstol(text, nullptr, 10) != 0;
+    GetPrivateProfileStringW(L"Aim2", L"OnlyVisible", L"0", text,
+        (DWORD)_countof(text), ini_path);
+    settings.only_visible = wcstol(text, nullptr, 10) != 0;
     GetPrivateProfileStringW(L"Aim2", L"ShowFov", L"1", text,
         (DWORD)_countof(text), ini_path);
     settings.show_fov = wcstol(text, nullptr, 10) != 0;
@@ -555,6 +796,7 @@ bool SaveSettings(const wchar_t *ini_path, const Settings &source)
     write(L"IgnoreClan", settings.ignore_clan ? L"1" : L"0");
     write(L"IgnoreCivilian", settings.ignore_civilian ? L"1" : L"0");
     write(L"IgnoreDowned", settings.ignore_downed ? L"1" : L"0");
+    write(L"OnlyVisible", settings.only_visible ? L"1" : L"0");
     write(L"ShowFov", settings.show_fov ? L"1" : L"0");
     static const wchar_t *priority_names[] = {
         L"crosshair", L"character", L"balanced"};
@@ -763,6 +1005,9 @@ bool DrawSettings(Settings &settings, bool english, ImTextureID mannequin,
             &settings.ignore_civilian)) changed = true;
         if (ImGui::Checkbox(english ? "Ignore downed" : "Ignorar derrubados",
             &settings.ignore_downed)) changed = true;
+        if (ImGui::Checkbox("Visible targets only",
+            &settings.only_visible)) changed = true;
+        ImGui::TextDisabled("Uses IsVisible; no separate occlusion test.");
         ImGui::TextDisabled(english ? "Role mapping: police=%d civilian=%d (Aim2 ini)" :
             "Mapa de fun\xc3\xa7\xc3\xa3o: policial=%d civil=%d (ini Aim2)",
             settings.role_police, settings.role_civilian);
@@ -819,6 +1064,7 @@ void Update(State &state, const Settings &settings, LiveGameState *shared,
         state.active_previous = false;
         state.last_camera_sequence = 0;
         clear_target(state);
+        clear_inflight(state);
         result.active = false;
         state.last_result = result;
         return;
@@ -951,11 +1197,53 @@ void Update(State &state, const Settings &settings, LiveGameState *shared,
     uint32_t eligible_joint_count = 0;
     static uint64_t filter_log_ms[ESP_ACTOR_CAPACITY] = {};
     static uint64_t filter_log_addr[ESP_ACTOR_CAPACITY] = {};
+    static uint64_t distance_log_ms[ESP_ACTOR_CAPACITY] = {};
+    static uint64_t distance_log_addr[ESP_ACTOR_CAPACITY] = {};
+
+    struct GateTally {
+        uint32_t pose_found = 0, pose_stale = 0, pose_fallback = 0,
+            pose_short = 0, pose_novalid = 0;
+        uint32_t mask_skip = 0, proj_skip = 0, view_skip = 0,
+            radius_skip = 0, joints_ok = 0;
+        float min_score = INFINITY;
+    } gate;
 
     for (uint32_t i = 0; i < actor_count; ++i) {
         const auto &actor = actors.e[i];
+        float actor_distance=actor.dist;
+        bool actor_distance_valid=actor.has_distance!=0&&
+            std::isfinite(actor_distance)&&actor_distance>=0.0f;
+        const ActorStateTable &actor_state=snapshot.actors.actors;
+        if(!actor_distance_valid&&actor_state.has_local&&
+            finite3(actor_state.local_pos)&&
+            (std::fabs(actor_state.local_pos.x)>0.01f||
+             std::fabs(actor_state.local_pos.y)>0.01f||
+             std::fabs(actor_state.local_pos.z)>0.01f)&&
+            finite3(actor.pos)) {
+            const float dx=actor.pos.x-actor_state.local_pos.x;
+            const float dy=actor.pos.y-actor_state.local_pos.y;
+            const float dz=actor.pos.z-actor_state.local_pos.z;
+            const float derived=std::sqrt(dx*dx+dy*dy+dz*dz);
+            if(std::isfinite(derived)) {
+                actor_distance=derived;
+                actor_distance_valid=true;
+            }
+        }
+        const char *distance_reject=!actor_distance_valid?
+            "no_valid_distance":actor_distance>kMaxTargetRangeMeters?
+            "over_100m":"none";
+        if(distance_log_addr[i]!=actor.addr||!distance_log_ms[i]||
+            now_ms<distance_log_ms[i]||now_ms-distance_log_ms[i]>=1000) {
+            emit(log,"[AIM2:DISTANCE] actor=0x%llX valid=%d meters=%.2f source=%s reject=%s",
+                (unsigned long long)actor.addr,actor_distance_valid?1:0,
+                actor_distance,actor.has_distance?"writer":"local_origin",
+                distance_reject);
+            distance_log_addr[i]=actor.addr;
+            distance_log_ms[i]=now_ms;
+        }
         if (!actor.addr || actor.is_local || !finite3(actor.pos) ||
-            !std::isfinite(actor.dist) || actor.dist < 0.0f)
+            !actor_distance_valid || actor_distance<0.0f ||
+            actor_distance > kMaxTargetRangeMeters)
             continue;
 
         /* typed_role: 1=cop, 2=robber, 3=citizen, 4=settler, 0=unknown */
@@ -972,68 +1260,146 @@ void Update(State &state, const Settings &settings, LiveGameState *shared,
         const bool ignore_clan = settings.ignore_clan && clan;
         const bool downed = settings.ignore_downed &&
             snapshot.actors.downed[i] == 2;
+        const uint8_t visibility = snapshot.actors.overlay_visibility[i];
+        const bool visibility_rejected = settings.only_visible &&
+            visibility != 1;
         const char *filter_reason = police ? "police" :
             civilian ? "civilian" : ignore_party ? "party" :
             ignore_clan ? "clan" : downed ? "downed" :
-            snapshot.actors.downed[i] == 3 ? "dead" : "none";
+            snapshot.actors.downed[i] == 3 ? "dead" :
+            visibility_rejected ? (visibility == 2 ? "not_visible" :
+                "visibility_unknown") : "none";
         if (filter_log_addr[i] != actor.addr || !filter_log_ms[i] ||
             now_ms < filter_log_ms[i] || now_ms-filter_log_ms[i] >= 1000) {
-            emit(log, "[AIM2:FILTER] actor=0x%llX typed_role=%d party=%d clan=%d excluded=%s",
+            emit(log, "[AIM2:FILTER] actor=0x%llX typed_role=%d party=%d clan=%d visible=%u only_visible=%d excluded=%s",
                 (unsigned long long)actor.addr, typed_role, party ? 1 : 0,
-                clan ? 1 : 0, filter_reason);
+                clan ? 1 : 0, (unsigned)visibility,
+                settings.only_visible ? 1 : 0, filter_reason);
             filter_log_addr[i] = actor.addr;
             filter_log_ms[i] = now_ms;
         }
         if (police || civilian || ignore_party || ignore_clan || downed ||
-            snapshot.actors.downed[i] == 3)
+            snapshot.actors.downed[i] == 3 || visibility_rejected)
             continue;
 
         const LivePoseRecord *pose = find_pose(snapshot, actors, i);
-        if (!pose || !pose->valid || pose->rig.fallback ||
-            pose->rig.count < 4 || !pose->updated_ms ||
-            now_ms < pose->updated_ms || now_ms - pose->updated_ms >= kPoseFreshMs)
-            continue;
+        const bool pose_valid = pose && pose->valid && !pose->rig.fallback &&
+            pose->rig.count >= 4 && pose->updated_ms &&
+            now_ms >= pose->updated_ms && now_ms - pose->updated_ms < kPoseFreshMs;
+        if (pose) {
+            const bool pose_fresh = pose->updated_ms &&
+                now_ms >= pose->updated_ms &&
+                now_ms - pose->updated_ms < kPoseFreshMs;
+            ++gate.pose_found;
+            if (!pose_fresh) ++gate.pose_stale;
+            else if (pose->rig.fallback) ++gate.pose_fallback;
+            else if (pose->rig.count < 4) ++gate.pose_short;
+            else if (!pose->valid) ++gate.pose_novalid;
+        }
 
         int actor_joints[(int)kJointCount] = {};
         ImVec2 actor_screens[(int)kJointCount] = {};
         uint32_t actor_joint_count = 0;
         float actor_best_score = INFINITY;
 
-        for (uint32_t joint = 0; joint < kJointCount; ++joint) {
-            if (!(pool_mask & (1u << joint)) ||
-                !(pose->rig.valid_mask & (1u << joint)))
-                continue;
-            const Vec3 raw = pose->rig.position[joint];
-            if (!finite3(raw)) continue;
+        if (pose_valid) {
+            for (uint32_t joint = 0; joint < kJointCount; ++joint) {
+                if (!(pool_mask & (1u << joint)) ||
+                    !(pose->rig.valid_mask & (1u << joint))) {
+                    ++gate.mask_skip;
+                    continue;
+                }
+                const Vec3 raw = pose->rig.position[joint];
+                if (!finite3(raw)) continue;
+                ImVec2 screen{};
+                if (!study2::Project(camera,
+                    study2::Vec3{raw.x, raw.y, raw.z}, screen)) {
+                    ++gate.proj_skip;
+                    continue;
+                }
+                if (!point_in_view(screen, camera.width, camera.height)) {
+                    ++gate.view_skip;
+                    continue;
+                }
+                const float dx = screen.x - center_x;
+                const float dy = screen.y - center_y;
+                const float score = std::sqrt(dx * dx + dy * dy);
+                if (!std::isfinite(score) || score > radius) {
+                    ++gate.radius_skip;
+                    continue;
+                }
+                ++gate.joints_ok;
+                if (score < gate.min_score) gate.min_score = score;
+                actor_joints[actor_joint_count] = (int)joint;
+                actor_screens[actor_joint_count] = screen;
+                ++actor_joint_count;
+                if (score < actor_best_score) actor_best_score = score;
+            }
+        }
+        /* The writer's fallback point is head-oriented; only use it when head
+           is among the selected joints, never to override another hitbox. */
+        if (!actor_joint_count && (pool_mask & (1u << 4)) && pose &&
+            pose->aim_point_valid &&
+            pose->point_updated_ms && now_ms >= pose->point_updated_ms &&
+            now_ms - pose->point_updated_ms < kPoseFreshMs &&
+            finite3(pose->aim_point)) {
             ImVec2 screen{};
-            if (!study2::Project(camera,
-                study2::Vec3{raw.x, raw.y, raw.z}, screen) ||
-                !point_in_view(screen, camera.width, camera.height))
-                continue;
-            const float dx = screen.x - center_x;
-            const float dy = screen.y - center_y;
-            const float score = std::sqrt(dx * dx + dy * dy);
-            if (!std::isfinite(score) || score > radius) continue;
-            actor_joints[actor_joint_count] = (int)joint;
-            actor_screens[actor_joint_count] = screen;
-            ++actor_joint_count;
-            if (score < actor_best_score) actor_best_score = score;
+            if (study2::Project(camera,
+                study2::Vec3{pose->aim_point.x, pose->aim_point.y,
+                    pose->aim_point.z}, screen) &&
+                point_in_view(screen, camera.width, camera.height)) {
+                const float dx = screen.x - center_x;
+                const float dy = screen.y - center_y;
+                const float score = std::sqrt(dx * dx + dy * dy);
+                if (std::isfinite(score) && score <= radius) {
+                    actor_joints[0] = 4;
+                    actor_screens[0] = screen;
+                    actor_joint_count = 1;
+                    actor_best_score = score;
+                    ++gate.joints_ok;
+                    if (score < gate.min_score) gate.min_score = score;
+                }
+            }
+        }
+        if (!actor_joint_count && !pose_valid &&
+            (pool_mask & (1u << 4))) {
+            Vec3 head_est = actor.pos;
+            if (actor.has_head && finite3(actor.head))
+                head_est = actor.head;
+            else
+                head_est.y += 1.65f;
+            if (finite3(head_est)) {
+                ImVec2 screen{};
+                if (study2::Project(camera,
+                    study2::Vec3{head_est.x, head_est.y, head_est.z}, screen) &&
+                    point_in_view(screen, camera.width, camera.height)) {
+                    const float dx = screen.x - center_x;
+                    const float dy = screen.y - center_y;
+                    const float score = std::sqrt(dx * dx + dy * dy);
+                    if (std::isfinite(score) && score <= radius) {
+                        actor_joints[0] = 4;
+                        actor_screens[0] = screen;
+                        actor_joint_count = 1;
+                        actor_best_score = score;
+                    }
+                }
+            }
         }
 
         if (!actor_joint_count) continue;
         ++result.eligible;
         float actor_priority_score=actor_best_score;
-        if(settings.priority==1) actor_priority_score=actor.dist;
+        if(settings.priority==1) actor_priority_score=actor_distance;
         else if(settings.priority==2)
             actor_priority_score=0.5f*(actor_best_score/radius)+
-                0.5f*(actor.dist/50.0f);
+                0.5f*(actor_distance/50.0f);
         const bool better = actor_priority_score < best_score ||
             (actor_priority_score == best_score &&
                 (settings.priority==1?actor_best_score<best_screen_score:
-                    actor.dist<best_distance));
+                    actor_distance<best_distance));
         if (!better) continue;
         best_score = actor_priority_score;
-        best_distance = actor.dist;
+        best_distance = actor_distance;
         best_screen_score = actor_best_score;
         best_addr = actor.addr;
         best_pose = pose;
@@ -1044,7 +1410,38 @@ void Update(State &state, const Settings &settings, LiveGameState *shared,
             actor_joint_count * sizeof(eligible_screens[0]));
     }
 
-    if (!best_addr || !best_pose || !eligible_joint_count) {
+    {
+        static GateTally acc;
+        static uint32_t frames;
+        static uint64_t gate_flush_ms;
+        acc.pose_found += gate.pose_found;
+        acc.pose_stale += gate.pose_stale;
+        acc.pose_fallback += gate.pose_fallback;
+        acc.pose_short += gate.pose_short;
+        acc.pose_novalid += gate.pose_novalid;
+        acc.mask_skip += gate.mask_skip;
+        acc.proj_skip += gate.proj_skip;
+        acc.view_skip += gate.view_skip;
+        acc.radius_skip += gate.radius_skip;
+        acc.joints_ok += gate.joints_ok;
+        if (gate.min_score < acc.min_score) acc.min_score = gate.min_score;
+        ++frames;
+        if (!gate_flush_ms || now_ms < gate_flush_ms ||
+            now_ms - gate_flush_ms >= 1000) {
+            emit(log, "[AIM2:GATE] frames=%u poses=%u pool=0x%X found=%u stale=%u fallback=%u short=%u novalid=%u mask=%u proj=%u view=%u radius=%u ok=%u min=%.1f fov_px=%.1f actors=%u",
+                frames, snapshot.pose_count, pool_mask, acc.pose_found,
+                acc.pose_stale, acc.pose_fallback, acc.pose_short,
+                acc.pose_novalid, acc.mask_skip, acc.proj_skip,
+                acc.view_skip, acc.radius_skip, acc.joints_ok,
+                std::isfinite(acc.min_score) ? acc.min_score : -1.0f,
+                radius, actor_count);
+            gate_flush_ms = now_ms;
+            acc = GateTally{};
+            frames = 0;
+        }
+    }
+
+    if (!best_addr || !eligible_joint_count) {
         clear_target(state);
         log_frame(log, result, settings.smooth);
         state.last_result = result;
@@ -1101,13 +1498,51 @@ void Update(State &state, const Settings &settings, LiveGameState *shared,
         return;
     }
 
+    /* Scale pixels to mouse counts for the current FOV. Without this the aimbot
+       over-rotates in ADS (narrow FOV) and undershoots when zoomed out. */
+    const float mouse_scale = mouse_scale_px(camera_source.fov_y,
+        camera_source.height);
+    {
+        static float last_mouse_scale = 0.0f;
+        if (fabsf(mouse_scale - last_mouse_scale) > 0.05f) {
+            emit(log, "[AIM2:FOVSCALE] fov=%.3f height=%u scale=%.4f",
+                camera_source.fov_y, camera_source.height, mouse_scale);
+            last_mouse_scale = mouse_scale;
+        }
+    }
+
+    /* Counts injected after the camera sample was read are not in that sample
+       yet — the game applies them on its next frame. Sizing the next step from
+       the raw residual re-sends the same correction several times before the
+       camera answers, which is the overshoot and jitter in the frame log. */
+    float inflight_x = 0.0f;
+    float inflight_y = 0.0f;
+    for (int i = 0; i < kInflightCapacity; ++i) {
+        InflightStep &entry = state.inflight[i];
+        if (!entry.time_ms) continue;
+        if (now_ms < entry.time_ms || now_ms - entry.time_ms > kInflightWindowMs) {
+            entry.time_ms = 0;
+            continue;
+        }
+        if (entry.time_ms > camera_source.sampled_ms) {
+            inflight_x += entry.x;
+            inflight_y += entry.y;
+        }
+    }
+    const float aim_dx = result.dx - inflight_x / mouse_scale;
+    const float aim_dy = result.dy - inflight_y / mouse_scale;
+    const float aim_residual = std::sqrt(aim_dx * aim_dx + aim_dy * aim_dy);
+    result.predicted_residual = aim_residual;
+
     /* sub-pixel dead zone: remainder accumulates toward 1px and fires, then
        corrects in the opposite direction, repeating — oscillation at low smooth.
        When within 1px, hold and clear remainder so it cannot build up. */
-    if (result.residual < 1.0f) {
+    if (aim_residual < 1.0f) {
         state.remainder_x = 0.0f;
         state.remainder_y = 0.0f;
         result.step_x = result.step_y = 0.0f;
+        state.stall_until_ms = 0;
+        state.watchdog_frames = 0;
         log_frame(log, result, settings.smooth);
         state.last_result = result;
         return;
@@ -1117,10 +1552,10 @@ void Update(State &state, const Settings &settings, LiveGameState *shared,
        fov_scale = radius / fov_half_tan ≈ radius (already in pixels at screen edge). */
     const float spread_px_x = std::isfinite(settings.spread_x) ? settings.spread_x * radius : 0.0f;
     const float spread_px_y = std::isfinite(settings.spread_y) ? settings.spread_y * radius : 0.0f;
-    const float raw_step_x = result.dx / (float)std::max(1,
-        std::min(20, settings.smooth)) + state.remainder_x - spread_px_x;
-    const float raw_step_y = result.dy / (float)std::max(1,
-        std::min(20, settings.smooth)) + state.remainder_y - spread_px_y;
+    const float raw_step_x = (aim_dx / (float)std::max(1,
+        std::min(20, settings.smooth))) * mouse_scale + state.remainder_x - spread_px_x;
+    const float raw_step_y = (aim_dy / (float)std::max(1,
+        std::min(20, settings.smooth))) * mouse_scale + state.remainder_y - spread_px_y;
     const float trunc_x = std::trunc(raw_step_x);
     const float trunc_y = std::trunc(raw_step_y);
     state.remainder_x = raw_step_x - trunc_x;
@@ -1128,26 +1563,44 @@ void Update(State &state, const Settings &settings, LiveGameState *shared,
     result.step_x = std::max(-64.0f, std::min(64.0f, trunc_x));
     result.step_y = std::max(-64.0f, std::min(64.0f, trunc_y));
 
-    if (state.watchdog_target != best_addr || state.watchdog_joint != selected) {
+    const bool watchdog_target_changed =
+        state.watchdog_target != best_addr ||
+        state.watchdog_joint != selected;
+    if (watchdog_target_changed) {
         state.watchdog_target = best_addr;
         state.watchdog_joint = selected;
         state.watchdog_frames = 0;
         state.watchdog_anchor_residual = result.residual;
-    } else if (++state.watchdog_frames >= 3) {
-        if (result.residual > state.watchdog_anchor_residual * 0.8f) {
-            state.stall_until_ms = now_ms + 2000;
-            emit(log, "[AIM2:STALL] residual=%.3f prev=%.3f step=%.0f,%.0f fov_px=%.3f smooth=%d",
-                result.residual, state.watchdog_anchor_residual,
-                result.step_x, result.step_y, radius, settings.smooth);
-        }
-        state.watchdog_anchor_residual = result.residual;
-        state.watchdog_frames = 0;
     }
 
     if (result.step_x != 0.0f || result.step_y != 0.0f) {
         result.input_attempted = true;
         result.input_accepted = MoveRelative((int32_t)result.step_x,
             (int32_t)result.step_y, log);
+        if (result.input_accepted) {
+            InflightStep &entry =
+                state.inflight[state.inflight_next % kInflightCapacity];
+            state.inflight_next++;
+            entry.time_ms = now_ms;
+            entry.x = result.step_x;
+            entry.y = result.step_y;
+            state.stall_until_ms = 0;
+            state.watchdog_frames = 0;
+            state.watchdog_anchor_residual = result.residual;
+        } else {
+            if (watchdog_target_changed || !state.stall_until_ms ||
+                now_ms >= state.stall_until_ms) {
+                emit(log, "[AIM2:STALL] input rejected target=0x%llX joint=%d step=%.0f,%.0f",
+                    (unsigned long long)best_addr,selected,
+                    result.step_x,result.step_y);
+            }
+            state.stall_until_ms = now_ms + 750;
+            if (state.watchdog_frames < UINT32_MAX)
+                state.watchdog_frames++;
+        }
+    } else {
+        state.stall_until_ms = 0;
+        state.watchdog_frames = 0;
     }
 
     log_frame(log, result, settings.smooth);

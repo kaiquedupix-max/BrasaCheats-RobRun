@@ -1,4 +1,4 @@
-// ROB RUN / Unity IL2CPP v39 - Discord framebuffer ESP with MouClass input.
+﻿// ROB RUN / Unity IL2CPP v39 - Discord framebuffer ESP with MouClass input.
 // The desktop surface is shown only for the interactive settings menu.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -28,6 +28,7 @@
 #include <unordered_map>
 #include "live_state.h"
 #include "study2_esp.h"
+#include "weapon_icon_tex.h"
 #include "aimbot2.h"
 #include "study2_recoil.h"
 #include "third_party/imgui/imgui.h"
@@ -101,6 +102,8 @@ int64_t g_actor_qpc = 0;
 int64_t g_pose_qpc = 0;
 uint64_t g_last_pose_sequence = 0;
 uint64_t g_pose_context_model = 0, g_pose_context_dictionary = 0;
+int64_t g_pose_scene_epoch = -1;
+int32_t g_pose_scene_ready = 0;
 PoseDictionaryStats g_pose_stats = {};
 struct PoseIdentity {
     uint64_t addr;
@@ -111,8 +114,12 @@ struct PoseIdentity {
 };
 struct PoseIdentityHash {
     size_t operator()(const PoseIdentity &key) const {
-        const uint64_t value=key.entity_id?
-            (uint64_t)key.entity_id^0x9E3779B97F4A7C15ULL:key.addr;
+        uint64_t value=key.addr+0x9E3779B97F4A7C15ULL;
+        value^=(uint64_t)key.entity_id+0x9E3779B97F4A7C15ULL+
+            (value<<6)+(value>>2);
+        value^=value>>30; value*=0xBF58476D1CE4E5B9ULL;
+        value^=value>>27; value*=0x94D049BB133111EBULL;
+        value^=value>>31;
         return (size_t)(value^(value>>32));
     }
 };
@@ -147,6 +154,7 @@ IDCompositionDevice *g_dcomp = nullptr;
 IDCompositionTarget *g_dcomp_target = nullptr;
 IDCompositionVisual *g_visual = nullptr;
 FILE *g_log = nullptr;
+wchar_t g_diagnostic_log_paths[2][MAX_PATH] = {};
 wchar_t g_config_path[MAX_PATH] = {};
 char g_config_status[96] = "not loaded";
 int g_language=0; /* 0 Portuguese, 1 English */
@@ -163,8 +171,11 @@ bool g_focus_menu_next_frame=false;
 bool g_aim_enabled=false, g_aim_show_fov=false;
 float g_aim_fov_px=120.0f;
 bool g_boxes = false, g_skeleton=false, g_names = false, g_distance = false, g_weapons = false;
+bool g_weapon_icons = true;
+float g_weapon_icon_size = 14.0f;
 bool g_esp_enabled=false;
-bool g_show_health_bar=false, g_show_head_dot=false, g_pose_fallback=false;
+bool g_show_health_bar=false, g_show_armor_bar=true;
+bool g_show_head_dot=false, g_pose_fallback=false;
 bool g_adaptive_boxes=false, g_show_offscreen=false, g_show_states=false;
 bool g_show_diagnostic_hud=false;
 bool g_show_vehicle_state=false, g_show_dead=false;
@@ -278,6 +289,9 @@ int g_box_style = 0;
 float g_box_thickness=1.5f, g_skeleton_thickness=1.35f;
 float g_fallback_height=1.75f, g_offscreen_range=1000.0f;
 bool g_box_fill=false;
+bool g_glow=false;
+float g_glow_radius=6.0f, g_glow_opacity=0.4f;
+ImVec4 g_glow_color_v=ImVec4(0.0f,0.0f,0.0f,0.0f);
 bool g_radar_enabled=false, g_radar_rotate=false;
 float g_radar_size=180.0f, g_radar_range=250.0f, g_radar_opacity=0.55f;
 float g_radar_dot_size=4.0f, g_radar_x=150.0f, g_radar_y=190.0f;
@@ -323,7 +337,7 @@ static constexpr float kFontScaleStartDist = 150.0f;
 static inline bool entitlement_check() { return true; }
 static char g_license_token[256] = {}; /* --license-token arg, ignored */
 
-/* V6: per-entity fade in/out â€” addr â†’ first-seen tick (ms) */
+/* V6: per-entity fade in/out Ã¢â‚¬â€ addr Ã¢â€ â€™ first-seen tick (ms) */
 static std::unordered_map<uint64_t,uint64_t> g_entity_first_seen;
 static constexpr float kFadeMs = 150.0f;
 
@@ -679,7 +693,7 @@ static void discord_fb_publish(uint64_t now_ms)
         if(!discord_fb_connect(g_target_pid,now_ms)) return;
         last_report_frames=0;
     }
-    if(now_ms-g_discord_fb_last_publish_ms<33) return;
+    if(now_ms-g_discord_fb_last_publish_ms<8) return;
 
     const UINT target_width=g_discord_fb_header->Width;
     const UINT target_height=g_discord_fb_header->Height;
@@ -732,11 +746,48 @@ static void discord_fb_publish(uint64_t now_ms)
         for (UINT i = 0; i < actor_count; ++i) {
             const auto &actor = g_actor_state.e[i];
             if (!actor.addr || actor.is_local) continue;
-            if (!g_copy.pose_valid[i]) continue;
             if (g_copy.downed[i] == 3) continue; // dead
             if (!g_show_downed && g_copy.downed[i] == 2) continue; // downed
 
-            const PoseRig &rig = g_copy.bones[i];
+            const PoseRig *rig_ptr=g_copy.pose_valid[i]&&
+                !g_copy.bones[i].fallback?&g_copy.bones[i]:nullptr;
+            if(!rig_ptr) {
+                if(g_pose_fallback&&g_copy.in_vehicle[i]!=2&&
+                    isfinite(actor.pos.x)&&isfinite(actor.pos.y)&&
+                    isfinite(actor.pos.z)) {
+                    const float height=g_fallback_height;
+                    ImVec2 feet{},top{};
+                    if(study2::Project(g_study2_camera,
+                            study2::Vec3{actor.pos.x,actor.pos.y,actor.pos.z},
+                            feet)&&
+                        study2::Project(g_study2_camera,
+                            study2::Vec3{actor.pos.x,actor.pos.y+height,
+                                actor.pos.z},top)) {
+                        const float box_height=std::fabs(feet.y-top.y);
+                        if(isfinite(box_height)&&box_height>=3.0f&&
+                            box_height<=(float)H*0.85f) {
+                            const float half_width=std::max(2.0f,
+                                box_height*0.20f);
+                            const int bx0=(int)feet.x-(int)half_width;
+                            const int bx1=(int)feet.x+(int)half_width;
+                            const int by0=(int)std::min(feet.y,top.y);
+                            const int by1=(int)std::max(feet.y,top.y);
+                            if(g_boxes)
+                                sw_rect(buffer,W,H,bx0,by0,bx1,by1,
+                                    0,170,240);
+                            if(g_names&&actor.has_distance&&
+                                isfinite(actor.dist)&&actor.dist<=120.0f) {
+                                const char *nick=g_copy.nickname[i];
+                                if(nick[0])
+                                    sw_text(buffer,W,H,bx0,by0-9,nick,
+                                        245,236,255);
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            const PoseRig &rig = *rig_ptr;
             float mnx = 1e9f, mxx = -1e9f, mny = 1e9f, mxy = -1e9f;
             bool any = false;
 
@@ -774,12 +825,16 @@ static void discord_fb_publish(uint64_t now_ms)
                     study2::Vec3{p0.x, p0.y, p0.z}, s0)) continue;
                 if (!study2::Project(g_study2_camera,
                     study2::Vec3{p1.x, p1.y, p1.z}, s1)) continue;
+                const bool approximate=rig.fallback!=0;
                 sw_line(buffer, W, H,
-                    (int)s0.x, (int)s0.y, (int)s1.x, (int)s1.y, 240, 87, 168);
+                    (int)s0.x, (int)s0.y, (int)s1.x, (int)s1.y,
+                    approximate?0:240,approximate?170:87,
+                    approximate?240:168);
             }
 
-            // Name — skip if > 120m
-            if (g_names && isfinite(actor.dist) && actor.dist <= 120.0f) {
+            // Name â€” skip if > 120m
+            if (g_names && actor.has_distance && isfinite(actor.dist) &&
+                actor.dist <= 120.0f) {
                 const char *nick = g_copy.nickname[i];
                 if (nick[0]) sw_text(buffer, W, H, bx0, by0 - 9, nick,
                     245, 236, 255);
@@ -791,12 +846,23 @@ static void discord_fb_publish(uint64_t now_ms)
             isfinite(g_camera_snapshot.fov_y) &&
             g_camera_snapshot.fov_y >= 5.0f &&
             g_camera_snapshot.fov_y <= 120.0f;
-        if (g_aim2_settings.show_fov && cam_ok) {
-            const float fpx = sw_fov_radius_px(g_aim2_settings.fov_deg,
-                g_camera_snapshot.fov_y, H);
-            if (fpx > 0.0f && fpx < (float)std::min(W, H))
+        if (g_aim2_settings.show_fov) {
+            /* The circle must describe the frame being drawn. Take the exact
+               radius Aim2 gates on, otherwise the live camera FOV — never a
+               cached radius, which looked like a FOV locked to the previous
+               section while the camera was being re-probed. */
+            float fpx = 0.0f;
+            if (g_aim2_result.active && g_aim2_result.fov_px > 0.0f &&
+                isfinite(g_aim2_result.fov_px))
+                fpx = g_aim2_result.fov_px;
+            else if (cam_ok && !g_camera_snapshot.is_held)
+                fpx = sw_fov_radius_px(g_aim2_settings.fov_deg,
+                    g_camera_snapshot.fov_y, H);
+            if (fpx > 0.0f && fpx < (float)std::min(W, H)) {
+                g_aim_fov_px = fpx;
                 sw_circle(buffer, W, H, (int)(W / 2), (int)(H / 2),
                     (int)fpx, 100, 85, 218);
+            }
         }
         if (g_aim2_result.active && g_aim2_result.snapshot_ok &&
             g_aim2_result.target_valid) {
@@ -808,7 +874,7 @@ static void discord_fb_publish(uint64_t now_ms)
         }
     }
 
-    // Calibration banner — top-right, 16px margins, red, 8s timeout,
+    // Calibration banner â€” top-right, 16px margins, red, 8s timeout,
     // only while camera unvalidated; never for fov_stale alone
     {
         static uint64_t sw_banner_ms = 0;
@@ -1008,6 +1074,26 @@ bool initialize_overlay_log() {
     return g_log!=nullptr;
 }
 
+static void delete_overlay_runtime_logs()
+{
+    wchar_t local_app_data[MAX_PATH]={};
+    const DWORD n=GetEnvironmentVariableW(L"LOCALAPPDATA",local_app_data,
+        (DWORD)_countof(local_app_data));
+    if(n&&n<_countof(local_app_data)) {
+        wchar_t path[MAX_PATH]={};
+        if(swprintf_s(path,_countof(path),L"%s\\BrasaCheats\\RobRunOverlay.log",
+            local_app_data)>=0)
+            DeleteFileW(path);
+    }
+    DeleteFileW(L"recon\\stage21\\overlay.log");
+    DeleteFileW(L"recon\\live_verified_reader.log");
+    for(size_t i=0;i<_countof(g_diagnostic_log_paths);i++) {
+        if(g_diagnostic_log_paths[i][0])
+            DeleteFileW(g_diagnostic_log_paths[i]);
+        g_diagnostic_log_paths[i][0]=L'\0';
+    }
+}
+
 bool config_write_text(const wchar_t *key,const wchar_t *value) {
     return g_config_path[0]&&WritePrivateProfileStringW(L"Config",key,value,
         g_config_path)!=FALSE;
@@ -1186,8 +1272,11 @@ bool save_config() {
     CFG_SAVE_INT("Boxes",g_boxes); CFG_SAVE_INT("showSkeleton",g_skeleton);
     CFG_SAVE_INT("enabled",g_esp_enabled);
     CFG_SAVE_INT("showName",g_names); CFG_SAVE_INT("showDistance",g_distance);
-    CFG_SAVE_INT("showHeldItem",g_weapons); CFG_SAVE_INT("showLocal",g_show_local);
+    CFG_SAVE_INT("showHeldItem",g_weapons);
+    CFG_SAVE_INT("showWeaponIcon",g_weapon_icons);
+    CFG_SAVE_INT("weaponIconSize",(int)(g_weapon_icon_size+0.5f)); CFG_SAVE_INT("showLocal",g_show_local);
     CFG_SAVE_INT("showHealthBar",g_show_health_bar);
+    CFG_SAVE_INT("showArmorBar",g_show_armor_bar);
     CFG_SAVE_INT("showHeadDot",g_show_head_dot);
     CFG_SAVE_INT("poseFallback",g_pose_fallback);
     CFG_SAVE_INT("adaptiveBoxes",g_adaptive_boxes);
@@ -1213,6 +1302,12 @@ bool save_config() {
     CFG_SAVE_FLOAT("FallbackHeight",g_fallback_height);
     CFG_SAVE_FLOAT("offscreenRange",g_offscreen_range);
     CFG_SAVE_INT("boxFill",g_box_fill);
+    CFG_SAVE_INT("espGlow",g_glow);
+    CFG_SAVE_FLOAT("glowRadius",g_glow_radius);
+    CFG_SAVE_FLOAT("glowOpacity",g_glow_opacity);
+    CFG_SAVE_FLOAT("glowColorR",g_glow_color_v.x);
+    CFG_SAVE_FLOAT("glowColorG",g_glow_color_v.y);
+    CFG_SAVE_FLOAT("glowColorB",g_glow_color_v.z);
     CFG_SAVE_INT("RadarEnabled",g_radar_enabled);
     CFG_SAVE_INT("RadarRotate",g_radar_rotate);
     CFG_SAVE_FLOAT("RadarSize",g_radar_size);
@@ -1312,8 +1407,12 @@ bool load_config() {
     CFG_LOAD_BOOL("Boxes",g_boxes); CFG_LOAD_BOOL("showSkeleton",g_skeleton);
     CFG_LOAD_BOOL("enabled",g_esp_enabled);
     CFG_LOAD_BOOL("showName",g_names); CFG_LOAD_BOOL("showDistance",g_distance);
-    CFG_LOAD_BOOL("showHeldItem",g_weapons); CFG_LOAD_BOOL("showLocal",g_show_local);
+    CFG_LOAD_BOOL("showHeldItem",g_weapons);
+    CFG_LOAD_BOOL("showWeaponIcon",g_weapon_icons);
+    g_weapon_icon_size=(float)config_read_int(L"weaponIconSize",
+        (int)(g_weapon_icon_size+0.5f),8,32); CFG_LOAD_BOOL("showLocal",g_show_local);
     CFG_LOAD_BOOL("showHealthBar",g_show_health_bar);
+    CFG_LOAD_BOOL("showArmorBar",g_show_armor_bar);
     CFG_LOAD_BOOL("showHeadDot",g_show_head_dot);
     CFG_LOAD_BOOL("poseFallback",g_pose_fallback);
     CFG_LOAD_BOOL("adaptiveBoxes",g_adaptive_boxes);
@@ -1339,6 +1438,12 @@ bool load_config() {
     g_fallback_height=config_read_float(L"FallbackHeight",g_fallback_height,0.8f,2.4f);
     g_offscreen_range=config_read_float(L"offscreenRange",g_offscreen_range,25.0f,1500.0f);
     CFG_LOAD_BOOL("boxFill",g_box_fill);
+    CFG_LOAD_BOOL("espGlow",g_glow);
+    g_glow_radius=config_read_float(L"glowRadius",g_glow_radius,1.0f,20.0f);
+    g_glow_opacity=config_read_float(L"glowOpacity",g_glow_opacity,0.05f,1.0f);
+    g_glow_color_v.x=config_read_float(L"glowColorR",g_glow_color_v.x,0.0f,1.0f);
+    g_glow_color_v.y=config_read_float(L"glowColorG",g_glow_color_v.y,0.0f,1.0f);
+    g_glow_color_v.z=config_read_float(L"glowColorB",g_glow_color_v.z,0.0f,1.0f);
     CFG_LOAD_BOOL("RadarEnabled",g_radar_enabled);
     CFG_LOAD_BOOL("RadarRotate",g_radar_rotate);
     g_radar_size=config_read_float(L"RadarSize",g_radar_size,100.0f,300.0f);
@@ -1441,6 +1546,53 @@ Vec3 sub(Vec3 a, Vec3 b) { return {a.x-b.x, a.y-b.y, a.z-b.z}; }
 
 bool finite_vec(Vec3 v) {
     return isfinite(v.x) && isfinite(v.y) && isfinite(v.z);
+}
+
+static bool pose_timestamp_fresh(uint64_t timestamp,uint64_t now,
+    uint64_t maximum_age_ms)
+{
+    return timestamp&&now>=timestamp&&now-timestamp<=maximum_age_ms;
+}
+
+/* A pose record is one complete sample of one character. The writer may
+   legitimately take 60-106 ms between pose passes under load, while its own
+   reuse validity ends at 96 ms. Accept the full writer window plus reader
+   scheduling slack; never blend a record older than this with a newer root. */
+static const uint64_t kPoseSnapshotWindowMs = 128;
+
+static bool pose_record_rig_coherent(const LivePoseRecord &record)
+{
+    const PoseRig &rig=record.rig;
+    if(!record.valid||!record.rig_identity||rig.fallback||
+        rig.count<2||rig.count>study2::kJointCount) return false;
+    const uint32_t allowed=(1u<<(uint32_t)rig.count)-1u;
+    if(!rig.valid_mask||(rig.valid_mask&~allowed)) return false;
+    uint32_t valid_count=0;
+    for(uint32_t joint=0;joint<rig.count;joint++) {
+        if(!(rig.valid_mask&(1u<<joint))) continue;
+        const Vec3 point=rig.position[joint];
+        if(!finite_vec(point)||fabsf(point.x)>100000.0f||
+            fabsf(point.y)>100000.0f||fabsf(point.z)>100000.0f)
+            return false;
+        const uint8_t parent=rig.parent[joint];
+        if(parent!=0xFF&&(parent>=rig.count||parent==joint)) return false;
+        valid_count++;
+    }
+    if(valid_count<2) return false;
+    for(uint32_t joint=0;joint<rig.count;joint++) {
+        if(!(rig.valid_mask&(1u<<joint))) continue;
+        uint8_t seen[study2::kJointCount]={0};
+        uint32_t current=joint;
+        for(uint32_t depth=0;depth<rig.count;depth++) {
+            if(current>=rig.count||seen[current]) return false;
+            seen[current]=1;
+            const uint8_t parent=rig.parent[current];
+            if(parent==0xFF) break;
+            current=parent;
+            if(depth+1==rig.count) return false;
+        }
+    }
+    return true;
 }
 
 int64_t camera_now_us() {
@@ -1941,6 +2093,8 @@ bool read_pose_state() {
             *reinterpret_cast<const volatile LONG64 *>(&g_live_state_ptr->pose_qpc);
         const uint64_t candidate_model=g_live_state_ptr->pose_battle_model;
         const uint64_t candidate_dictionary=g_live_state_ptr->pose_view_dictionary;
+        const int64_t candidate_epoch=(int64_t)g_live_state_ptr->pose_scene_epoch;
+        const int32_t candidate_ready=g_live_state_ptr->pose_scene_ready;
         uint32_t candidate_count=g_live_state_ptr->pose_count;
         PoseDictionaryStats candidate_stats=g_live_state_ptr->pose_stats;
         if(candidate_count>ESP_ACTOR_CAPACITY) candidate_count=0;
@@ -1954,6 +2108,17 @@ bool read_pose_state() {
             g_last_pose_sequence=(uint64_t)second;
             return false;
         }
+        /* A new world or camera is a new scene: every joined record belongs to
+           the previous one and is dropped instead of being carried over. */
+        if(candidate_epoch!=g_pose_scene_epoch) {
+            if(g_pose_scene_epoch>=0)
+                log_line("[POSE:SCENE] overlay epoch %lld->%lld; %zu joined pose records dropped.",
+                    (long long)g_pose_scene_epoch,(long long)candidate_epoch,
+                    g_pose_records.size());
+            g_pose_records.clear();
+            g_pose_scene_epoch=candidate_epoch;
+        }
+        g_pose_scene_ready=candidate_ready;
         if(candidate_model!=g_pose_context_model) {
             g_pose_records.clear();
             g_pose_context_model=candidate_model;
@@ -1961,37 +2126,45 @@ bool read_pose_state() {
         }
         if(candidate_dictionary!=g_pose_context_dictionary) {
             if(g_pose_context_dictionary&&candidate_dictionary)
-                log_line("[SKELETON] view dictionary changed 0x%llX->0x%llX; keeping fresh actor-ID pose records briefly while the new dictionary rebinds.",
+                log_line("[SKELETON] view dictionary changed 0x%llX->0x%llX.",
                     (unsigned long long)g_pose_context_dictionary,
                     (unsigned long long)candidate_dictionary);
             g_pose_context_dictionary=candidate_dictionary;
         }
         const uint64_t now=GetTickCount64();
+        /* Each record is taken exactly as published. No previous sample is
+           carried into a newer one: a carried rig mixed with a fresh root is
+           what produced the freeze-then-teleport during jumps. */
         for(uint32_t i=0;i<candidate_count;i++) {
-            const LivePoseRecord &record=candidate[i];
-            if(!record.addr) continue;
-            PoseIdentity key={record.entity_id?0:record.addr,
-                record.entity_id};
-            const bool rig_fresh=record.updated_ms&&now>=record.updated_ms&&
-                now-record.updated_ms<=500;
-            const bool point_fresh=record.point_updated_ms&&
-                now>=record.point_updated_ms&&now-record.point_updated_ms<=500;
-            if((!record.valid||!rig_fresh)&&
-                (!record.aim_point_valid||!point_fresh)&&
-                (!record.has_head||(!rig_fresh&&!point_fresh))) {
-                /* An invalid first read after a dictionary rebind does not
-                   erase the last identity-bound pose before its grace expires. */
-                continue;
-            }
-            g_pose_records[key]=record;
+            const LivePoseRecord &source=candidate[i];
+            if(!source.addr) continue;
+            const PoseIdentity key={source.addr,source.entity_id};
+            LivePoseRecord incoming=source;
+            const bool rig_fresh=pose_timestamp_fresh(source.updated_ms,now,
+                kPoseSnapshotWindowMs)&&pose_record_rig_coherent(source);
+            const bool point_fresh=source.aim_point_valid&&
+                pose_timestamp_fresh(source.point_updated_ms,now,
+                    kPoseSnapshotWindowMs)&&
+                finite_vec(source.aim_point);
+            const bool head_fresh=source.has_head&&
+                pose_timestamp_fresh(source.head_updated_ms,now,
+                    kPoseSnapshotWindowMs)&&
+                finite_vec(source.head);
+            incoming.valid=(uint8_t)(rig_fresh!=0);
+            incoming.aim_point_valid=(uint8_t)(point_fresh!=0);
+            incoming.has_head=(uint8_t)(head_fresh!=0);
+            g_pose_records[key]=incoming;
         }
         for(auto it=g_pose_records.begin();it!=g_pose_records.end();) {
             const LivePoseRecord &record=it->second;
-            const bool rig_fresh=record.updated_ms&&now>=record.updated_ms&&
-                now-record.updated_ms<=500;
-            const bool point_fresh=record.point_updated_ms&&
-                now>=record.point_updated_ms&&now-record.point_updated_ms<=500;
-            if(!rig_fresh&&!point_fresh)
+            const bool rig_fresh=record.valid&&
+                pose_timestamp_fresh(record.updated_ms,now,kPoseSnapshotWindowMs)&&
+                pose_record_rig_coherent(record);
+            const bool point_fresh=record.aim_point_valid&&
+                pose_timestamp_fresh(record.point_updated_ms,now,kPoseSnapshotWindowMs);
+            const bool head_fresh=record.has_head&&
+                pose_timestamp_fresh(record.head_updated_ms,now,kPoseSnapshotWindowMs);
+            if(!rig_fresh&&!point_fresh&&!head_fresh)
                 it=g_pose_records.erase(it);
             else ++it;
         }
@@ -2003,6 +2176,7 @@ bool read_pose_state() {
     return false;
 }
 
+
 void merge_live_poses() {
     memset(g_copy.bones,0,sizeof(g_copy.bones));
     memset(g_copy.pose_valid,0,sizeof(g_copy.pose_valid));
@@ -2010,44 +2184,66 @@ void merge_live_poses() {
     memset(g_copy.aim_point_valid,0,sizeof(g_copy.aim_point_valid));
     g_copy.skeleton=g_pose_stats;
     const uint64_t now=GetTickCount64();
+    uint32_t joined_rigs=0,joined_points=0,joined_heads=0;
+    uint32_t exact_identity_misses=0;
     const uint32_t count=std::min(g_actor_state.entity_count,
         (uint32_t)ESP_ACTOR_CAPACITY);
     for(uint32_t i=0;i<count;i++) {
         auto &actor=g_actor_state.e[i];
-        const PoseIdentity key={actor.entity_id?0:actor.addr,actor.entity_id};
+        const PoseIdentity key={actor.addr,actor.entity_id};
         auto found=g_pose_records.find(key);
-        if(found==g_pose_records.end()&&actor.entity_id)
-            found=g_pose_records.find(PoseIdentity{actor.addr,0});
-        if(found==g_pose_records.end()&&actor.addr) {
-            for(auto it=g_pose_records.begin();it!=g_pose_records.end();++it)
-                if(it->second.addr==actor.addr) { found=it; break; }
-        }
-        if(found==g_pose_records.end()&&actor.entity_id) {
-            for(auto it=g_pose_records.begin();it!=g_pose_records.end();++it)
-                if(it->second.entity_id==actor.entity_id) { found=it; break; }
-        }
         actor.has_head=0;
         actor.head={};
         actor.head_index=-1;
-        if(found==g_pose_records.end()) continue;
+        if(found==g_pose_records.end()) {
+            exact_identity_misses++;
+            continue;
+        }
         const LivePoseRecord &record=found->second;
-        const bool rig_fresh=record.updated_ms&&now>=record.updated_ms&&
-            now-record.updated_ms<=500;
-        const bool point_fresh=record.point_updated_ms&&
-            now>=record.point_updated_ms&&now-record.point_updated_ms<=500;
-        if(record.valid&&rig_fresh) {
+        if(record.addr!=actor.addr||record.entity_id!=actor.entity_id) continue;
+        const bool pose_ok=record.root_valid&&finite_vec(record.root_at_sample)&&
+            finite_vec(actor.pos);
+        const float dx=pose_ok?actor.pos.x-record.root_at_sample.x:0.0f;
+        const float dy=pose_ok?actor.pos.y-record.root_at_sample.y:0.0f;
+        const float dz=pose_ok?actor.pos.z-record.root_at_sample.z:0.0f;
+        const float root_delta=pose_ok?sqrtf(dx*dx+dy*dy+dz*dz):1.0e9f;
+        const bool root_coherent=pose_ok&&isfinite(root_delta)&&
+            root_delta<=0.75f;
+        /* The rig, its aim point and its head were sampled together in the
+           writer, so they are drawn in the frame they were read in. They are
+           never translated onto the actor root, which is sampled at a
+           different time. Reject a join whose pose root has already moved
+           away from the actor root; drawing it would teleport the skeleton. */
+        if(record.valid&&root_coherent&&
+            pose_timestamp_fresh(record.updated_ms,now,kPoseSnapshotWindowMs)&&
+            pose_record_rig_coherent(record)) {
             g_copy.bones[i]=record.rig;
             g_copy.pose_valid[i]=1;
+            joined_rigs++;
         }
-        if(record.aim_point_valid&&point_fresh&&finite_vec(record.aim_point)) {
+        if(record.aim_point_valid&&root_coherent&&
+            pose_timestamp_fresh(record.point_updated_ms,now,kPoseSnapshotWindowMs)&&
+            finite_vec(record.aim_point)) {
             g_copy.aim_point[i]=record.aim_point;
             g_copy.aim_point_valid[i]=1;
+            joined_points++;
         }
-        if(record.has_head&&(rig_fresh||point_fresh)&&finite_vec(record.head)) {
+        if(record.has_head&&root_coherent&&
+            pose_timestamp_fresh(record.head_updated_ms,now,kPoseSnapshotWindowMs)&&
+            finite_vec(record.head)) {
             actor.head=record.head;
             actor.has_head=1;
             actor.head_index=record.head_index;
+            joined_heads++;
         }
+    }
+    static uint64_t last_alignment_report_ms=0;
+    if(!last_alignment_report_ms||now-last_alignment_report_ms>=2000) {
+        log_line("[POSE:JOIN] actors=%u rigs=%u aim_points=%u heads=%u identity_misses=%u scene_ready=%d epoch=%lld window_ms=%llu",
+            count,joined_rigs,joined_points,joined_heads,exact_identity_misses,
+            g_pose_scene_ready,(long long)g_pose_scene_epoch,
+            (unsigned long long)kPoseSnapshotWindowMs);
+        last_alignment_report_ms=now;
     }
 }
 
@@ -3264,7 +3460,7 @@ static void draw_hp_bar(ImDrawList *dl, const BoxProjection &box,
     /* background */
     dl->AddRectFilled(ImVec2(bx-1.0f, top-1.0f), ImVec2(bx+3.0f, bot+1.0f),
         IM_COL32(0, 0, 0, 180));
-    /* fill â€” green â‰¥50 %, yellow 25-50 %, red <25 % */
+    /* fill Ã¢â‚¬â€ green Ã¢â€°Â¥50 %, yellow 25-50 %, red <25 % */
     const float fill_top = bot - barh * pct;
     ImU32 hp_col;
     if (pct > 0.5f)
@@ -3409,6 +3605,10 @@ void draw_menu() {
         &g_aim2_settings.ignore_clan)) save_config();
     if(ImGui::Checkbox(ui("Ignorar derrubados","Ignore downed"),
         &g_aim2_settings.ignore_downed)) save_config();
+    if(ImGui::Checkbox(ui("Visible targets only","Visible targets only"),
+        &g_aim2_settings.only_visible)) save_config();
+    ImGui::TextDisabled(ui("Uses IsVisible; no separate occlusion test.",
+        "Uses IsVisible; no separate occlusion test."));
     if(ImGui::Checkbox(ui("Ignorar policiais","Ignore police"),
         &g_aim2_settings.ignore_police)) save_config();
     ImGui::EndChild();
@@ -3432,7 +3632,11 @@ void draw_menu() {
             }
             ImGui::Checkbox(ui("Nomes","Names"),&g_names); ImGui::SameLine();
             ImGui::Checkbox(ui("Distancia","Distance"),&g_distance);
-            ImGui::Checkbox(ui("Arma","Weapon label"),&g_weapons);
+            /* Weapon ESP is icon-only: there is no name label to toggle. */
+            if(ImGui::Checkbox(ui("Icone da arma","Weapon icon"),&g_weapon_icons))
+                save_config();
+            if(ImGui::SliderFloat(ui("Tamanho do icone","Icon size"),
+                &g_weapon_icon_size,8.0f,32.0f,"%.0f px")) save_config();
             ImGui::Checkbox(ui("Mostrar tombados","Show downed"),&g_show_downed);
             ImGui::Checkbox(ui("Mostrar meu personagem","Show my character"),&g_show_local);
             if(ImGui::Checkbox(ui("Mostrar estados","Show player states"),&g_show_states)) save_config();
@@ -3462,10 +3666,17 @@ void draw_menu() {
             ImGui::Separator();
             if(ImGui::Combo(ui("Estilo da caixa","Box style"),&g_box_style,g_language==0?box_pt:box_en,4)) save_config();
             if(ImGui::Checkbox(ui("Preenchimento suave","Subtle box fill"),&g_box_fill)) save_config();
+            if(ImGui::Checkbox(ui("Brilho ESP","ESP Glow"),&g_glow)) save_config();
+            if(g_glow) {
+                if(ImGui::SliderFloat(ui("Raio do brilho","Glow radius"),&g_glow_radius,1.0f,20.0f,"%.1f")) save_config();
+                if(ImGui::SliderFloat(ui("Opacidade do brilho","Glow opacity"),&g_glow_opacity,0.05f,1.0f,"%.2f")) save_config();
+                if(ImGui::ColorEdit3(ui("Cor do brilho","Glow color"),(float*)&g_glow_color_v)) save_config();
+            }
             if(ImGui::SliderFloat(ui("Espessura das caixas","Box thickness"),&g_box_thickness,0.5f,5.0f,"%.1f")) save_config();
             if(ImGui::SliderFloat(ui("Distancia visual (m)","Visual range (m)"),&g_esp_render_distance,50.0f,1500.0f,"%.0f m")) save_config();
             if(ImGui::SliderFloat(ui("Distancia dos ossos (m)","Skeleton range (m)"),&g_bone_detail_distance,0.0f,500.0f,"%.0f m")) save_config();
             if(ImGui::Checkbox(ui("Barras de vida","Health bars"),&g_show_health_bar)) save_config();
+            if(ImGui::Checkbox(ui("Barra de colete","Armor bars"),&g_show_armor_bar)) save_config();
             if(ImGui::Checkbox(ui("Ponto na cabeca","Head dot"),&g_show_head_dot)) save_config();
             if(ImGui::Checkbox(ui("Setas fora da tela","Off-screen arrows"),&g_show_offscreen)) save_config();
             if(ImGui::SliderFloat(ui("Alcance das setas (m)","Arrow range (m)"),&g_offscreen_range,25.0f,1500.0f,"%.0f m")) save_config();
@@ -3602,9 +3813,30 @@ void draw_menu() {
                     at.x=std::max(origin.x+3.0f,std::min(at.x,origin.x+avail.x-size.x-3.0f));
                     at.y=std::max(origin.y+3.0f,std::min(at.y,origin.y+avail.y-size.y-3.0f));
                     add_outlined_text(dl,at,g_individual_esp_colors?esp_feature_color(feature):fallback,text);
+                    return at;
                 };
                 if(g_names) label(LABEL_NAME,"Maciota",ESP_COLOR_NAME,IM_COL32(245,235,255,245));
-                if(g_weapons) label(LABEL_WEAPON,"AK-47",ESP_COLOR_WEAPON,IM_COL32(225,215,240,230));
+                if(g_weapons||g_weapon_icons) {
+                    const ImU32 weapon_preview_color=g_individual_esp_colors?
+                        esp_feature_color(ESP_COLOR_WEAPON):IM_COL32(225,215,240,230);
+                    if(g_weapon_icons) {
+                        /* Icon only, placed exactly where the ESP row would be. */
+                        const float preview_h=std::max(8.0f,
+                            std::min(32.0f,g_weapon_icon_size));
+                        const float preview_w=study2::WeaponIconWidth(
+                            "KL-545",preview_h);
+                        const int place=std::max(0,std::min(3,
+                            g_esp_label_position[LABEL_WEAPON]));
+                        ImVec2 at=esp_label_position(box,
+                            ImVec2(preview_w,preview_h),place,stack[place]++);
+                        at.x=std::max(origin.x+3.0f,std::min(at.x,
+                            origin.x+avail.x-preview_w-3.0f));
+                        at.y=std::max(origin.y+3.0f,std::min(at.y,
+                            origin.y+avail.y-preview_h-3.0f));
+                        study2::DrawWeaponIconPreview(dl,at,preview_h,
+                            "KL-545",weapon_preview_color);
+                    }
+                }
                 if(g_distance) label(LABEL_DISTANCE,"18m",ESP_COLOR_DISTANCE,IM_COL32(235,225,245,230));
                 ImGui::Dummy(ImVec2(avail.x,ih+14.0f));
             }
@@ -3837,8 +4069,9 @@ static bool projection_gate_ready()
     static uint64_t ready_hold_until_ms=0;
     static uint64_t ready_session=0;
     const uint64_t now=GetTickCount64();
-    const uint64_t session=g_copy.skeleton.battle_model;
-    if(session&&session!=ready_session) {
+    const uint64_t session=g_have_actor_state?
+        g_copy.skeleton.battle_model:0;
+    if(session!=ready_session) {
         ready_session=session;
         ready_hold_until_ms=0;
     }
@@ -3846,13 +4079,62 @@ static bool projection_gate_ready()
         ready_hold_until_ms=now+1500;
         return true;
     }
-    return now<ready_hold_until_ms&&g_study2_camera.valid&&
-        g_study2_camera.sampled_ms&&now>=g_study2_camera.sampled_ms&&
-        now-g_study2_camera.sampled_ms<1500;
+    /* A same-session camera sample can be cleared for a frame during rebind.
+       Keep the short readiness latch; a new/invalid actor session resets it. */
+    return session&&now<ready_hold_until_ms;
+}
+
+static bool projection_draw_ready()
+{
+    static uint64_t draw_hold_until_ms=0;
+    static uint64_t draw_session=0;
+    const uint64_t now=GetTickCount64();
+    const uint64_t session=g_have_actor_state?
+        g_copy.skeleton.battle_model:0;
+    if(session!=draw_session) {
+        draw_session=session;
+        draw_hold_until_ms=0;
+    }
+    if(study2_projection_sanity()) {
+        draw_hold_until_ms=now+125;
+        return true;
+    }
+    /* Bridge one or two transient camera samples, but never carry a projection
+       across a battle-model change. */
+    return session&&now<draw_hold_until_ms;
+}
+
+static bool live_overlay_data_ready()
+{
+    static uint64_t ready_hold_until_ms=0;
+    static uint64_t ready_session=0;
+    const uint64_t now=GetTickCount64();
+    const uint64_t session=g_have_actor_state?
+        g_copy.skeleton.battle_model:0;
+    if(session!=ready_session) {
+        ready_session=session;
+        ready_hold_until_ms=0;
+    }
+    const bool frame_fresh=g_have_actor_state&&
+        g_entity_load_state==ENTITY_LOAD_DONE&&session&&
+        g_gates.age_ms>=0.0f&&g_gates.age_ms<250.0f;
+    if(g_writer_has_exited) return false;
+    if(frame_fresh&&projection_gate_ready()) {
+        ready_hold_until_ms=now+500;
+        return true;
+    }
+    /* Avoid flashing "pending" over a brief producer hiccup on the same map. */
+    return session&&now<ready_hold_until_ms;
 }
 
 void draw_startup_popup(ImDrawList *dl) {
     static uint64_t ready_since_ms=0;
+    static uint64_t no_data_since_ms=0;
+    static uint64_t writer_exit_since_ms=0;
+    static bool failure_latched=false;
+    static int last_diag_writer_exit=-1;
+    static LONG last_diag_offset_state=-999;
+    static int last_diag_synchronized=-1;
     const uint64_t now=GetTickCount64();
     const uint64_t session=g_have_actor_state?g_copy.skeleton.battle_model:0;
     if(session&&session!=g_startup_session) {
@@ -3863,25 +4145,46 @@ void draw_startup_popup(ImDrawList *dl) {
     }
     const LONG offset_state=g_live_state_ptr?InterlockedCompareExchange(
         (volatile LONG *)&g_live_state_ptr->offset_self_test_state,0,0):0;
-    const bool frame_fresh=g_have_actor_state&&
-        g_entity_load_state==ENTITY_LOAD_DONE&&session&&
-        g_gates.age_ms>=0.0f&&g_gates.age_ms<250.0f;
-    const bool synchronized=offset_state==1&&!g_writer_has_exited&&
-        frame_fresh&&study2_projection_ready();
+    const bool synchronized=live_overlay_data_ready();
+    if(g_writer_has_exited) {
+        if(!writer_exit_since_ms) writer_exit_since_ms=now;
+    } else {
+        writer_exit_since_ms=0;
+    }
+    const uint64_t writer_exit_age_ms=writer_exit_since_ms&&
+        now>=writer_exit_since_ms?now-writer_exit_since_ms:0;
+    const bool writer_exit_failure=g_writer_has_exited&&
+        writer_exit_age_ms>=1200;
+    if(last_diag_writer_exit!=(int)g_writer_has_exited||
+        last_diag_offset_state!=offset_state||
+        last_diag_synchronized!=(int)synchronized) {
+        log_line("[OVERLAY:TOAST:DIAG] writer_exited=%d exit_age_ms=%llu offset_state=%ld synchronized=%d session=0x%llX.",
+            g_writer_has_exited?1:0,
+            (unsigned long long)writer_exit_age_ms,(long)offset_state,
+            synchronized?1:0,(unsigned long long)session);
+        last_diag_writer_exit=g_writer_has_exited?1:0;
+        last_diag_offset_state=offset_state;
+        last_diag_synchronized=synchronized?1:0;
+    }
     if(synchronized) {
         if(!ready_since_ms) ready_since_ms=now;
+        no_data_since_ms=0;
+        failure_latched=false;
     } else {
         ready_since_ms=0;
+        if(!no_data_since_ms) no_data_since_ms=now;
+        if(offset_state==2&&now>=no_data_since_ms&&
+            now-no_data_since_ms>=5000)
+            failure_latched=true;
     }
     const bool settled=synchronized&&ready_since_ms&&
         now>=ready_since_ms&&now-ready_since_ms>=500;
+    /* Keep the failure latched for readiness diagnostics, but do not display
+       the validation/contact-support toast over the game. */
+    if(writer_exit_failure||failure_latched) return;
     const char *message=nullptr;
-    bool success=false, failure=false;
-    if(g_writer_has_exited||offset_state==2) {
-        message=ui("Validacao falhou. Fale com a administracao.",
-            "Validation failed. Contact support.");
-        failure=true;
-    } else if(!settled) {
+    bool success=false;
+    if(!settled) {
         message=ui("Validando, aguarde...",
             "Validating, please wait...");
     } else if(!g_success_toasts_completed) {
@@ -3913,8 +4216,8 @@ void draw_startup_popup(ImDrawList *dl) {
     const ImU32 bg=ImGui::ColorConvertFloat4ToU32(
         ImVec4(0.045f,0.043f,0.052f,0.98f*alpha));
     const ImU32 border=ImGui::ColorConvertFloat4ToU32(
-        ImVec4(success?0.16f:0.78f,success?0.56f:(failure?0.10f:0.08f),
-            success?0.27f:(failure?0.12f:0.15f),0.98f*alpha));
+        ImVec4(success?0.16f:0.78f,success?0.56f:0.10f,
+            success?0.27f:0.12f,0.98f*alpha));
     const ImU32 fg=ImGui::ColorConvertFloat4ToU32(
         ImVec4(0.95f,0.93f,0.93f,alpha));
     dl->AddRectFilled(ImVec2(x,y),ImVec2(x+width,y+height),bg,8.0f);
@@ -3926,11 +4229,6 @@ void draw_startup_popup(ImDrawList *dl) {
             ImVec2(icon_center.x-1.0f,icon_center.y+5.0f),border,2.6f);
         dl->AddLine(ImVec2(icon_center.x-1.0f,icon_center.y+5.0f),
             ImVec2(icon_center.x+8.0f,icon_center.y-6.0f),border,2.6f);
-    } else if(failure) {
-        dl->AddLine(ImVec2(icon_center.x-4.0f,icon_center.y-4.0f),
-            ImVec2(icon_center.x+4.0f,icon_center.y+4.0f),border,2.4f);
-        dl->AddLine(ImVec2(icon_center.x+4.0f,icon_center.y-4.0f),
-            ImVec2(icon_center.x-4.0f,icon_center.y+4.0f),border,2.4f);
     } else {
         const int active=(int)((now/85u)%8u);
         for(int i=0;i<8;i++) {
@@ -4046,13 +4344,13 @@ static ImVec4 esp_role_color(UCHAR role)
 
 static const char *esp_role_name(UCHAR role)
 {
-    if(role==1) return "COP";
-    if(role==2) return "ROBBER";
-    if(role==3) return "CITIZEN";
-    if(role==4) return "SETTLER";
-    if(role==5) return "PRISONER";
+    if(role==1) return "POLICIAL";
+    if(role==2) return "LADRAO";
+    if(role==3) return "CIDADAO";
+    if(role==4) return "COLONIZADOR";
+    if(role==5) return "PRISIONEIRO";
     if(role==6) return "CLAN";
-    if(role==7) return "HUBBER";
+    if(role==7) return "CIVIL";
     return "";
 }
 
@@ -4082,6 +4380,9 @@ bool initialize_window() {
     if (!ImGui_ImplWin32_Init(g_hwnd) || !ImGui_ImplDX11_Init(g_device,g_context)) {
         log_line("Dear ImGui Win32/DX11 backend init failed"); return false;
     }
+    /* Weapon icons are uploaded once from the embedded RGBA data taken out of
+       the game's own UI atlas. */
+    weapon_icon_tex::CreateTextures(g_device);
     apply_overlay_style();
     ImGui::GetStyle().AntiAliasedLines=true;
     ImGui::GetStyle().AntiAliasedFill=true;
@@ -4147,6 +4448,8 @@ bool start_live_reader()
     g_actor_blink_suppressed=0;
     g_actor_blink_visible=0;
     g_last_pose_sequence=0;
+    g_pose_scene_epoch=-1;
+    g_pose_scene_ready=0;
     g_actor_qpc=0;
     g_pose_qpc=0;
     g_writer_has_exited=false;
@@ -4182,12 +4485,17 @@ void cleanup() {
     }
     if (g_hwnd) SetWindowDisplayAffinity(g_hwnd,WDA_NONE);
     ImGui_ImplDX11_Shutdown(); ImGui_ImplWin32_Shutdown(); ImGui::DestroyContext();
+    weapon_icon_tex::DestroyTextures();
     release(g_user_avatar_srv); release(g_logo_texture); release(g_rtv); release(g_swapchain); release(g_visual); release(g_dcomp_target);
     release(g_dcomp); release(g_dxgi_device); release(g_context); release(g_device);
     if (g_hwnd) DestroyWindow(g_hwnd);
     if (g_poll_timer) CloseHandle(g_poll_timer);
     if (g_overlay_instance_mutex) CloseHandle(g_overlay_instance_mutex);
-    if (g_log) fclose(g_log);
+    if (g_log) {
+        fclose(g_log);
+        g_log=nullptr;
+    }
+    delete_overlay_runtime_logs();
 }
 
 bool make_diagnostic_log_path(wchar_t *out, size_t capacity,
@@ -4282,6 +4590,10 @@ int run_log_only_diagnostic(bool project_cwd)
             L"Reader diagnostic", MB_OK | MB_ICONERROR);
         return 2;
     }
+    wcscpy_s(g_diagnostic_log_paths[0],_countof(g_diagnostic_log_paths[0]),
+        overlay_log_path);
+    wcscpy_s(g_diagnostic_log_paths[1],_countof(g_diagnostic_log_paths[1]),
+        writer_log_path);
     if (_wfopen_s(&g_log, overlay_log_path, L"wb") != 0 || !g_log) {
         MessageBoxW(nullptr, L"Could not open the diagnostic log in %TEMP%.",
             L"Reader diagnostic", MB_OK | MB_ICONERROR);
@@ -4318,6 +4630,7 @@ int run_log_only_diagnostic(bool project_cwd)
         g_overlay_instance_mutex = nullptr;
         fclose(g_log);
         g_log = nullptr;
+        delete_overlay_runtime_logs();
         return 3;
     }
 
@@ -4436,10 +4749,11 @@ int run_log_only_diagnostic(bool project_cwd)
 
     wchar_t completion[2 * MAX_PATH + 256] = {};
     swprintf_s(completion, _countof(completion),
-        L"Diagnostic finished. Send these two files:\n\n%s\n%s",
+        L"Diagnostic finished. These temporary logs will be deleted when you close this message:\n\n%s\n%s",
         overlay_log_path, writer_log_path);
     MessageBoxW(nullptr, completion, L"Reader diagnostic complete",
         MB_OK | MB_ICONINFORMATION);
+    delete_overlay_runtime_logs();
     return 0;
 }
 
@@ -4516,6 +4830,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     log_line("Brasa Cheats Stage21 starting with the estudio2-style in-process reader; no shared-memory handoff.");
     start_live_reader();
     uint64_t next_reader_start_ms=0;
+    uint32_t reader_retry_delay_ms=1000;
     bool reader_start_attempted=false;
     if(!initialize_window()) { cleanup(); return 1; }
     if(config_read_int(L"OpenMenuOnLaunch",0,0,1)!=0) {
@@ -4567,8 +4882,12 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
                 exit_code,reader_exit_reason(g_writer_last_exit_code));
             /* Defect: a failed attach ended the reader permanently while the overlay stayed open. */
             reader_start_attempted=false;
-            next_reader_start_ms=GetTickCount64()+1000;
-            log_line("live reader retry scheduled in 1000 ms; overlay remains active.");
+            const uint32_t retry_delay_ms=reader_retry_delay_ms;
+            next_reader_start_ms=GetTickCount64()+retry_delay_ms;
+            reader_retry_delay_ms=std::min<uint32_t>(
+                reader_retry_delay_ms*2,8000);
+            log_line("live reader retry scheduled in %lu ms; overlay remains active.",
+                (unsigned long)retry_delay_ms);
         }
         sync_game_visibility();
         const bool new_actor_state=read_actor_state();
@@ -4576,6 +4895,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         const bool new_camera_state=read_camera_state();
         const bool new_live_state=new_actor_state||new_pose_state||
             new_camera_state;
+        if(new_live_state) reader_retry_delay_ms=1000;
         merge_live_poses();
         float age=1.0e9f;
         if(g_have_actor_state&&g_actor_qpc) {
@@ -4603,7 +4923,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
             now_ms-g_last_present_ms>=16;
         const bool stale_transition=stale!=g_last_render_stale;
         const bool esp_tick=g_have_actor_state&&g_esp_enabled&&
-            now_ms-g_last_present_ms>=16;
+            now_ms-g_last_present_ms>=8;
         const bool render_frame=new_live_state||menu_changed||menu_frame||
             loading_frame||toast_frame||stale_transition||esp_tick||
             !g_overlay_presented;
@@ -4684,6 +5004,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     return 0;
 #endif
 }
+
+
 
 
 

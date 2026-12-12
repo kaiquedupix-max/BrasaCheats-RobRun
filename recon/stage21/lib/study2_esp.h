@@ -26,8 +26,11 @@ struct Pose {
     uint8_t parent[kJointCount];
     uint32_t valid_mask;
     uint64_t sampled_ms;
+    uint64_t rig_identity;
+    uint32_t rig_generation;
     uint8_t skel_reason; /* 0 ok, 1 null model, 2 pose not fresh, 3 stale/other */
     bool valid;
+    bool fallback;
 };
 
 struct Actor {
@@ -36,17 +39,40 @@ struct Actor {
     Vec3 root;
     Vec3 vehicle_root;
     float distance_m;
+    bool distance_valid;
     Pose pose;
+    Vec3 head;
+    uint64_t head_sampled_ms;
     float health;
     float health_max;
+    float armor;
+    float armor_max;
+    uint8_t armor_item_state; // 0 unknown, 1 no vest, 2 vest equipped
     uint8_t role;
     uint8_t state;       // 0 unknown, 1 active, 2 downed, 3 dead
     uint8_t in_vehicle;
     bool vehicle_root_valid;
+    bool has_head;
     bool local;
     ImU32 color;
     char name[64];
     char weapon[64];
+};
+
+enum MarkerIconKind : uint8_t {
+    MARKER_ICON_NONE = 0,
+    MARKER_ICON_ARMOR_PLATE = 1,
+    MARKER_ICON_INJECTOR = 2,
+    MARKER_ICON_WEAPON = 3,
+    MARKER_ICON_AMMO = 4,
+    MARKER_ICON_MEDICAL = 5,
+    MARKER_ICON_CONTAINER = 6,
+    MARKER_ICON_VALUABLE = 7,
+    MARKER_ICON_KEY = 8,
+    MARKER_ICON_GRENADE = 9,
+    MARKER_ICON_GENERIC_ITEM = 10,
+    MARKER_ICON_ACCESS = 11,
+    MARKER_ICON_VEHICLE = 12
 };
 
 struct Marker {
@@ -55,7 +81,10 @@ struct Marker {
     float distance_m;
     uint32_t color;
     char label[96];
+    char item_name[64];
     bool valid;
+    bool distance_valid;
+    MarkerIconKind icon_kind;
 };
 
 struct Frame {
@@ -77,8 +106,11 @@ struct Settings {
     bool head_dot;
     bool names;
     bool weapons;
+    bool weapon_icons;
+    float weapon_icon_size;
     bool distance;
     bool health;
+    bool armor;
     bool state_labels;
     bool vehicle_state_label;
     bool view_angles;
@@ -113,9 +145,13 @@ struct Settings {
     int marker_style;
     ImFont *label_font;
     float label_font_size;
+    bool glow;
+    float glow_radius;
+    float glow_opacity;
     ImU32 box_color;
     ImU32 skeleton_color;
     ImU32 label_color;
+    ImU32 glow_color;
 };
 
 struct Stats {
@@ -141,6 +177,12 @@ struct Stats {
 };
 
 bool Project(const Camera &camera, Vec3 world, ImVec2 &screen, float *depth = nullptr);
+MarkerIconKind MarkerIconForName(const char *name);
+MarkerIconKind MarkerIconForCategory(uint8_t category);
+MarkerIconKind MarkerIconForWorldKind(uint8_t kind);
+void DrawWeaponIconPreview(ImDrawList *draw_list, ImVec2 origin, float height,
+    const char *weapon_name, ImU32 color);
+float WeaponIconWidth(const char *weapon_name, float height);
 void Draw(ImDrawList *draw_list, const Frame &frame, const Settings &settings,
     uint64_t now_ms, Stats *stats = nullptr);
 

@@ -81,7 +81,7 @@ still returns `STATUS_SUCCESS`.
 | `BASE` | Returns the process section/image base. |
 | `MODULES` | Walks the target process's PEB loader list and returns module base, size, and truncated name entries. |
 | `REGISTER_PID` | Adds or refreshes a PID in the 16-entry read allowlist. |
-| `GET_VERSION` | Returns build ID `4082` and the driver's `.text` SHA-256. |
+| `GET_VERSION` | Returns build ID `4087` and the driver's `.text` SHA-256. |
 | `HASH_MODULE_TEXT` | Copies a caller-selected target-process image range and hashes its `.text` section. |
 | `INJECT` | Sends relative mouse moves through the discovered MouClass service callback. |
 | `RING_DUMP` | Returns as much as fits of the 64 KiB diagnostic ring. |

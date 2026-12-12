@@ -23,6 +23,7 @@ struct Settings {
     bool ignore_clan;
     bool ignore_civilian;
     bool ignore_downed;
+    bool only_visible;
     bool show_fov;
     int priority;
     int role_police;
@@ -47,6 +48,7 @@ struct Result {
     uint64_t target_addr;
     int joint;
     float residual;
+    float predicted_residual; /* residual minus injected counts still in flight */
     float dx;
     float dy;
     float step_x;
@@ -57,11 +59,24 @@ struct Result {
     ImVec2 target_screen;
 };
 
+/* Mouse counts already handed to the driver that the camera sample the aimbot
+   is looking at does not contain yet. The game applies them on its next frame,
+   so they are subtracted from the residual before the next step is sized. */
+constexpr int kInflightCapacity = 32;
+
+struct InflightStep {
+    uint64_t time_ms;
+    float x;
+    float y;
+};
+
 struct State {
     uint64_t target_addr;
     int target_joint;
     float remainder_x;
     float remainder_y;
+    InflightStep inflight[kInflightCapacity];
+    uint32_t inflight_next;
     uint64_t rng_state;
     uint64_t last_camera_sequence;
     uint64_t last_snapshot_log_ms;

@@ -1,6 +1,6 @@
 # RobRun Loader
 
-The RobRun loader owns its driver. It embeds the signed RtcIo build-4082
+The RobRun loader owns its driver. It embeds the signed RtcIo build-4087
 `nvvhci.sys` (resource 110) and installs it as the demand-start `nvvhci`
 kernel service before the game starts, exactly like the CrossFire loader. A
 fresh machine needs nothing pre-installed: no kdmapper, no external driver
@@ -27,7 +27,7 @@ installer, no temporary service.
    `%SystemRoot%\System32\drivers\nvvhci.sys` atomically.
 4. The `nvvhci` service is created when absent (`SERVICE_KERNEL_DRIVER`,
    `SERVICE_DEMAND_START`), started, and the loader requires
-   `GET_VERSION.build_id == 4082` before waiting for the game.
+   `GET_VERSION.build_id == 4087` before waiting for the game.
 
 A responding device without a running `nvvhci` service is refused, because that
 means a mapper loaded it and the file cannot be replaced safely. Reboot clears
@@ -54,10 +54,10 @@ From the repository root, run:
 build_loader.bat
 ```
 
-The script builds Stage 21, embeds the overlay, signed RtcIo build-4082 driver,
+The script builds Stage 21, embeds the overlay, signed RtcIo build-4087 driver,
 and trust-chain certificates, links `loadercf/trust.cpp`, and outputs
 `loader\BrasaCheats_Loader.exe`. It deliberately does not bump the driver build
-ID: the loader and the signed driver must match build 4082.
+ID: the loader and the signed driver must match build 4087.
 
 Closing the loader terminates its overlay child and stops the `nvvhci` service.
 

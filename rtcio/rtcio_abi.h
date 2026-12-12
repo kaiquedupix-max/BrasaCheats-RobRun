@@ -3,7 +3,7 @@
 
 #include <ntifs.h>
 
-#define RTCIO_BUILD_ID 4082u
+#define RTCIO_BUILD_ID 4087u
 #define RTCIO_CMD_MAX 4096u
 #define RTCIO_MAX_MOVES 64u
 #define RTCIO_RING_SIZE 65536u
@@ -23,6 +23,7 @@
 #define IOCTL_RTCIO_TRACE             RTCIO_IOCTL(0x849)
 #define IOCTL_RTCIO_QUEUE_CAPACITY    RTCIO_IOCTL(0x84A)
 #define IOCTL_RTCIO_INJECT_BUFFERED   RTCIO_IOCTL(0x84B)
+#define IOCTL_RTCIO_INJECT_EX         RTCIO_IOCTL(0x84C)
 
 #define RTCIO_IF_OBJECTS         0x0001u
 #define RTCIO_IF_HPOLY           0x0002u
@@ -74,6 +75,17 @@ typedef struct _RTCIO_INJECT {
     RTCIO_MOVE moves[RTCIO_MAX_MOVES];
 } RTCIO_INJECT;
 
+/* Diagnostic variant of RTCIO_INJECT: extra is written to ExtraInformation
+   verbatim instead of the value learned from real packets. flags must be 0. */
+typedef struct _RTCIO_INJECT_EX {
+    ULONG requested_count;
+    ULONG consumed;
+    ULONG free_capacity;
+    ULONG flags;
+    ULONG extra;
+    RTCIO_MOVE moves[RTCIO_MAX_MOVES];
+} RTCIO_INJECT_EX;
+
 typedef struct _RTCIO_QUEUE_CAPACITY {
     ULONG free_capacity;
     ULONG total_capacity;
@@ -105,6 +117,7 @@ static_assert(sizeof(RTCIO_CMD) == RTCIO_CMD_MAX, "RTCIO command ABI mismatch");
 static_assert(sizeof(RTCIO_VERSION_INFO) == 73, "RTCIO version ABI mismatch");
 static_assert(sizeof(RTCIO_MOVE) == 12, "RTCIO move ABI mismatch");
 static_assert(sizeof(RTCIO_INJECT) == 780, "RTCIO inject ABI mismatch");
+static_assert(sizeof(RTCIO_INJECT_EX) == 788, "RTCIO inject-ex ABI mismatch");
 static_assert(sizeof(RTCIO_QUEUE_CAPACITY) == 8, "RTCIO capacity ABI mismatch");
 static_assert(sizeof(RTCIO_TRACE_PKT) == 100, "RTCIO trace ABI mismatch");
 
@@ -120,5 +133,6 @@ static_assert(IOCTL_RTCIO_RING_DUMP == 0x222120, "RTCIO ring IOCTL mismatch");
 static_assert(IOCTL_RTCIO_TRACE == 0x222124, "RTCIO trace IOCTL mismatch");
 static_assert(IOCTL_RTCIO_QUEUE_CAPACITY == 0x222128, "RTCIO capacity IOCTL mismatch");
 static_assert(IOCTL_RTCIO_INJECT_BUFFERED == 0x22212C, "RTCIO buffered IOCTL mismatch");
+static_assert(IOCTL_RTCIO_INJECT_EX == 0x222130, "RTCIO inject-ex IOCTL mismatch");
 
 #endif

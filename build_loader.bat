@@ -1,5 +1,5 @@
 @echo off
-setlocal EnableExtensions
+setlocal EnableExtensions EnableDelayedExpansion
 cd /d "%~dp0"
 if errorlevel 1 exit /b 1
 set "ROOT=%CD%"
@@ -19,11 +19,18 @@ if errorlevel 1 exit /b 1
 cd /d "%ROOT%"
 if errorlevel 1 exit /b 1
 
+rem --- auto-increment patch version -----------------------------------------
+for /f "usebackq delims=" %%V in (`powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\tools\bump_version.ps1" -LoaderCpp "%ROOT%\loader\loader.cpp"`) do set "NEW_VER=%%V"
+if "!NEW_VER!"=="" (echo [-] Version bump failed. & exit /b 1)
+echo [VERSION] bumped to !NEW_VER!
+rem --------------------------------------------------------------------------
+
 if not exist "build_logs" mkdir "build_logs"
 set "LOG=%ROOT%\build_logs\build_loader.log"
 set "STAGE21=%ROOT%\recon\stage21\BrasaCheats_RobRun_Stage21_loader.exe"
 echo [BUILD] %DATE% %TIME% > "%LOG%"
-echo [BUILD] Stage 21 overlay + build-4082 signed RtcIo service loader.>> "%LOG%"
+echo [BUILD] Stage 21 overlay + build-4087 signed RtcIo service loader.>> "%LOG%"
+echo [VERSION] !NEW_VER!>> "%LOG%"
 
 call "%ROOT%\recon\stage21\build.bat" "%STAGE21%" >> "%LOG%" 2>&1
 if errorlevel 1 goto :fail

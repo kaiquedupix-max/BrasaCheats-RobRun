@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <share.h>
 #include "../../../shared/kdrv_shared.h"
 
 typedef struct {
@@ -25,14 +26,17 @@ typedef char cmd_reserved_offset_check[(offsetof(CMD, reserved) == 0x38) ? 1 : -
 #define IOCTL_READ 0x222104
 #define IOCTL_REGISTER_PID 0x222110
 #define MAX_READ 0x0FC0
-#define META_SIZE 0x1E9E284ULL
+/* Regenerated for ROB RUN build 27263209 (GameAssembly 2026-12-10,
+   metadata 0x1E92234). The header is a list of (offset,size,count) triples
+   after sanity+version; the string table is triple #2. */
+#define META_SIZE 0x1E92234ULL
 /* Historical metadata layout only. Stage20 offset resolution must not read
    this guessed TypeDef table or infer a stride from it. */
 #define TYPEDEF_OFFSET 0x2F0930U
 #define TYPEDEF_STRIDE 664U
 #define TYPEDEF_COUNT 37592U
-#define STRING_OFFSET 0x12778CU
-#define STRING_SIZE 0x557EB5U
+#define STRING_OFFSET 0x127A4CU
+#define STRING_SIZE 0x558D7AU
 #define MAX_FIELDS 512
 #define MAX_ENTITIES 8192
 #define MAX_DUMPS 64
@@ -381,11 +385,40 @@ static int object_klass_name(ULONGLONG object, ULONGLONG *klass_out,
     return 1;
 }
 
+/* Il2CppClass objects are permanent for the process lifetime, so a decoded
+   class name only has to be read once per thread. Without this every class
+   check in a rig scan costs one pointer read plus one read per 16 name bytes. */
+#define CLASS_NAME_CACHE_SLOTS 96
+typedef struct {
+    ULONGLONG klass;
+    UCHAR valid;
+    char name[128];
+} ClassNameCacheEntry;
+static __declspec(thread) ClassNameCacheEntry class_name_cache[CLASS_NAME_CACHE_SLOTS];
+static __declspec(thread) ULONG class_name_cache_next;
+
 static int class_name(ULONGLONG klass, char *name, size_t name_cap)
 {
+    if (!canonical(klass) || !name || name_cap < 2) return 0;
+    for (int i = 0; i < CLASS_NAME_CACHE_SLOTS; i++) {
+        const ClassNameCacheEntry *entry = &class_name_cache[i];
+        if (entry->valid && entry->klass == klass) {
+            strncpy_s(name, name_cap, entry->name, _TRUNCATE);
+            return 1;
+        }
+    }
     ULONGLONG name_ptr = 0;
-    return canonical(klass) && read_u64(klass + 0x10, &name_ptr) &&
-        read_string(name_ptr, name, name_cap);
+    char decoded[128];
+    if (!read_u64(klass + 0x10, &name_ptr) ||
+        !read_string(name_ptr, decoded, sizeof(decoded))) return 0;
+    ClassNameCacheEntry *slot =
+        &class_name_cache[class_name_cache_next % CLASS_NAME_CACHE_SLOTS];
+    class_name_cache_next++;
+    slot->klass = klass;
+    slot->valid = 1;
+    memcpy(slot->name, decoded, sizeof(slot->name));
+    strncpy_s(name, name_cap, decoded, _TRUNCATE);
+    return 1;
 }
 
 static int read_field_type(const Field *field, ULONGLONG *klass_out,
@@ -644,12 +677,12 @@ static int verify_metadata_file(void)
         CloseHandle(file);
         return METADATA_LOAD_BAD_SIZE;
     }
-    if (file_size.QuadPart < META_SIZE || file_size.QuadPart > MAXDWORD) {
+    if (file_size.QuadPart < 0x1000000ULL || file_size.QuadPart > MAXDWORD) {
         _snprintf_s(metadata_load_reason, sizeof(metadata_load_reason),
             _TRUNCATE, "metadata size unsupported, bytes=%lld",
             file_size.QuadPart);
         log_line("[METADATA] Unsupported file size=%lld expected_minimum=%llu path=%ls.",
-            file_size.QuadPart, (unsigned long long)META_SIZE,
+            file_size.QuadPart, 0x1000000ULL,
             metadata_path_cache);
         CloseHandle(file);
         return METADATA_LOAD_BAD_SIZE;
@@ -2022,7 +2055,7 @@ static int scan_entity_class_hits(void)
     qsort(entity_class_candidates, entity_class_candidate_count,
         sizeof(EntityClassCandidate), compare_entity_class_address);
     ULONGLONG address = 0x10000, ceiling = 0x00007FFFFFFF0000ULL;
-    ULONGLONG metadata_end = META_BASE + META_SIZE;
+    ULONGLONG metadata_end = META_BASE + metadata_size;
     ULONGLONG table_end = 0;
     MEMORY_BASIC_INFORMATION mbi;
     log_line("[3] Scanning committed RW/RO private regions for qword==klass; excluding metadata and accepted class table ranges.");
@@ -2157,33 +2190,82 @@ static int choose_entity_class_by_hits(void)
     return entity_count > 0;
 }
 
+/* A class that is not one of the cached runtime classes makes every lookup
+   walk the whole field array, which is hundreds of driver reads. The layout
+   of a class never changes, so resolved lookups are kept per thread. */
+#define FIELD_OFFSET_CACHE_SLOTS 96
+typedef struct {
+    ULONGLONG klass;
+    ULONG offset;
+    UCHAR used;
+    UCHAR found;
+    char name[64];
+    char actual[64];
+} FieldOffsetCacheEntry;
+static __declspec(thread) FieldOffsetCacheEntry field_offset_cache[FIELD_OFFSET_CACHE_SLOTS];
+static __declspec(thread) ULONG field_offset_cache_next;
+
 static int field_offset_by_name(ULONGLONG klass, const char *name,
     ULONG *offset_out, char *actual_name, size_t actual_cap)
 {
+    if (!name || !offset_out) return 0;
+    const size_t name_length = strlen(name);
+    for (int i = 0; i < FIELD_OFFSET_CACHE_SLOTS; i++) {
+        const FieldOffsetCacheEntry *entry = &field_offset_cache[i];
+        if (!entry->used || entry->klass != klass ||
+            strcmp(entry->name, name) != 0) continue;
+        if (!entry->found) return 0;
+        *offset_out = entry->offset;
+        if (actual_name && actual_cap)
+            strcpy_s(actual_name, actual_cap, entry->actual);
+        return 1;
+    }
     int target = -1;
     for (int i = 0; i < CLASS_TARGET_COUNT; i++)
         if (runtime_class_addresses[i] == klass) { target = i; break; }
+    int found = 0, cacheable = 0;
+    ULONG found_offset = 0;
+    char found_actual[64] = "";
     if (target >= 0 && field_counts[target]) {
+        cacheable = 1;
         for (ULONG i = 0; i < field_counts[target]; i++) {
             if (!field_name_matches(fields[target][i].name, name)) continue;
-            *offset_out = fields[target][i].offset;
-            if (actual_name && actual_cap)
-                strcpy_s(actual_name, actual_cap, fields[target][i].name);
-            return 1;
+            found = 1;
+            found_offset = fields[target][i].offset;
+            strncpy_s(found_actual, sizeof(found_actual),
+                fields[target][i].name, _TRUNCATE);
+            break;
         }
-        return 0;
+    } else {
+        Field scan[MAX_FIELDS];
+        ULONG count = 0, matches = 0;
+        if (!walk_fields(klass, scan, &count, &matches)) return 0;
+        for (ULONG i = 0; i < count; i++) {
+            if (!field_name_matches(scan[i].name, name)) continue;
+            found = 1;
+            cacheable = 1;
+            found_offset = scan[i].offset;
+            strncpy_s(found_actual, sizeof(found_actual), scan[i].name,
+                _TRUNCATE);
+            break;
+        }
     }
-    Field scan[MAX_FIELDS];
-    ULONG count = 0, matches = 0;
-    if (!walk_fields(klass, scan, &count, &matches)) return 0;
-    for (ULONG i = 0; i < count; i++) {
-        if (!field_name_matches(scan[i].name, name)) continue;
-        *offset_out = scan[i].offset;
-        if (actual_name && actual_cap)
-            strcpy_s(actual_name, actual_cap, scan[i].name);
-        return 1;
+    if (cacheable && name_length < sizeof(field_offset_cache[0].name)) {
+        FieldOffsetCacheEntry *slot = &field_offset_cache[
+            field_offset_cache_next % FIELD_OFFSET_CACHE_SLOTS];
+        field_offset_cache_next++;
+        slot->klass = klass;
+        slot->offset = found_offset;
+        slot->used = 1;
+        slot->found = (UCHAR)found;
+        memcpy(slot->name, name, name_length + 1);
+        memcpy(slot->actual, found_actual, sizeof(slot->actual));
     }
-    return 0;
+    if (!found) return 0;
+    *offset_out = found_offset;
+    if (actual_name && actual_cap)
+        strcpy_s(actual_name, actual_cap, found_actual);
+    return 1;
 }
 
 static int read_hop_object(const char *name, ULONGLONG slot,
@@ -4328,9 +4410,41 @@ static int verify_written_files(void)
     return 1;
 }
 
+/* The in-process writer runs inside the overlay, where stdout is discarded and
+   the old relative "recon/..." path does not exist. Resolve a stable location
+   so reader-side diagnostics reach the same folder as the overlay log. */
+static FILE *open_reader_log_file(void)
+{
+    wchar_t path[MAX_PATH] = {0};
+    DWORD n = GetEnvironmentVariableW(L"BRASA_DIAGNOSTIC_WRITER_LOG", path,
+        MAX_PATH);
+    if (!n || n >= MAX_PATH) {
+        wchar_t base[MAX_PATH] = {0};
+        path[0] = 0;
+        n = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
+        if (n && n < MAX_PATH - 48) {
+            swprintf_s(path, _countof(path), L"%s\\BrasaCheats", base);
+            CreateDirectoryW(path, NULL);
+            swprintf_s(path, _countof(path), L"%s\\BrasaCheats\\RobRunWriter.log",
+                base);
+        }
+    }
+    FILE *f = NULL;
+    if (path[0]) {
+        const wchar_t *mode = L"ab";
+        WIN32_FILE_ATTRIBUTE_DATA data;
+        if (GetFileAttributesExW(path, GetFileExInfoStandard, &data) &&
+            data.nFileSizeHigh == 0 && data.nFileSizeLow > (32u << 20))
+            mode = L"wb";
+        f = _wfsopen(path, mode, _SH_DENYNO);
+    }
+    if (!f) f = fopen("recon/live_verified_reader.log", "ab");
+    return f;
+}
+
 int main(void)
 {
-    log_file = fopen("recon/live_verified_reader.log", "ab");
+    log_file = open_reader_log_file();
     log_line("Live read-only collector; no writes to the target process.");
 #ifdef ESP_SNAPSHOT_WRITER
     writer_metadata_fallback_reason[0] = '\0';

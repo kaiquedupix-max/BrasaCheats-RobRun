@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 #define ESP_STATE_MAGIC 0x45535031u
-#define ESP_STATE_VERSION 26u
+#define ESP_STATE_VERSION 28u
 #define ESP_ACTOR_CAPACITY 512u
 #define ESP_BONE_CAPACITY 64u
 #define ESP_JOINT_CAPACITY 19u
@@ -16,7 +16,7 @@
 
 /* Compatibility shims for overlay.cpp built from stage13 base.
    The ABI banner is dead code (g_abi_ok is always true in stage14). */
-#define ESP_ABI_VERSION         26u
+#define ESP_ABI_VERSION         28u
 #define ESP_LOOT_CATEGORY_COUNT 7
 
 #pragma pack(push, 1)
@@ -72,7 +72,8 @@ typedef struct {
         Vec3 pos;
         float dist;
         uint8_t is_local;
-        uint8_t pad2[3];
+        uint8_t has_distance;
+        uint8_t pad2[2];
         Vec3 head;
         uint8_t has_head;
         uint8_t pad3[3];
@@ -191,14 +192,20 @@ typedef struct {
     int64_t entity_id;
     uint64_t updated_ms;
     uint64_t point_updated_ms;
+    uint64_t head_updated_ms;
+    uint64_t rig_identity;
+    uint32_t rig_generation;
+    uint32_t rig_pad;
     uint8_t valid;
     uint8_t aim_point_valid;
     uint8_t has_head;
-    uint8_t pad[5];
+    uint8_t root_valid;
+    uint8_t pad[4];
     int32_t head_index;
     Vec3 head;
     Vec3 aim_point;
     PoseRig rig;
+    Vec3 root_at_sample;
 } LivePoseRecord;
 
 typedef struct {
@@ -212,7 +219,8 @@ typedef struct {
     float value;
     float maximum;
     uint8_t state;
-    uint8_t pad[3];
+    uint8_t presence_state; /* 0 unknown, 1 no vest, 2 vest equipped */
+    uint8_t pad[2];
 } ActorArmor;
 
 /* Actor table and parallel per-actor metadata are published as one pinned
@@ -255,7 +263,7 @@ typedef struct {
     uint64_t sampled_ms;
     int64_t sampled_qpc;
     uint8_t valid; /* camera sample is valid, independent of projection */
-    uint8_t is_held; /* 1 while scene is transitioning — writer refreshes sampled_ms every frame */
+    uint8_t is_held; /* 1 while the last good sample is bridged; sampled_ms stays at capture time and expires quickly */
     uint8_t fov_stale;
     uint8_t fov_source; /* 1=CameraState, 2=projection, 3=held, 4=Camera +0x168/+0x170, 5=vcam +0xB8, 6=validated cache */
     uint8_t proj_ok;
@@ -300,6 +308,11 @@ typedef struct {
     uint32_t loot_marker_count;
     LootMarkerState loot_markers[ESP_LOOT_MARKER_CAPACITY];
     Study2WorldLayerStats study2_world_stats[10];
+    /* Scene identity of the pass that published the pose table. A new epoch
+       means a new world or camera: the consumer drops its joined records. */
+    volatile int64_t pose_scene_epoch;
+    volatile int32_t pose_scene_ready;
+    uint32_t pose_scene_pad;
 } LiveGameState;
 
 /* Local overlay view rebuilt by joining live actors with the independent

@@ -45,7 +45,7 @@ Do not start/replace/reload the driver while the game is running. If Windows ref
 
 ## Build/review checklist
 
-1. Record `git rev-parse HEAD`; confirm the loader, shared header, RtcIo ABI, and signed driver all identify build 4082.
+1. Record `git rev-parse HEAD`; confirm the loader, shared header, RtcIo ABI, and signed driver all identify build 4087.
 2. Run `build_loader.bat` and preserve `build_logs/build_loader.log`.
 3. Confirm resource verification reports resource 104. Compare the extracted/rebuilt overlay hash to the Stage 21 artifact as appropriate.
 4. Verify driver signature and hash from `docs/DRIVER_AND_SIGNING.md`.
