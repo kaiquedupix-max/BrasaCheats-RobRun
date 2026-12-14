@@ -14,7 +14,8 @@ Private source and build repository for the Stage 21 external overlay and its Wi
 
 ## Layout
 
-- `recon/stage21/overlay.cpp`: Stage 21 overlay, renderer, menu, runtime gates, state joins, and input orchestration.
+- `overlay-source/`: current Stage 21 overlay C/C++ source and standalone build script. Dear ImGui is shared from `recon/third_party/imgui/`.
+- `recon/stage21/overlay.cpp`: earlier Stage 21 overlay implementation and historical sources.
 - `recon/stage21/lib/`: shared Stage 21 modules: live reader, snapshot publisher, ESP, aim/input, recoil, resources, and historical evidence.
 - `rtcio/`: RtcIo kernel-driver source, ABI, build script, and probe source.
 - `recon/third_party/imgui/`: vendored Dear ImGui and upstream license.
@@ -26,7 +27,7 @@ Private source and build repository for the Stage 21 external overlay and its Wi
 
 ## Runtime architecture
 
-The loader checks prerequisites, installs/verifies the bundled signed `nvvhci.sys` as a demand-start service, and probes the RtcIo ABI first, requiring build 4087 before launching the overlay (with a legacy Kdrv4Mc probe fallback). Stage 21 publishes reader state to an in-process shared structure; the overlay takes coherent snapshots and draws ESP/UI. Mouse motion uses the RtcIo MouClass IOCTL path, with no `SendInput` fallback.
+The loader checks prerequisites, installs/verifies the bundled signed `nvvhci.sys` as a demand-start service, and probes the RtcIo ABI first, requiring build 4087 before launching the overlay (with a legacy Kdrv4Mc probe fallback). Stage 21 publishes reader state to an in-process shared structure; the overlay takes coherent snapshots and draws ESP/UI. Aim movement prefers the RtcIo MouClass path and falls back to `SendInput` after repeated driver delivery failures, periodically retrying MouClass.
 
 The reader resolves runtime class/field layouts from the matching IL2CPP runtime and metadata, and validates game/module fingerprints plus selected live object chains. Compiling is not proof that every feature works on the live game build. See the logs and state flags described in the docs.
 
@@ -38,7 +39,7 @@ On Windows x64 with Visual Studio 2022 C++ tools and Windows SDK, from repo root
 build_loader.bat
 ```
 
-This builds Stage 21, embeds it and the checked signed driver/certificates into the loader, and writes local output copies under `loader/`, `recon/stage21/`, and `artifacts/`. Build logs go to `build_logs/`.
+This builds `overlay-source/`, embeds it and the checked signed driver/certificates into the loader, and writes local output copies under `loader/`, `recon/stage21/`, and `artifacts/`. Set `RR_OVERLAY_SOURCE` to override the in-repository source path. Build logs go to `build_logs/`.
 
 Build only the Stage 21 overlay with `recon\stage21\build.bat`. A WDK is needed only to rebuild the kernel driver. The package build uses the existing signed `tools/loader/nvvhci.sys`; it does not sign it.
 

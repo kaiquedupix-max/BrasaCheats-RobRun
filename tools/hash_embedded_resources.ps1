@@ -33,6 +33,25 @@ if ($module -eq [IntPtr]::Zero) { throw "LoadLibraryEx failed: $([Runtime.Intero
 
 try {
     $repoRoot = Split-Path -Parent $PSScriptRoot
+
+    # Guard: the embedded TSA root must be the certificate that actually signed
+    # the driver's timestamp. A stale asset verifies fine here but leaves every
+    # client without that root unable to close the chain (TRUST_E_TIME_STAMP /
+    # 0x80096005), so fail the build instead of shipping it.
+    $tsaAsset = Join-Path $repoRoot 'loadercf\assets\tsa-root.cer'
+    $driverSig = Get-AuthenticodeSignature -LiteralPath $DriverPath
+    if (-not $driverSig.TimeStamperCertificate) {
+        throw "Driver '$DriverPath' carries no timestamp; embedded TSA root cannot be validated"
+    }
+    $embeddedTsa = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 $tsaAsset
+    if ($embeddedTsa.Thumbprint -ne $driverSig.TimeStamperCertificate.Thumbprint) {
+        throw ("Embedded TSA root $($embeddedTsa.Thumbprint) is not the driver's " +
+               "timestamper $($driverSig.TimeStamperCertificate.Thumbprint)")
+    }
+    $tsaLine = "[TSA] embedded root matches driver timestamper thumbprint=$($embeddedTsa.Thumbprint)"
+    Write-Output $tsaLine
+    Add-Content -LiteralPath $LogPath -Value $tsaLine -Encoding UTF8
+
     $items = @(
         @{ Id = 104; Name = 'overlay'; Path = $OverlayPath },
         @{ Id = 110; Name = 'signed driver'; Path = $DriverPath },

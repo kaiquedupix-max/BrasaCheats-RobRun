@@ -84,7 +84,7 @@ static_assert(sizeof(RTCIO_VERSION_INFO) == 73, "RtcIo version struct drift");
 #define API_PATH_REGISTER L"/api/register"
 #define API_PATH_STATUS   L"/api/loader/status"
 #define API_PATH_VERSION  L"/api/version"
-#define LOADER_VERSION    "1.0.73"
+#define LOADER_VERSION    "1.0.86"
 #define LOADER_VERSION_MARKER "BRASA_LOADER_VERSION=" LOADER_VERSION
 static const char kLoaderVersionMarker[] = LOADER_VERSION_MARKER;
 
@@ -363,6 +363,7 @@ static bool ensure_directory(const wchar_t *path) {
 }
 
 static void log_driver_identity(const char *fmt, ...) {
+    const DWORD saved_error = GetLastError();
     char line[1024] = {};
     va_list args;
     va_start(args, fmt);
@@ -370,12 +371,19 @@ static void log_driver_identity(const char *fmt, ...) {
     va_end(args);
     OutputDebugStringA(line);
     OutputDebugStringA("\n");
-    if (!g_driver_log_path[0]) return;
+    if (!g_driver_log_path[0]) {
+        SetLastError(saved_error);
+        return;
+    }
     FILE *file = nullptr;
-    if (_wfopen_s(&file, g_driver_log_path, L"ab") != 0 || !file) return;
+    if (_wfopen_s(&file, g_driver_log_path, L"ab") != 0 || !file) {
+        SetLastError(saved_error);
+        return;
+    }
     fwrite(line, 1, strlen(line), file);
     fputc('\n', file);
     fclose(file);
+    SetLastError(saved_error);
 }
 
 static bool init_driver_identity_log(void) {
@@ -505,7 +513,8 @@ static bool send_driver_unload_ioctl(void) {
     return true;
 }
 
-// 0 = running, 1 = stopped/other, 2 = absent, 3 = unknown
+// 0 = running, 1 = stopped, 2 = absent, 3 = unknown,
+// 4 = stop-pending, 5 = start-pending
 static int query_service_state(const wchar_t *name) {
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
     if (!scm) return 3;
@@ -520,7 +529,11 @@ static int query_service_state(const wchar_t *name) {
     CloseServiceHandle(service);
     CloseServiceHandle(scm);
     if (!ok) return 3;
-    return status.dwCurrentState == SERVICE_RUNNING ? 0 : 1;
+    if (status.dwCurrentState == SERVICE_RUNNING) return 0;
+    if (status.dwCurrentState == SERVICE_STOPPED) return 1;
+    if (status.dwCurrentState == SERVICE_STOP_PENDING) return 4;
+    if (status.dwCurrentState == SERVICE_START_PENDING) return 5;
+    return 3;
 }
 
 static StopResult stop_service_once(const wchar_t *name, DWORD *win32_out) {
@@ -557,7 +570,23 @@ static StopResult stop_service_once(const wchar_t *name, DWORD *win32_out) {
     }
 
     if (status.dwCurrentState == SERVICE_STOP_PENDING) {
-        DeleteService(service);
+        const DWORD started = GetTickCount();
+        do {
+            Sleep(100);
+            if (!QueryServiceStatus(service, &status)) {
+                if (win32_out) *win32_out = GetLastError();
+                CloseServiceHandle(service);
+                CloseServiceHandle(scm);
+                return STOP_FAILED;
+            }
+            if (status.dwCurrentState == SERVICE_STOPPED) break;
+        } while (GetTickCount() - started < 15000);
+        if (status.dwCurrentState != SERVICE_STOPPED) {
+            if (win32_out) *win32_out = ERROR_SERVICE_REQUEST_TIMEOUT;
+            CloseServiceHandle(service);
+            CloseServiceHandle(scm);
+            return STOP_FAILED;
+        }
         CloseServiceHandle(service);
         CloseServiceHandle(scm);
         return STOP_OK;
@@ -579,8 +608,12 @@ static StopResult stop_service_once(const wchar_t *name, DWORD *win32_out) {
             Sleep(100);
         } while (GetTickCount() - started < 5000);
         if (ok && status.dwCurrentState != SERVICE_STOPPED) {
-            DeleteService(service);
-            error = ERROR_SUCCESS;
+            /* Never delete a service that is still running. A driver marked for
+             * deletion stays stuck in stop-pending and cannot be recreated until
+             * the machine reboots, which would remove the cheat for good. Leave
+             * it registered and let the caller report the failed stop. */
+            error = ERROR_SERVICE_REQUEST_TIMEOUT;
+            ok = FALSE;
         }
     }
     if (win32_out) *win32_out = error;
@@ -886,7 +919,7 @@ static bool start_signed_driver(void) {
         return false;
     }
 
-    const int service_state = query_service_state(DRIVER_SERVICE);
+    int service_state = query_service_state(DRIVER_SERVICE);
     if (find_process(GAME_EXE)) {
         if (service_state == 1) {
             post_driver_log("Game already running; starting the installed driver only...");
@@ -899,6 +932,25 @@ static bool start_signed_driver(void) {
             "[DRIVER] refusing driver work: %ls is already running", GAME_EXE);
         SetLastError(ERROR_BUSY);
         return false;
+    }
+
+    if (service_state == 4 || service_state == 5) {
+        log_driver_identity(
+            "[DRIVER] waiting for nvvhci service transition state=%d",
+            service_state);
+        const DWORD pending_started = GetTickCount();
+        do {
+            Sleep(100);
+            service_state = query_service_state(DRIVER_SERVICE);
+        } while ((service_state == 4 || service_state == 5) &&
+                 GetTickCount() - pending_started < 15000);
+        if (service_state == 4 || service_state == 5) {
+            log_driver_identity(
+                "[DRIVER] nvvhci service remained pending state=%d",
+                service_state);
+            SetLastError(ERROR_SERVICE_REQUEST_TIMEOUT);
+            return false;
+        }
     }
 
     if (g_last_driver_version_responded) {
@@ -1138,6 +1190,21 @@ static bool prepare_runtime_payloads() {
     return true;
 }
 
+static void cleanup_overlay_logs_in(const wchar_t *directory) {
+    static const wchar_t *const names[] = {
+        L"hotkeys.log", L"status.log", L"discord-overlay.log",
+        L"weapon-diagnostic.log", L"recoil-input.log", L"crash.log",
+        L"rig-name-mismatches.log", L"rig-mapping-missing.log"
+    };
+    if (!directory || !directory[0]) return;
+    for (const wchar_t *name : names) {
+        wchar_t path[MAX_PATH] = {};
+        if (swprintf_s(path, _countof(path), L"%s\\%s",
+                directory, name) >= 0)
+            DeleteFileW(path);
+    }
+}
+
 static void cleanup_temp_payloads(bool keep_overlay_runtime) {
     if (keep_overlay_runtime || !g_temp_runtime_dir[0]) return;
 
@@ -1149,11 +1216,14 @@ static void cleanup_temp_payloads(bool keep_overlay_runtime) {
     if (swprintf_s(recon_dir, _countof(recon_dir), L"%s\\recon", g_temp_runtime_dir) >= 0 &&
         swprintf_s(stage_dir, _countof(stage_dir), L"%s\\recon\\stage21", g_temp_runtime_dir) >= 0 &&
         swprintf_s(log_path, _countof(log_path), L"%s\\recon\\stage21\\overlay.log", g_temp_runtime_dir) >= 0) {
+        cleanup_overlay_logs_in(stage_dir);
+        cleanup_overlay_logs_in(g_temp_runtime_dir);
         DeleteFileW(log_path);
         if (swprintf_s(reader_log_path, _countof(reader_log_path),
                 L"%s\\recon\\live_verified_reader.log",
                 g_temp_runtime_dir) >= 0)
             DeleteFileW(reader_log_path);
+        /* Keep CoreRR.cfg out of TEMP: it now lives in LocalAppData. */
         RemoveDirectoryW(stage_dir);
         RemoveDirectoryW(recon_dir);
     }
@@ -1256,6 +1326,24 @@ static void set_driver_identity_error(DWORD serviceError) {
         log_driver_identity("[DRIVER] identity mismatch expected_build=%u actual_build=%u text_sha256=%s service_error=%lu",
             expected_build, g_last_driver_version.build_id,
             g_last_driver_version.text_sha256, serviceError);
+    } else if (serviceError == ERROR_SERVICE_REQUEST_TIMEOUT) {
+        strcpy_s(code, "DRIVER_STOP_PENDING");
+        strcpy_s(desc,
+            "Windows reports the nvvhci driver is still starting or stopping; its image cannot be safely replaced yet.");
+        strcpy_s(solution,
+            "Close any standalone overlay or previous loader session and retry after nvvhci reaches STOPPED. If it remains pending, restart Windows before trying again.");
+        log_driver_identity(
+            "[DRIVER] driver transition timed out service_error=%lu",
+            serviceError);
+    } else if (serviceError == ERROR_ACCESS_DENIED) {
+        strcpy_s(code, "DRIVER_IMAGE_LOCKED");
+        strcpy_s(desc,
+            "Windows denied replacing nvvhci.sys; the driver image may still be loaded or locked.");
+        strcpy_s(solution,
+            "Close any standalone overlay or previous loader session. Do not delete the driver manually; if the service remains pending, restart Windows before retrying.");
+        log_driver_identity(
+            "[DRIVER] driver image replacement denied service_error=%lu",
+            serviceError);
     } else {
         sprintf_s(code, "GET_VERSION_%08lX", g_last_driver_version_error);
         sprintf_s(desc,
@@ -2450,6 +2538,15 @@ static void render_frame() {
     case S_LOAD_DRIVER:
         render_user_banner();
         if (g_driver_load_failed) {
+            ImGui::PushStyleColor(ImGuiCol_Text,
+                ImVec4(1.0f, 0.30f, 0.30f, 1.0f));
+            ImGui::TextWrapped("Falha ao iniciar o driver.");
+            ImGui::PopStyleColor();
+            ImGui::Spacing();
+            ImGui::Text("Win32 error: %lu", g_driver_service_error);
+            ImGui::TextWrapped(
+                "Consulte loader_driver.log para ver a etapa que falhou.");
+            ImGui::Spacing();
             ImGui::TextWrapped(
                 "Abra um ticket no Discord e envie os arquivos de log.");
             ImGui::Spacing();
@@ -2480,39 +2577,37 @@ static void render_frame() {
 
     // ---- error -----------------------------------------------------------
     case S_ERROR:
-        if (g_driver_load_failed) {
-            ImGui::TextWrapped(
-                "Abra um ticket no Discord e envie os arquivos de log.");
+        ImGui::PushStyleColor(ImGuiCol_Text,
+            ImVec4(1.0f, 0.30f, 0.30f, 1.0f));
+        ImGui::TextWrapped("%s",
+            g_error_title[0] ? g_error_title : "Erro ao iniciar");
+        ImGui::PopStyleColor();
+        if (g_error_code[0]) {
             ImGui::Spacing();
-            ImGui::TextColored(ImVec4(0.4f, 0.7f, 1.0f, 1.0f), "%s",
-                DISCORD_URL);
-        } else {
-            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.30f, 0.30f, 1.0f));
-            ImGui::TextWrapped("%s", g_error_title[0] ? g_error_title : "Erro");
+            ImGui::Text("Codigo: %s", g_error_code);
+        }
+        if (g_error_desc[0]) {
+            ImGui::Spacing();
+            ImGui::PushStyleColor(ImGuiCol_Text,
+                ImVec4(0.85f, 0.75f, 0.75f, 1.0f));
+            ImGui::TextWrapped("%s", g_error_desc);
             ImGui::PopStyleColor();
-            if (g_error_code[0]) {
-                ImGui::Spacing();
-                ImGui::Text("Codigo: %s", g_error_code);
-            }
-            if (g_error_desc[0]) {
-                ImGui::Spacing();
-                ImGui::PushStyleColor(ImGuiCol_Text,
-                    ImVec4(0.85f, 0.75f, 0.75f, 1.0f));
-                ImGui::TextWrapped("%s", g_error_desc);
-                ImGui::PopStyleColor();
-            }
+        }
+        if (g_error_solution[0]) {
             ImGui::Spacing(); ImGui::Separator(); ImGui::Spacing();
-            ImGui::TextColored(ImVec4(0.90f, 0.85f, 0.40f, 1.0f), "Solucao:");
+            ImGui::TextColored(ImVec4(0.90f, 0.85f, 0.40f, 1.0f),
+                "Solucao:");
             ImGui::Spacing();
             ImGui::TextWrapped("%s", g_error_solution);
-            ImGui::Spacing(); ImGui::Separator(); ImGui::Spacing();
-            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.55f, 0.53f, 0.54f, 1.0f));
-            ImGui::TextWrapped("Nao conseguiu? Abra um ticket em:");
-            ImGui::PopStyleColor();
-            ImGui::SameLine();
-            ImGui::TextColored(ImVec4(0.4f, 0.7f, 1.0f, 1.0f), "%s",
-                DISCORD_URL);
         }
+        ImGui::Spacing(); ImGui::Separator(); ImGui::Spacing();
+        ImGui::PushStyleColor(ImGuiCol_Text,
+            ImVec4(0.55f, 0.53f, 0.54f, 1.0f));
+        ImGui::TextWrapped("Nao conseguiu? Abra um ticket em:");
+        ImGui::PopStyleColor();
+        ImGui::SameLine();
+        ImGui::TextColored(ImVec4(0.4f, 0.7f, 1.0f, 1.0f), "%s",
+            DISCORD_URL);
         ImGui::Spacing();
         if (ImGui::Button("Fechar", ImVec2(-1, 0))) PostQuitMessage(0);
         break;
@@ -3174,29 +3269,6 @@ cleanup:
     CoUninitialize();
     return 0;
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 

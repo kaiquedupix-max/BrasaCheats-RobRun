@@ -13,6 +13,12 @@ rtcio/probe/*.obj
 rtcio/probe/*.exe
 rtcio/x64/Release/*.sys
 rtcio/x64/Release/*.pdb
+overlay-source/*.obj
+overlay-source/*.res
+overlay-source/*.pdb
+overlay-source/*.ilk
+overlay-source/*.exe
+overlay-source/.vswhere.tmp
 *.tlog/
 *.ipch
 

@@ -1,0 +1,4 @@
+#include "app_resources.h"
+IDR_BRASA_LOGO RCDATA "brasa_cheats_logo.png"
+IDR_CHAR_IMAGE RCDATA "robrun_char.png"
+1 24 "app.manifest"

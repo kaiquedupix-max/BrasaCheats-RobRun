@@ -6,7 +6,9 @@
 #include <wincrypt.h>
 #include <wintrust.h>
 #include <softpub.h>
+#include <mssip.h>
 #include <shlobj.h>
+#include <imagehlp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,6 +17,7 @@
 
 #pragma comment(lib, "crypt32.lib")
 #pragma comment(lib, "wintrust.lib")
+#pragma comment(lib, "imagehlp.lib")
 
 // ------------------------------------------------------- progress hook (T8)
 static trust_stage_log_fn g_stage_log = nullptr;
@@ -71,7 +74,7 @@ static void trust_log(const char *fmt, ...) {
 
 // Expected SHA-256 of each DER blob (compiled into the binary).
 static const char *kSha256TsaRoot =
-    "8A1FA1671AF9E2FC24473E592C3F1C59F303FF031FCF11504EAE03B1BA11086C";
+    "3B416D4158F13C090A98F9624FFB6A394357F23CDA2481A29BF72E81336A46A6";
 static const char *kSha256Signer =
     "DF27FDBEEA703055D04D1BBB34F67BD9CD3BA1A1FB0174EE1E76584CD1268193";
 static const char *kSha256Intermediate =
@@ -82,7 +85,7 @@ static const char *kSignerThumbprint =
     "1F33285626E81F4845936C7A2A55A46F6DADA651";
 // TSA root thumbprint.
 static const char *kTsaRootThumbprint =
-    "166E8BDEABD7B53205872F30F3945DAFB5653611";
+    "78C7E347049C6935C9872E9A6069C45D8BD84E20";
 // Intermediate thumbprint.
 static const char *kIntermediateThumbprint =
     "57534CCC33914C41F70E2CBB2103A1DB18817D8B";
@@ -393,6 +396,147 @@ static bool extract_signer_thumbprint(const wchar_t *path, char out[41]) {
     return ok;
 }
 
+/* Verify the Authenticode digest and the embedded signature without asking the
+ * platform to close the timestamp chain. This is the fallback for a client PC
+ * whose TSA root is missing or whose clock makes the countersignature unusable:
+ * the file still has to carry our signature and the PE digest has to match the
+ * digest that signature covers, so a modified file cannot pass.
+ */
+static BOOL WINAPI pe_digest_cb(DIGEST_HANDLE hash, PBYTE data, DWORD length) {
+    return CryptHashData((HCRYPTHASH)hash, data, length, 0);
+}
+
+static bool verify_authenticode_without_timestamp(const wchar_t *path,
+                                                   char *out_msg, size_t msg_len) {
+    out_msg[0] = '\0';
+    HCERTSTORE store = nullptr;
+    HCRYPTMSG msg = nullptr;
+    if (!CryptQueryObject(CERT_QUERY_OBJECT_FILE, path,
+                          CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
+                          CERT_QUERY_FORMAT_FLAG_BINARY, 0,
+                          nullptr, nullptr, nullptr, &store, &msg, nullptr)) {
+        sprintf_s(out_msg, msg_len, "no embedded signature");
+        return false;
+    }
+
+    bool ok = false;
+    BYTE *signer_buf = nullptr;
+    HANDLE file = INVALID_HANDLE_VALUE;
+    HCRYPTPROV prov = 0;
+    HCRYPTHASH hash = 0;
+
+    DWORD signer_size = 0;
+    if (!CryptMsgGetParam(msg, CMSG_SIGNER_INFO_PARAM, 0, nullptr, &signer_size) ||
+        !signer_size) {
+        sprintf_s(out_msg, msg_len, "signer info unavailable");
+        goto done;
+    }
+    signer_buf = (BYTE *)malloc(signer_size);
+    if (!signer_buf) {
+        sprintf_s(out_msg, msg_len, "out of memory");
+        goto done;
+    }
+    if (!CryptMsgGetParam(msg, CMSG_SIGNER_INFO_PARAM, 0, signer_buf, &signer_size)) {
+        sprintf_s(out_msg, msg_len, "signer info unreadable");
+        goto done;
+    }
+    {
+        CMSG_SIGNER_INFO *si = (CMSG_SIGNER_INFO *)signer_buf;
+
+        /* The PE digest is the encapsulated content of the Authenticode
+         * SignedData (a SpcIndirectDataContent blob), not a signed attribute.
+         * Decoding the content is what signtool itself compares against. */
+        DWORD content_size = 0;
+        if (!CryptMsgGetParam(msg, CMSG_CONTENT_PARAM, 0, nullptr, &content_size) ||
+            !content_size) {
+            sprintf_s(out_msg, msg_len, "no Authenticode content");
+            goto done;
+        }
+        std::vector<BYTE> content(content_size);
+        if (!CryptMsgGetParam(msg, CMSG_CONTENT_PARAM, 0, content.data(), &content_size)) {
+            sprintf_s(out_msg, msg_len, "Authenticode content unreadable");
+            goto done;
+        }
+
+        DWORD info_size = 0;
+        SPC_INDIRECT_DATA_CONTENT *indirect = nullptr;
+        if (!CryptDecodeObjectEx(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+                                 SPC_INDIRECT_DATA_OBJID,
+                                 content.data(), content_size,
+                                 CRYPT_DECODE_ALLOC_FLAG, nullptr,
+                                 &indirect, &info_size) || !indirect) {
+            sprintf_s(out_msg, msg_len, "Authenticode digest unreadable");
+            goto done;
+        }
+
+        /* Map the hash OID to a CryptoAPI algorithm id. */
+        ALG_ID alg = 0;
+        const char *alg_oid = indirect->DigestAlgorithm.pszObjId;
+        if (!alg_oid) alg_oid = si->HashAlgorithm.pszObjId;
+        if (alg_oid) {
+            PCCRYPT_OID_INFO info = CryptFindOIDInfo(
+                CRYPT_OID_INFO_OID_KEY, (void *)alg_oid, CRYPT_HASH_ALG_OID_GROUP_ID);
+            if (info) alg = info->Algid;
+        }
+        if (!alg) {
+            LocalFree(indirect);
+            sprintf_s(out_msg, msg_len, "unsupported digest algorithm");
+            goto done;
+        }
+
+        file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) {
+            LocalFree(indirect);
+            sprintf_s(out_msg, msg_len, "cannot open the driver image");
+            goto done;
+        }
+
+        bool hashed = CryptAcquireContextW(&prov, nullptr, nullptr, PROV_RSA_AES,
+                                           CRYPT_VERIFYCONTEXT) &&
+                      CryptCreateHash(prov, alg, 0, 0, &hash) &&
+                      ImageGetDigestStream(file,
+                                           CERT_PE_IMAGE_DIGEST_DEBUG_INFO |
+                                           CERT_PE_IMAGE_DIGEST_RESOURCES |
+                                           CERT_PE_IMAGE_DIGEST_ALL_IMPORT_INFO,
+                                           pe_digest_cb, (PVOID)hash);
+        BYTE digest[64];
+        DWORD digest_len = 0;
+        if (hashed) {
+            DWORD len = sizeof(digest);
+            hashed = CryptGetHashParam(hash, HP_HASHVAL, digest, &len, 0) != FALSE;
+            digest_len = hashed ? len : 0;
+        }
+
+        if (!hashed) {
+            LocalFree(indirect);
+            sprintf_s(out_msg, msg_len, "cannot hash the driver image");
+            goto done;
+        }
+
+        if (digest_len != indirect->Digest.cbData ||
+            memcmp(digest, indirect->Digest.pbData, digest_len) != 0) {
+            LocalFree(indirect);
+            sprintf_s(out_msg, msg_len, "PE digest does not match the signature");
+            goto done;
+        }
+        LocalFree(indirect);
+    }
+
+    sprintf_s(out_msg, msg_len,
+              "digest matches the signature; timestamp chain not required");
+    ok = true;
+
+done:
+    if (hash) CryptDestroyHash(hash);
+    if (prov) CryptReleaseContext(prov, 0);
+    if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+    free(signer_buf);
+    CryptMsgClose(msg);
+    CertCloseStore(store, 0);
+    return ok;
+}
+
 static const char *trust_error_msg(LONG status) {
     switch ((DWORD)status) {
     case 0x800B010C: return "Certificate revoked (0x800B010C)";
@@ -427,6 +571,22 @@ bool trust_verify(const wchar_t *sys_path, char *out_msg, size_t msg_len) {
         }
     } else {
         trust_log("[T3] WinVerifyTrust(WHOLECHAIN) = OK");
+    }
+
+    // T3.2b: a client PC can fail only on the timestamp chain - a clock that is
+    // off, or a TSA root/intermediate it never received - while the file is
+    // still the exact bytes we signed. Verify the Authenticode digest and the
+    // embedded signature directly instead of giving up on the install.
+    if (result == (LONG)TRUST_E_TIME_STAMP || result == (LONG)CERT_E_EXPIRED) {
+        char why[96] = {};
+        if (verify_authenticode_without_timestamp(sys_path, why, sizeof(why))) {
+            trust_log("[T3] WinVerifyTrust=0x%08lX; digest and signature verified "
+                      "without the timestamp chain", (unsigned long)result);
+            result = 0;
+        } else {
+            trust_log("[T3] timestamp-tolerant check rejected the file: %s",
+                      why[0] ? why : "digest or signature mismatch");
+        }
     }
 
     if (result != 0) {

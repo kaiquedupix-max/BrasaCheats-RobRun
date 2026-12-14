@@ -35,16 +35,19 @@ that state.
 
 ## Overlay and input
 
-Stage 21 publishes the ESP framebuffer through Discord's overlay mapping. The
-standalone composition window stays hidden during normal play and is shown
-only while the interactive menu is open. Enable the Discord in-game overlay
-for `ROB RUN.exe`; if Discord does not expose its framebuffer, the loader log
-will show the connection retry.
+The loader builds and embeds the current overlay from the in-repository
+`overlay-source` directory.
+Its DirectComposition surface draws the ESP and interactive menu over ROB RUN;
+Discord framebuffer publishing is a separate optional mirror. A Discord
+connection shown as waiting does not prevent the local game overlay from
+rendering. By default, `CoreRR.cfg` is stored persistently under
+`%LOCALAPPDATA%\BrasaCheats\RobRun` so loader TEMP cleanup does not remove it.
 
-Aimbot and recoil relative movement use the RtcIo MouClass IOCTL path (service
-callback first, buffered queue fallback). There is no `SendInput` fallback; a
-missing or failed device disables mouse movement. The reader opens
-`\\.\RtcIo` with shared access.
+Aimbot and recoil relative movement prefer the RtcIo MouClass IOCTL path
+(service callback first, buffered queue fallback). If three driver delivery
+attempts fail in a row, aim assist temporarily falls back to `SendInput` and
+retries MouClass on subsequent moves. Driver/service recovery is logged. The
+reader opens `\\.\RtcIo` with shared access.
 
 ## Build
 
@@ -54,7 +57,9 @@ From the repository root, run:
 build_loader.bat
 ```
 
-The script builds Stage 21, embeds the overlay, signed RtcIo build-4087 driver,
+The default overlay source is the repository's `overlay-source` directory; set
+`RR_OVERLAY_SOURCE` only to intentionally override it. The script builds the
+overlay, embeds it with the signed RtcIo build-4087 driver,
 and trust-chain certificates, links `loadercf/trust.cpp`, and outputs
 `loader\BrasaCheats_Loader.exe`. It deliberately does not bump the driver build
 ID: the loader and the signed driver must match build 4087.

@@ -29,11 +29,20 @@ if not exist "build_logs" mkdir "build_logs"
 set "LOG=%ROOT%\build_logs\build_loader.log"
 set "STAGE21=%ROOT%\recon\stage21\BrasaCheats_RobRun_Stage21_loader.exe"
 echo [BUILD] %DATE% %TIME% > "%LOG%"
-echo [BUILD] Stage 21 overlay + build-4087 signed RtcIo service loader.>> "%LOG%"
+echo [BUILD] RR-Studio overlay + build-4087 signed RtcIo service loader.>> "%LOG%"
 echo [VERSION] !NEW_VER!>> "%LOG%"
 
-call "%ROOT%\recon\stage21\build.bat" "%STAGE21%" >> "%LOG%" 2>&1
-if errorlevel 1 goto :fail
+set "OVERLAY_SOURCE=%RR_OVERLAY_SOURCE%"
+if not defined OVERLAY_SOURCE set "OVERLAY_SOURCE=%ROOT%\overlay-source"
+if not exist "%OVERLAY_SOURCE%\build_port.bat" (
+  echo [-] External overlay source not found: "%OVERLAY_SOURCE%" >> "%LOG%"
+  goto :fail
+)
+set "RR_OUTPUT=%STAGE21%"
+call "%OVERLAY_SOURCE%\build_port.bat" >> "%LOG%" 2>&1
+set "BUILD_RESULT=!ERRORLEVEL!"
+set "RR_OUTPUT="
+if not "!BUILD_RESULT!"=="0" goto :fail
 if not exist "%STAGE21%" goto :fail
 copy /y "%STAGE21%" "%ROOT%\loader\brasamain.exe" >> "%LOG%"
 if errorlevel 1 goto :fail
