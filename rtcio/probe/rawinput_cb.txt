@@ -1,0 +1,115 @@
+Microsoft (R) COFF/PE Dumper Version 14.44.35230.0
+Copyright (C) Microsoft Corporation.  All rights reserved.
+
+
+Dump of file C:\Program Files (x86)\Steam\steamapps\common\Rob Run\UnityPlayer.dll
+
+File Type: DLL
+
+  0000000180A55CC0: 48 89 74 24 20     mov         qword ptr [rsp+20h],rsi
+  0000000180A55CC5: 41 56              push        r14
+  0000000180A55CC7: 48 83 EC 20        sub         rsp,20h
+  0000000180A55CCB: 48 8B 35 CE 06 79  mov         rsi,qword ptr [00000001821E63A0h]
+                    01
+  0000000180A55CD2: 33 C0              xor         eax,eax
+  0000000180A55CD4: 4C 8B F2           mov         r14,rdx
+  0000000180A55CD7: 66 3B 02           cmp         ax,word ptr [rdx]
+  0000000180A55CDA: 75 29              jne         0000000180A55D05
+  0000000180A55CDC: 66 0F 6E 42 0C     movd        xmm0,dword ptr [rdx+0Ch]
+  0000000180A55CE1: 0F 5B C0           cvtdq2ps    xmm0,xmm0
+  0000000180A55CE4: F3 0F 58 46 08     addss       xmm0,dword ptr [rsi+8]
+  0000000180A55CE9: F3 0F 11 46 08     movss       dword ptr [rsi+8],xmm0
+  0000000180A55CEE: 66 0F 6E 4A 10     movd        xmm1,dword ptr [rdx+10h]
+  0000000180A55CF3: 0F 5B C9           cvtdq2ps    xmm1,xmm1
+  0000000180A55CF6: F3 0F 58 4E 0C     addss       xmm1,dword ptr [rsi+0Ch]
+  0000000180A55CFB: F3 0F 11 4E 0C     movss       dword ptr [rsi+0Ch],xmm1
+  0000000180A55D00: E9 24 01 00 00     jmp         0000000180A55E29
+  0000000180A55D05: F6 02 01           test        byte ptr [rdx],1
+  0000000180A55D08: 0F 84 1B 01 00 00  je          0000000180A55E29
+  0000000180A55D0E: 48 89 5C 24 30     mov         qword ptr [rsp+30h],rbx
+  0000000180A55D13: 48 89 7C 24 38     mov         qword ptr [rsp+38h],rdi
+  0000000180A55D18: 0F B6 3A           movzx       edi,byte ptr [rdx]
+  0000000180A55D1B: 40 D0 EF           shr         dil,1
+  0000000180A55D1E: 40 80 E7 01        and         dil,1
+  0000000180A55D22: 4C 89 7C 24 40     mov         qword ptr [rsp+40h],r15
+  0000000180A55D27: 40 0F B6 C7        movzx       eax,dil
+  0000000180A55D2B: F6 D8              neg         al
+  0000000180A55D2D: 1B C9              sbb         ecx,ecx
+  0000000180A55D2F: 83 E1 4E           and         ecx,4Eh
+  0000000180A55D32: FF 15 B0 7F 22 01  call        qword ptr [0000000181C7DCE8h]
+  0000000180A55D38: B9 01 00 00 00     mov         ecx,1
+  0000000180A55D3D: 40 84 FF           test        dil,dil
+  0000000180A55D40: 8B D8              mov         ebx,eax
+  0000000180A55D42: B8 4F 00 00 00     mov         eax,4Fh
+  0000000180A55D47: 0F 45 C8           cmovne      ecx,eax
+  0000000180A55D4A: FF 15 98 7F 22 01  call        qword ptr [0000000181C7DCE8h]
+  0000000180A55D50: 66 41 0F 6E 4E 0C  movd        xmm1,dword ptr [r14+0Ch]
+  0000000180A55D56: 8B 15 C8 BD 78 01  mov         edx,dword ptr [00000001821E1B24h]
+  0000000180A55D5C: 0F 5B C9           cvtdq2ps    xmm1,xmm1
+  0000000180A55D5F: 41 BF 1C 00 00 00  mov         r15d,1Ch
+  0000000180A55D65: 66 0F 6E C3        movd        xmm0,ebx
+  0000000180A55D69: F3 0F 5E 0D 0B A9  divss       xmm1,dword ptr [0000000181FB067Ch]
+                    55 01
+  0000000180A55D71: 0F 5B C0           cvtdq2ps    xmm0,xmm0
+  0000000180A55D74: F3 0F 59 C8        mulss       xmm1,xmm0
+  0000000180A55D78: 66 0F 6E C0        movd        xmm0,eax
+  0000000180A55D7C: 65 48 8B 04 25 58  mov         rax,qword ptr gs:[0000000000000058h]
+                    00 00 00
+  0000000180A55D85: F3 0F 2C F9        cvttss2si   edi,xmm1
+  0000000180A55D89: 48 8B 04 D0        mov         rax,qword ptr [rax+rdx*8]
+  0000000180A55D8D: 66 41 0F 6E 4E 10  movd        xmm1,dword ptr [r14+10h]
+  0000000180A55D93: 41 8B 04 07        mov         eax,dword ptr [r15+rax]
+  0000000180A55D97: 39 05 17 7B 89 01  cmp         dword ptr [00000001822ED8B4h],eax
+  0000000180A55D9D: 0F 5B C9           cvtdq2ps    xmm1,xmm1
+  0000000180A55DA0: 0F 5B C0           cvtdq2ps    xmm0,xmm0
+  0000000180A55DA3: F3 0F 5E 0D D1 A8  divss       xmm1,dword ptr [0000000181FB067Ch]
+                    55 01
+  0000000180A55DAB: F3 0F 59 C8        mulss       xmm1,xmm0
+  0000000180A55DAF: F3 0F 2C D9        cvttss2si   ebx,xmm1
+  0000000180A55DB3: 0F 8F EF 00 00 00  jg          0000000180A55EA8
+  0000000180A55DB9: 8B 0D 65 BD 78 01  mov         ecx,dword ptr [00000001821E1B24h]
+  0000000180A55DBF: 65 48 8B 04 25 58  mov         rax,qword ptr gs:[0000000000000058h]
+                    00 00 00
+  0000000180A55DC8: 48 8B 04 C8        mov         rax,qword ptr [rax+rcx*8]
+  0000000180A55DCC: 41 8B 04 07        mov         eax,dword ptr [r15+rax]
+  0000000180A55DD0: 39 05 E6 7A 89 01  cmp         dword ptr [00000001822ED8BCh],eax
+  0000000180A55DD6: 4C 8B 7C 24 40     mov         r15,qword ptr [rsp+40h]
+  0000000180A55DDB: 0F 8F F7 00 00 00  jg          0000000180A55ED8
+  0000000180A55DE1: 8B C7              mov         eax,edi
+  0000000180A55DE3: 2B 05 CF 7A 89 01  sub         eax,dword ptr [00000001822ED8B8h]
+  0000000180A55DE9: 89 3D C9 7A 89 01  mov         dword ptr [00000001822ED8B8h],edi
+  0000000180A55DEF: 48 8B 7C 24 38     mov         rdi,qword ptr [rsp+38h]
+  0000000180A55DF4: 66 0F 6E C0        movd        xmm0,eax
+  0000000180A55DF8: 8B C3              mov         eax,ebx
+  0000000180A55DFA: 2B 05 C0 7A 89 01  sub         eax,dword ptr [00000001822ED8C0h]
+  0000000180A55E00: 0F 5B C0           cvtdq2ps    xmm0,xmm0
+  0000000180A55E03: 89 1D B7 7A 89 01  mov         dword ptr [00000001822ED8C0h],ebx
+  0000000180A55E09: 48 8B 5C 24 30     mov         rbx,qword ptr [rsp+30h]
+  0000000180A55E0E: F3 0F 58 46 08     addss       xmm0,dword ptr [rsi+8]
+  0000000180A55E13: F3 0F 11 46 08     movss       dword ptr [rsi+8],xmm0
+  0000000180A55E18: 66 0F 6E C0        movd        xmm0,eax
+  0000000180A55E1C: 0F 5B C0           cvtdq2ps    xmm0,xmm0
+  0000000180A55E1F: F3 0F 58 46 0C     addss       xmm0,dword ptr [rsi+0Ch]
+  0000000180A55E24: F3 0F 11 46 0C     movss       dword ptr [rsi+0Ch],xmm0
+  0000000180A55E29: F3 0F 10 05 9F A9  movss       xmm0,dword ptr [0000000181FB07D0h]
+                    55 01
+  0000000180A55E31: B8 00 04 00 00     mov         eax,400h
+  0000000180A55E36: F3 0F 10 1D 5E A2  movss       xmm3,dword ptr [0000000181FB009Ch]
+                    55 01
+  0000000180A55E3E: 66 41 85 46 04     test        word ptr [r14+4],ax
+  0000000180A55E43: 74 27              je          0000000180A55E6C
+  0000000180A55E45: 41 0F BF 46 06     movsx       eax,word ptr [r14+6]
+  0000000180A55E4A: 66 0F 6E D0        movd        xmm2,eax
+  0000000180A55E4E: 0F 5B D2           cvtdq2ps    xmm2,xmm2
+  0000000180A55E51: 0F 2F C2           comiss      xmm0,xmm2
+  0000000180A55E54: 76 05              jbe         0000000180A55E5B
+  0000000180A55E56: 0F 28 C8           movaps      xmm1,xmm0
+  0000000180A55E59: EB 07              jmp         0000000180A55E62
+  0000000180A55E5B: 0F 28 CB           movaps      xmm1,xmm3
+  0000000180A55E5E: F3
+  0000000180A55E5F: 0F
+  0000000180A55E60: 5D                 pop         rbp
+
+  Summary
+
+     1C7C000 .text

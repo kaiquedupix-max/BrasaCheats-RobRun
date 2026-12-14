@@ -1,0 +1,187 @@
+register status=0x00000000
+modules returned=53 unity_base=0x7ff890a00000
+InputManager=0x224d3778480
+--- baseline tick=104769390
+    +0x68 last_x=0.000 last_y=0.000  +0xDC pend_x=0.000 pend_y=0.000
+game window=0x0000000000250670 previous=0x00000000000607D0 pid=3064 tid=5992 class=Chrome_WidgetWin_1 title="Polex Live Stream - Watch Live on KICK - Google Chrome" image=chrome.exe
+foreground now=0x0000000000250670 pid=6088 tid=20276 class=UnityWndClass title="ROB RUN" image=ROB RUN.exe
+--- foreground tick=104770203
+    +0x68 last_x=0.000 last_y=0.000  +0xDC pend_x=0.000 pend_y=0.000
+idle 2s: events +0 in 0 bumps
+--- ex phase flags=0x0 extra=0xeac4ffff cursor0=959,539
+  round  0 ok=1 consumed=1 free=99 events +3 cursor=959,540
+  round  1 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round  2 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round  3 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round  4 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round  5 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round  6 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round  7 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round  8 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round  9 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round 10 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round 11 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round 12 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round 13 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round 14 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round 15 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round 16 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round 17 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round 18 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round 19 ok=1 consumed=1 free=99 events +1 cursor=959,540
+ex flags=0x0 extra=0xeac4ffff: injected 20 accepted 20 game events +22
+--- ex phase flags=0x0 extra=0xeac40000 cursor0=959,540
+  round  0 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round  1 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round  2 ok=1 consumed=1 free=99 events +2 cursor=959,540
+  round  3 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round  4 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round  5 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round  6 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round  7 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round  8 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round  9 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round 10 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round 11 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round 12 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round 13 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round 14 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round 15 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round 16 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round 17 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round 18 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round 19 ok=1 consumed=1 free=99 events +1 cursor=959,540
+ex flags=0x0 extra=0xeac40000: injected 20 accepted 20 game events +21
+--- ex phase flags=0x0 extra=0xeac00000 cursor0=959,540
+  round  0 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round  1 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round  2 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round  3 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round  4 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round  5 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round  6 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round  7 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round  8 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round  9 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round 10 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round 11 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round 12 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round 13 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round 14 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round 15 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round 16 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round 17 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round 18 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round 19 ok=1 consumed=1 free=99 events +1 cursor=959,540
+ex flags=0x0 extra=0xeac00000: injected 20 accepted 20 game events +20
+--- ex phase flags=0x0 extra=0xeabfffff cursor0=959,540
+  round  0 ok=1 consumed=1 free=99 events +0 cursor=959,540
+  round  1 ok=1 consumed=1 free=99 events +0 cursor=959,540
+  round  2 ok=1 consumed=1 free=99 events +0 cursor=959,540
+  round  3 ok=1 consumed=1 free=99 events +0 cursor=959,540
+  round  4 ok=1 consumed=1 free=99 events +0 cursor=959,540
+  round  5 ok=1 consumed=1 free=99 events +0 cursor=959,540
+  round  6 ok=1 consumed=1 free=99 events +0 cursor=959,540
+  round  7 ok=1 consumed=1 free=99 events +0 cursor=959,540
+  round  8 ok=1 consumed=1 free=99 events +0 cursor=959,540
+  round  9 ok=1 consumed=1 free=99 events +0 cursor=959,540
+  round 10 ok=1 consumed=1 free=99 events +0 cursor=959,540
+  round 11 ok=1 consumed=1 free=99 events +0 cursor=959,540
+  round 12 ok=1 consumed=1 free=99 events +0 cursor=959,540
+  round 13 ok=1 consumed=1 free=99 events +0 cursor=959,540
+  round 14 ok=1 consumed=1 free=99 events +0 cursor=959,540
+  round 15 ok=1 consumed=1 free=99 events +0 cursor=959,540
+  round 16 ok=1 consumed=1 free=99 events +0 cursor=959,540
+  round 17 ok=1 consumed=1 free=99 events +0 cursor=959,540
+  round 18 ok=1 consumed=1 free=99 events +0 cursor=959,540
+  round 19 ok=1 consumed=1 free=99 events +0 cursor=959,540
+ex flags=0x0 extra=0xeabfffff: injected 20 accepted 20 game events +0
+--- ex phase flags=0x0 extra=0xeac80000 cursor0=959,540
+  round  0 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round  1 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round  2 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round  3 ok=1 consumed=1 free=99 events +2 cursor=959,540
+  round  4 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round  5 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round  6 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round  7 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round  8 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round  9 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round 10 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round 11 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round 12 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round 13 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round 14 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round 15 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round 16 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round 17 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round 18 ok=1 consumed=1 free=99 events +1 cursor=959,540
+  round 19 ok=1 consumed=1 free=99 events +1 cursor=959,540
+ex flags=0x0 extra=0xeac80000: injected 20 accepted 20 game events +21
+--- ex phase flags=0x0 extra=0xead00000 cursor0=959,540
+  round  0 ok=1 consumed=1 free=99 events +0 cursor=959,540
+  round  1 ok=1 consumed=1 free=99 events +0 cursor=959,540
+  round  2 ok=1 consumed=1 free=99 events +0 cursor=959,540
+  round  3 ok=1 consumed=1 free=99 events +0 cursor=959,540
+  round  4 ok=1 consumed=1 free=99 events +0 cursor=959,540
+  round  5 ok=1 consumed=1 free=99 events +0 cursor=959,540
+  round  6 ok=1 consumed=1 free=99 events +0 cursor=959,540
+  round  7 ok=1 consumed=1 free=99 events +0 cursor=959,540
+  round  8 ok=1 consumed=1 free=99 events +0 cursor=959,540
+  round  9 ok=1 consumed=1 free=99 events +0 cursor=959,540
+  round 10 ok=1 consumed=1 free=99 events +0 cursor=959,540
+  round 11 ok=1 consumed=1 free=99 events +0 cursor=959,540
+  round 12 ok=1 consumed=1 free=99 events +0 cursor=959,540
+  round 13 ok=1 consumed=1 free=99 events +0 cursor=959,540
+  round 14 ok=1 consumed=1 free=99 events +0 cursor=959,540
+  round 15 ok=1 consumed=1 free=99 events +0 cursor=959,540
+  round 16 ok=1 consumed=1 free=99 events +0 cursor=959,540
+  round 17 ok=1 consumed=1 free=99 events +0 cursor=959,540
+  round 18 ok=1 consumed=1 free=99 events +0 cursor=959,540
+  round 19 ok=1 consumed=1 free=99 events +0 cursor=959,540
+ex flags=0x0 extra=0xead00000: injected 20 accepted 20 game events +0
+--- ex phase flags=0x0 extra=0xffff0000 cursor0=959,540
+  round  0 ok=1 consumed=1 free=99 events +0 cursor=959,540
+  round  1 ok=1 consumed=1 free=99 events +0 cursor=959,540
+  round  2 ok=1 consumed=1 free=99 events +0 cursor=959,540
+  round  3 ok=1 consumed=1 free=99 events +0 cursor=959,540
+  round  4 ok=1 consumed=1 free=99 events +0 cursor=959,540
+  round  5 ok=1 consumed=1 free=99 events +0 cursor=959,540
+  round  6 ok=1 consumed=1 free=99 events +0 cursor=959,540
+  round  7 ok=1 consumed=1 free=99 events +0 cursor=959,540
+  round  8 ok=1 consumed=1 free=99 events +0 cursor=959,540
+  round  9 ok=1 consumed=1 free=99 events +0 cursor=959,540
+  round 10 ok=1 consumed=1 free=99 events +0 cursor=959,540
+  round 11 ok=1 consumed=1 free=99 events +0 cursor=959,540
+  round 12 ok=1 consumed=1 free=99 events +0 cursor=959,540
+  round 13 ok=1 consumed=1 free=99 events +0 cursor=959,540
+  round 14 ok=1 consumed=1 free=99 events +0 cursor=959,540
+  round 15 ok=1 consumed=1 free=99 events +0 cursor=959,540
+  round 16 ok=1 consumed=1 free=99 events +0 cursor=959,540
+  round 17 ok=1 consumed=1 free=99 events +0 cursor=959,540
+  round 18 ok=1 consumed=1 free=99 events +0 cursor=959,540
+  round 19 ok=1 consumed=1 free=99 events +0 cursor=959,540
+ex flags=0x0 extra=0xffff0000: injected 20 accepted 20 game events +0
+--- driver phase
+  round  0 events +1 stamp 7331.989 pos 959,539
+  round  1 events +1 stamp 7332.018 pos 959,539
+  round  2 events +1 stamp 7332.047 pos 959,539
+  round  3 events +1 stamp 7332.083 pos 959,539
+  round  4 events +2 stamp 7332.112 pos 959,539
+  round  5 events +1 stamp 7332.140 pos 959,539
+  round  6 events +1 stamp 7332.175 pos 959,539
+  round  7 events +1 stamp 7332.203 pos 959,539
+  round  8 events +1 stamp 7332.249 pos 959,539
+  round  9 events +1 stamp 7332.278 pos 959,539
+  round 10 events +1 stamp 7332.314 pos 959,539
+  round 11 events +1 stamp 7332.342 pos 959,539
+  round 12 events +1 stamp 7332.384 pos 959,539
+  round 13 events +1 stamp 7332.432 pos 959,539
+  round 14 events +1 stamp 7332.461 pos 959,539
+  round 15 events +1 stamp 7332.495 pos 959,539
+  round 16 events +1 stamp 7332.526 pos 959,539
+  round 17 events +1 stamp 7332.556 pos 959,539
+  round 18 events +1 stamp 7332.586 pos 959,539
+  round 19 events +1 stamp 7332.621 pos 959,539
+driver: injected 20 accepted 20 game events +21 foreground=0x0000000000250670 pid=6088 tid=20276 class=UnityWndClass title="ROB RUN" image=ROB RUN.exe
+foreground restored=0x0000000000250670

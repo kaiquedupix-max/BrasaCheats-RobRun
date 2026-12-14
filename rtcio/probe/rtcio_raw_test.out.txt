@@ -1,0 +1,94 @@
+registration=sink hwndTarget=0x0000000000B10842
+raw input devices=9
+  [0] handle=0x000000000001008F type=2 name=\\?\HID#VID_1D57&PID_FA60&MI_02&Col03#8&1db77bb3&0&0002#{4d1e55b2-f16f-11cf-88cb-001111000030}
+  [1] handle=0x000000000001008D type=2 name=\\?\HID#VID_1D57&PID_FA60&MI_02&Col02#8&1db77bb3&0&0001#{4d1e55b2-f16f-11cf-88cb-001111000030}
+  [2] handle=0x000000000001008B type=2 name=\\?\HID#VID_0DB0&PID_0076#7&3219128e&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}
+  [3] handle=0x0000000000010089 type=2 name=\\?\HID#VID_258A&PID_002A&MI_01&Col02#8&1913d82f&0&0001#{4d1e55b2-f16f-11cf-88cb-001111000030}
+  [4] handle=0x0000000000010066 type=0 name=\\?\HID#VID_1D57&PID_FA60&MI_01#8&5f3ef6e&0&0000#{378de44c-56ef-11d1-bc8c-00a0c91405dd}
+  [5] handle=0x0000000000010045 type=1 name=\\?\HID#VID_258A&PID_002A&MI_01&Col04#8&1913d82f&0&0003#{884b96c3-56ef-11d1-bc8c-00a0c91405dd}
+  [6] handle=0x0000000000010043 type=1 name=\\?\HID#VID_1D57&PID_FA60&MI_03#8&357b07f8&0&0000#{884b96c3-56ef-11d1-bc8c-00a0c91405dd}
+  [7] handle=0x0000000000010041 type=1 name=\\?\HID#VID_1D57&PID_FA60&MI_00#8&236474bb&0&0000#{884b96c3-56ef-11d1-bc8c-00a0c91405dd}
+  [8] handle=0x000000000001003F type=1 name=\\?\HID#VID_258A&PID_002A&MI_00#8&5e3bbf1&0&0000#{884b96c3-56ef-11d1-bc8c-00a0c91405dd}
+--- burst start tick=103600609 foreground=0x00000000000607D0 mode=sendinput ---
+burst  0 sent=1 win32=0
+tick=103600625 phase=1 fg=0 wParam=0x0000000000000001 size=48 hDevice=0x0000000000000000 flags=0x0000 buttons=0x0000 rawbuttons=0x00000000 extra=0x00000000 dx=8 dy=0 name=<err 6>
+tick=103600640 phase=1 fg=0 wParam=0x0000000000000001 size=48 hDevice=0x0000000000000000 flags=0x0000 buttons=0x0000 rawbuttons=0x00000000 extra=0x00000000 dx=8 dy=0 name=<err 6>
+burst  1 sent=1 win32=0
+burst  2 sent=1 win32=0
+tick=103600687 phase=1 fg=0 wParam=0x0000000000000001 size=48 hDevice=0x0000000000000000 flags=0x0000 buttons=0x0000 rawbuttons=0x00000000 extra=0x00000000 dx=8 dy=0 name=<err 6>
+burst  3 sent=1 win32=0
+tick=103600718 phase=1 fg=0 wParam=0x0000000000000001 size=48 hDevice=0x0000000000000000 flags=0x0000 buttons=0x0000 rawbuttons=0x00000000 extra=0x00000000 dx=8 dy=0 name=<err 6>
+burst  4 sent=1 win32=0
+tick=103600750 phase=1 fg=0 wParam=0x0000000000000001 size=48 hDevice=0x0000000000000000 flags=0x0000 buttons=0x0000 rawbuttons=0x00000000 extra=0x00000000 dx=8 dy=0 name=<err 6>
+burst  5 sent=1 win32=0
+tick=103600781 phase=1 fg=0 wParam=0x0000000000000001 size=48 hDevice=0x0000000000000000 flags=0x0000 buttons=0x0000 rawbuttons=0x00000000 extra=0x00000000 dx=8 dy=0 name=<err 6>
+burst  6 sent=1 win32=0
+tick=103600812 phase=1 fg=0 wParam=0x0000000000000001 size=48 hDevice=0x0000000000000000 flags=0x0000 buttons=0x0000 rawbuttons=0x00000000 extra=0x00000000 dx=8 dy=0 name=<err 6>
+burst  7 sent=1 win32=0
+tick=103600843 phase=1 fg=0 wParam=0x0000000000000001 size=48 hDevice=0x0000000000000000 flags=0x0000 buttons=0x0000 rawbuttons=0x00000000 extra=0x00000000 dx=8 dy=0 name=<err 6>
+burst  8 sent=1 win32=0
+tick=103600875 phase=1 fg=0 wParam=0x0000000000000001 size=48 hDevice=0x0000000000000000 flags=0x0000 buttons=0x0000 rawbuttons=0x00000000 extra=0x00000000 dx=8 dy=0 name=<err 6>
+burst  9 sent=1 win32=0
+tick=103600906 phase=1 fg=0 wParam=0x0000000000000001 size=48 hDevice=0x0000000000000000 flags=0x0000 buttons=0x0000 rawbuttons=0x00000000 extra=0x00000000 dx=8 dy=0 name=<err 6>
+burst 10 sent=1 win32=0
+tick=103600937 phase=1 fg=0 wParam=0x0000000000000001 size=48 hDevice=0x0000000000000000 flags=0x0000 buttons=0x0000 rawbuttons=0x00000000 extra=0x00000000 dx=8 dy=0 name=<err 6>
+burst 11 sent=1 win32=0
+tick=103600968 phase=1 fg=0 wParam=0x0000000000000001 size=48 hDevice=0x0000000000000000 flags=0x0000 buttons=0x0000 rawbuttons=0x00000000 extra=0x00000000 dx=8 dy=0 name=<err 6>
+burst 12 sent=1 win32=0
+tick=103601000 phase=1 fg=0 wParam=0x0000000000000001 size=48 hDevice=0x0000000000000000 flags=0x0000 buttons=0x0000 rawbuttons=0x00000000 extra=0x00000000 dx=8 dy=0 name=<err 6>
+burst 13 sent=1 win32=0
+tick=103601031 phase=1 fg=0 wParam=0x0000000000000001 size=48 hDevice=0x0000000000000000 flags=0x0000 buttons=0x0000 rawbuttons=0x00000000 extra=0x00000000 dx=8 dy=0 name=<err 6>
+burst 14 sent=1 win32=0
+tick=103601062 phase=1 fg=0 wParam=0x0000000000000001 size=48 hDevice=0x0000000000000000 flags=0x0000 buttons=0x0000 rawbuttons=0x00000000 extra=0x00000000 dx=8 dy=0 name=<err 6>
+burst 15 sent=1 win32=0
+tick=103601093 phase=1 fg=0 wParam=0x0000000000000001 size=48 hDevice=0x0000000000000000 flags=0x0000 buttons=0x0000 rawbuttons=0x00000000 extra=0x00000000 dx=8 dy=0 name=<err 6>
+tick=103601109 phase=1 fg=0 wParam=0x0000000000000001 size=48 hDevice=0x0000000000000000 flags=0x0000 buttons=0x0000 rawbuttons=0x00000000 extra=0x00000000 dx=8 dy=0 name=<err 6>
+burst 16 sent=1 win32=0
+burst 17 sent=1 win32=0
+tick=103601156 phase=1 fg=0 wParam=0x0000000000000001 size=48 hDevice=0x0000000000000000 flags=0x0000 buttons=0x0000 rawbuttons=0x00000000 extra=0x00000000 dx=8 dy=0 name=<err 6>
+burst 18 sent=1 win32=0
+tick=103601187 phase=1 fg=0 wParam=0x0000000000000001 size=48 hDevice=0x0000000000000000 flags=0x0000 buttons=0x0000 rawbuttons=0x00000000 extra=0x00000000 dx=8 dy=0 name=<err 6>
+burst 19 sent=1 win32=0
+tick=103601218 phase=1 fg=0 wParam=0x0000000000000001 size=48 hDevice=0x0000000000000000 flags=0x0000 buttons=0x0000 rawbuttons=0x00000000 extra=0x00000000 dx=8 dy=0 name=<err 6>
+burst 20 sent=1 win32=0
+tick=103601250 phase=1 fg=0 wParam=0x0000000000000001 size=48 hDevice=0x0000000000000000 flags=0x0000 buttons=0x0000 rawbuttons=0x00000000 extra=0x00000000 dx=8 dy=0 name=<err 6>
+burst 21 sent=1 win32=0
+tick=103601281 phase=1 fg=0 wParam=0x0000000000000001 size=48 hDevice=0x0000000000000000 flags=0x0000 buttons=0x0000 rawbuttons=0x00000000 extra=0x00000000 dx=8 dy=0 name=<err 6>
+burst 22 sent=1 win32=0
+tick=103601312 phase=1 fg=0 wParam=0x0000000000000001 size=48 hDevice=0x0000000000000000 flags=0x0000 buttons=0x0000 rawbuttons=0x00000000 extra=0x00000000 dx=8 dy=0 name=<err 6>
+burst 23 sent=1 win32=0
+tick=103601343 phase=1 fg=0 wParam=0x0000000000000001 size=48 hDevice=0x0000000000000000 flags=0x0000 buttons=0x0000 rawbuttons=0x00000000 extra=0x00000000 dx=8 dy=0 name=<err 6>
+burst 24 sent=1 win32=0
+tick=103601375 phase=1 fg=0 wParam=0x0000000000000001 size=48 hDevice=0x0000000000000000 flags=0x0000 buttons=0x0000 rawbuttons=0x00000000 extra=0x00000000 dx=8 dy=0 name=<err 6>
+burst 25 sent=1 win32=0
+tick=103601406 phase=1 fg=0 wParam=0x0000000000000001 size=48 hDevice=0x0000000000000000 flags=0x0000 buttons=0x0000 rawbuttons=0x00000000 extra=0x00000000 dx=8 dy=0 name=<err 6>
+burst 26 sent=1 win32=0
+tick=103601437 phase=1 fg=0 wParam=0x0000000000000001 size=48 hDevice=0x0000000000000000 flags=0x0000 buttons=0x0000 rawbuttons=0x00000000 extra=0x00000000 dx=8 dy=0 name=<err 6>
+burst 27 sent=1 win32=0
+tick=103601468 phase=1 fg=0 wParam=0x0000000000000001 size=48 hDevice=0x0000000000000000 flags=0x0000 buttons=0x0000 rawbuttons=0x00000000 extra=0x00000000 dx=8 dy=0 name=<err 6>
+burst 28 sent=1 win32=0
+tick=103601500 phase=1 fg=0 wParam=0x0000000000000001 size=48 hDevice=0x0000000000000000 flags=0x0000 buttons=0x0000 rawbuttons=0x00000000 extra=0x00000000 dx=8 dy=0 name=<err 6>
+burst 29 sent=1 win32=0
+tick=103601531 phase=1 fg=0 wParam=0x0000000000000001 size=48 hDevice=0x0000000000000000 flags=0x0000 buttons=0x0000 rawbuttons=0x00000000 extra=0x00000000 dx=8 dy=0 name=<err 6>
+burst 30 sent=1 win32=0
+tick=103601562 phase=1 fg=0 wParam=0x0000000000000001 size=48 hDevice=0x0000000000000000 flags=0x0000 buttons=0x0000 rawbuttons=0x00000000 extra=0x00000000 dx=8 dy=0 name=<err 6>
+burst 31 sent=1 win32=0
+tick=103601593 phase=1 fg=0 wParam=0x0000000000000001 size=48 hDevice=0x0000000000000000 flags=0x0000 buttons=0x0000 rawbuttons=0x00000000 extra=0x00000000 dx=8 dy=0 name=<err 6>
+burst 32 sent=1 win32=0
+tick=103601625 phase=1 fg=0 wParam=0x0000000000000001 size=48 hDevice=0x0000000000000000 flags=0x0000 buttons=0x0000 rawbuttons=0x00000000 extra=0x00000000 dx=8 dy=0 name=<err 6>
+burst 33 sent=1 win32=0
+tick=103601656 phase=1 fg=0 wParam=0x0000000000000001 size=48 hDevice=0x0000000000000000 flags=0x0000 buttons=0x0000 rawbuttons=0x00000000 extra=0x00000000 dx=8 dy=0 name=<err 6>
+burst 34 sent=1 win32=0
+tick=103601687 phase=1 fg=0 wParam=0x0000000000000001 size=48 hDevice=0x0000000000000000 flags=0x0000 buttons=0x0000 rawbuttons=0x00000000 extra=0x00000000 dx=8 dy=0 name=<err 6>
+tick=103601703 phase=1 fg=0 wParam=0x0000000000000001 size=48 hDevice=0x0000000000000000 flags=0x0000 buttons=0x0000 rawbuttons=0x00000000 extra=0x00000000 dx=8 dy=0 name=<err 6>
+burst 35 sent=1 win32=0
+burst 36 sent=1 win32=0
+tick=103601750 phase=1 fg=0 wParam=0x0000000000000001 size=48 hDevice=0x0000000000000000 flags=0x0000 buttons=0x0000 rawbuttons=0x00000000 extra=0x00000000 dx=8 dy=0 name=<err 6>
+burst 37 sent=1 win32=0
+tick=103601781 phase=1 fg=0 wParam=0x0000000000000001 size=48 hDevice=0x0000000000000000 flags=0x0000 buttons=0x0000 rawbuttons=0x00000000 extra=0x00000000 dx=8 dy=0 name=<err 6>
+burst 38 sent=1 win32=0
+tick=103601812 phase=1 fg=0 wParam=0x0000000000000001 size=48 hDevice=0x0000000000000000 flags=0x0000 buttons=0x0000 rawbuttons=0x00000000 extra=0x00000000 dx=8 dy=0 name=<err 6>
+burst 39 sent=1 win32=0
+tick=103601843 phase=1 fg=0 wParam=0x0000000000000001 size=48 hDevice=0x0000000000000000 flags=0x0000 buttons=0x0000 rawbuttons=0x00000000 extra=0x00000000 dx=8 dy=0 name=<err 6>
+--- burst end tick=103601859 ---
+events_total=40 events_burst=40 dx_burst=320 dy_burst=0

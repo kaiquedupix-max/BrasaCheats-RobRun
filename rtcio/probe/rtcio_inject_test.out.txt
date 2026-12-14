@@ -1,0 +1,37 @@
+target pid=6088 window=0x0000000000250670 previous=0x0000000000250670
+foreground now=0x0000000000250670
+before   tick=99941546 cursor=(960,540)
+round  0 dx=15 dy=0 ok=1 win32=0 consumed=1 free=99 ret=780
+right    tick=99941578 cursor=(959,539)
+round  1 dx=15 dy=0 ok=1 win32=0 consumed=1 free=99 ret=780
+right    tick=99941609 cursor=(959,540)
+round  2 dx=15 dy=0 ok=1 win32=0 consumed=1 free=99 ret=780
+right    tick=99941640 cursor=(959,539)
+round  3 dx=15 dy=0 ok=1 win32=0 consumed=1 free=99 ret=780
+right    tick=99941671 cursor=(959,540)
+round  4 dx=15 dy=0 ok=1 win32=0 consumed=1 free=99 ret=780
+right    tick=99941703 cursor=(959,539)
+round  5 dx=15 dy=0 ok=1 win32=0 consumed=1 free=99 ret=780
+right    tick=99941734 cursor=(959,540)
+round  6 dx=15 dy=0 ok=1 win32=0 consumed=1 free=99 ret=780
+right    tick=99941765 cursor=(959,539)
+round  7 dx=15 dy=0 ok=1 win32=0 consumed=1 free=99 ret=780
+right    tick=99941796 cursor=(959,540)
+round  0 dx=-15 dy=0 ok=1 win32=0 consumed=1 free=99 ret=780
+left     tick=99941828 cursor=(960,539)
+round  1 dx=-15 dy=0 ok=1 win32=0 consumed=1 free=99 ret=780
+left     tick=99941859 cursor=(960,540)
+round  2 dx=-15 dy=0 ok=1 win32=0 consumed=1 free=99 ret=780
+left     tick=99941890 cursor=(960,539)
+round  3 dx=-15 dy=0 ok=1 win32=0 consumed=1 free=99 ret=780
+left     tick=99941921 cursor=(960,540)
+round  4 dx=-15 dy=0 ok=1 win32=0 consumed=1 free=99 ret=780
+left     tick=99941953 cursor=(960,539)
+round  5 dx=-15 dy=0 ok=1 win32=0 consumed=1 free=99 ret=780
+left     tick=99941984 cursor=(960,540)
+round  6 dx=-15 dy=0 ok=1 win32=0 consumed=1 free=99 ret=780
+left     tick=99942015 cursor=(960,539)
+round  7 dx=-15 dy=0 ok=1 win32=0 consumed=1 free=99 ret=780
+left     tick=99942046 cursor=(960,540)
+after    tick=99942046 cursor=(960,540)
+foreground restored=0x0000000000250670

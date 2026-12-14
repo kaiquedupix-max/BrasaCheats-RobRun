@@ -1,0 +1,21 @@
+registration=sink hwndTarget=0x0000000000880750
+raw input devices=9
+  [0] handle=0x000000000001008F type=2 name=\\?\HID#VID_1D57&PID_FA60&MI_02&Col03#8&1db77bb3&0&0002#{4d1e55b2-f16f-11cf-88cb-001111000030}
+  [1] handle=0x000000000001008D type=2 name=\\?\HID#VID_1D57&PID_FA60&MI_02&Col02#8&1db77bb3&0&0001#{4d1e55b2-f16f-11cf-88cb-001111000030}
+  [2] handle=0x000000000001008B type=2 name=\\?\HID#VID_0DB0&PID_0076#7&3219128e&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}
+  [3] handle=0x0000000000010089 type=2 name=\\?\HID#VID_258A&PID_002A&MI_01&Col02#8&1913d82f&0&0001#{4d1e55b2-f16f-11cf-88cb-001111000030}
+  [4] handle=0x0000000000010066 type=0 name=\\?\HID#VID_1D57&PID_FA60&MI_01#8&5f3ef6e&0&0000#{378de44c-56ef-11d1-bc8c-00a0c91405dd}
+  [5] handle=0x0000000000010045 type=1 name=\\?\HID#VID_258A&PID_002A&MI_01&Col04#8&1913d82f&0&0003#{884b96c3-56ef-11d1-bc8c-00a0c91405dd}
+  [6] handle=0x0000000000010043 type=1 name=\\?\HID#VID_1D57&PID_FA60&MI_03#8&357b07f8&0&0000#{884b96c3-56ef-11d1-bc8c-00a0c91405dd}
+  [7] handle=0x0000000000010041 type=1 name=\\?\HID#VID_1D57&PID_FA60&MI_00#8&236474bb&0&0000#{884b96c3-56ef-11d1-bc8c-00a0c91405dd}
+  [8] handle=0x000000000001003F type=1 name=\\?\HID#VID_258A&PID_002A&MI_00#8&5e3bbf1&0&0000#{884b96c3-56ef-11d1-bc8c-00a0c91405dd}
+tick=104188921 phase=0 fg=0 wParam=0x0000000000000001 size=48 hDevice=0x0000000000010066 flags=0x0000 buttons=0x0000 rawbuttons=0x00000000 extra=0xeac60904 dx=0 dy=-1 name=\\?\HID#VID_1D57&PID_FA60&MI_01#8&5f3ef6e&0&0000#{378de44c-56ef-11d1-bc8c-00a0c91405dd}
+tick=104188921 phase=0 fg=0 wParam=0x0000000000000001 size=48 hDevice=0x0000000000010066 flags=0x0000 buttons=0x0000 rawbuttons=0x00000000 extra=0xeac60904 dx=0 dy=-1 name=\\?\HID#VID_1D57&PID_FA60&MI_01#8&5f3ef6e&0&0000#{378de44c-56ef-11d1-bc8c-00a0c91405dd}
+tick=104188937 phase=0 fg=0 wParam=0x0000000000000001 size=48 hDevice=0x0000000000010066 flags=0x0000 buttons=0x0000 rawbuttons=0x00000000 extra=0xeac60904 dx=1 dy=-3 name=\\?\HID#VID_1D57&PID_FA60&MI_01#8&5f3ef6e&0&0000#{378de44c-56ef-11d1-bc8c-00a0c91405dd}
+tick=104188953 phase=0 fg=0 wParam=0x0000000000000001 size=48 hDevice=0x0000000000010066 flags=0x0000 buttons=0x0000 rawbuttons=0x00000000 extra=0xeac60904 dx=0 dy=-2 name=\\?\HID#VID_1D57&PID_FA60&MI_01#8&5f3ef6e&0&0000#{378de44c-56ef-11d1-bc8c-00a0c91405dd}
+tick=104188953 phase=0 fg=0 wParam=0x0000000000000001 size=48 hDevice=0x0000000000010066 flags=0x0000 buttons=0x0000 rawbuttons=0x00000000 extra=0xeac60904 dx=0 dy=-3 name=\\?\HID#VID_1D57&PID_FA60&MI_01#8&5f3ef6e&0&0000#{378de44c-56ef-11d1-bc8c-00a0c91405dd}
+tick=104188968 phase=0 fg=0 wParam=0x0000000000000001 size=48 hDevice=0x0000000000010066 flags=0x0000 buttons=0x0000 rawbuttons=0x00000000 extra=0xeac60904 dx=0 dy=-3 name=\\?\HID#VID_1D57&PID_FA60&MI_01#8&5f3ef6e&0&0000#{378de44c-56ef-11d1-bc8c-00a0c91405dd}
+tick=104188984 phase=0 fg=0 wParam=0x0000000000000001 size=48 hDevice=0x0000000000010066 flags=0x0000 buttons=0x0000 rawbuttons=0x00000000 extra=0xeac60904 dx=0 dy=-4 name=\\?\HID#VID_1D57&PID_FA60&MI_01#8&5f3ef6e&0&0000#{378de44c-56ef-11d1-bc8c-00a0c91405dd}
+tick=104188984 phase=0 fg=0 wParam=0x0000000000000001 size=48 hDevice=0x0000000000010066 flags=0x0000 buttons=0x0000 rawbuttons=0x00000000 extra=0xeac60904 dx=0 dy=-2 name=\\?\HID#VID_1D57&PID_FA60&MI_01#8&5f3ef6e&0&0000#{378de44c-56ef-11d1-bc8c-00a0c91405dd}
+tick=104189000 phase=0 fg=0 wParam=0x0000000000000001 size=48 hDevice=0x0000000000010066 flags=0x0000 buttons=0x0000 rawbuttons=0x00000000 extra=0xeac60904 dx=0 dy=-4 name=\\?\HID#VID_1D57&PID_FA60&MI_01#8&5f3ef6e&0&0000#{378de44c-56ef-11d1-bc8c-00a0c91405dd}
+events_total=9 events_burst=0 dx_burst=0 dy_burst=0

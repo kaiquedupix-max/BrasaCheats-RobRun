@@ -1,0 +1,94 @@
+Microsoft (R) COFF/PE Dumper Version 14.44.35230.0
+Copyright (C) Microsoft Corporation.  All rights reserved.
+
+
+Dump of file C:\Program Files (x86)\Steam\steamapps\common\Rob Run\UnityPlayer.dll
+
+File Type: DLL
+
+  0000000180A50D00: 00 00              add         byte ptr [rax],al
+  0000000180A50D02: E8 29 FE FF FF     call        0000000180A50B30
+  0000000180A50D07: 48 8B 0D F2 C5 73  mov         rcx,qword ptr [000000018218D300h]
+                    01
+  0000000180A50D0E: 33 ED              xor         ebp,ebp
+  0000000180A50D10: 8B C5              mov         eax,ebp
+  0000000180A50D12: 86 41 24           xchg        al,byte ptr [rcx+24h]
+  0000000180A50D15: 48 8B 0D A4 B9 73  mov         rcx,qword ptr [000000018218C6C0h]
+                    01
+  0000000180A50D1C: 48 85 C9           test        rcx,rcx
+  0000000180A50D1F: 75 18              jne         0000000180A50D39
+  0000000180A50D21: 4C 8D 05 28 8E 00  lea         r8,[0000000180A59B50h]
+                    00
+  0000000180A50D28: BA 48 01 00 00     mov         edx,148h
+  0000000180A50D2D: 48 8D 0D 8C B9 73  lea         rcx,[000000018218C6C0h]
+                    01
+  0000000180A50D34: E8 D7 78 87 00     call        00000001812C8610
+  0000000180A50D39: 48 8B 05 80 B9 73  mov         rax,qword ptr [000000018218C6C0h]
+                    01
+  0000000180A50D40: 48 8D 15 B9 A1 43  lea         rdx,[0000000181E8AF00h]
+                    01
+  0000000180A50D47: 48 8B 0D 72 B9 73  mov         rcx,qword ptr [000000018218C6C0h]
+                    01
+  0000000180A50D4E: 41 B8 08 00 00 00  mov         r8d,8
+  0000000180A50D54: 48 81 C1 90 00 00  add         rcx,90h
+                    00
+  0000000180A50D5B: E8 70 A5 6C FF     call        000000018011B2D0
+  0000000180A50D60: 48 8B 1D 59 B9 73  mov         rbx,qword ptr [000000018218C6C0h]
+                    01
+  0000000180A50D67: 48 8D 05 52 CC FF  lea         rax,[0000000180A4D9C0h]
+                    FF
+  0000000180A50D6E: 4C 8D 05 EB 4E 87  lea         r8,[00000001812C5C60h]
+                    00
+  0000000180A50D75: 33 D2              xor         edx,edx
+  0000000180A50D77: 33 C9              xor         ecx,ecx
+  0000000180A50D79: 48 89 43 78        mov         qword ptr [rbx+78h],rax
+  0000000180A50D7D: 4C 8D 4B 60        lea         r9,[rbx+60h]
+  0000000180A50D81: 48 8D 43 68        lea         rax,[rbx+68h]
+  0000000180A50D85: 40 88 AB 81 00 00  mov         byte ptr [rbx+0000000000000081h],bpl
+                    00
+  0000000180A50D8C: 48 89 44 24 28     mov         qword ptr [rsp+28h],rax
+  0000000180A50D91: 48 89 6B 70        mov         qword ptr [rbx+70h],rbp
+  0000000180A50D95: C7 44 24 20 04 00  mov         dword ptr [rsp+20h],4
+                    00 00
+  0000000180A50D9D: C6 83 80 00 00 00  mov         byte ptr [rbx+0000000000000080h],1
+                    01
+  0000000180A50DA4: FF 15 9E C5 22 01  call        qword ptr [0000000181C7D348h]
+  0000000180A50DAA: 48 8B C8           mov         rcx,rax
+  0000000180A50DAD: 48 89 43 60        mov         qword ptr [rbx+60h],rax
+  0000000180A50DB1: FF 15 F9 C4 22 01  call        qword ptr [0000000181C7D2B0h]
+  0000000180A50DB7: BA 02 00 00 00     mov         edx,2
+  0000000180A50DBC: 48 C7 44 24 40 01  mov         qword ptr [rsp+40h],20001h
+                    00 02 00
+  0000000180A50DC5: 41 B8 10 00 00 00  mov         r8d,10h
+  0000000180A50DCB: 48 89 74 24 48     mov         qword ptr [rsp+48h],rsi
+  0000000180A50DD0: 48 8D 4C 24 40     lea         rcx,[rsp+40h]
+  0000000180A50DD5: 48 C7 44 24 50 01  mov         qword ptr [rsp+50h],60001h
+                    00 06 00
+  0000000180A50DDE: 41 BE 01 00 00 00  mov         r14d,1
+  0000000180A50DE4: 48 89 74 24 58     mov         qword ptr [rsp+58h],rsi
+  0000000180A50DE9: FF 15 39 CE 22 01  call        qword ptr [0000000181C7DC28h]
+  0000000180A50DEF: 85 C0              test        eax,eax
+  0000000180A50DF1: 75 0C              jne         0000000180A50DFF
+  0000000180A50DF3: 48 8D 0D 4E 9F 43  lea         rcx,[0000000181E8AD48h]
+                    01
+  0000000180A50DFA: E8 81 73 92 00     call        0000000181378180
+  0000000180A50DFF: 48 39 2D 3A 7F 7C  cmp         qword ptr [0000000182218D40h],rbp
+                    01
+  0000000180A50E06: 0F 85 FF 00 00 00  jne         0000000180A50F0B
+  0000000180A50E0C: 4C 8D 4C 24 40     lea         r9,[rsp+40h]
+  0000000180A50E11: 48 89 6C 24 40     mov         qword ptr [rsp+40h],rbp
+  0000000180A50E16: 4C 8D 44 24 48     lea         r8,[rsp+48h]
+  0000000180A50E1B: BA 19 00 00 00     mov         edx,19h
+  0000000180A50E20: 48 8D 0D 21 AA 43  lea         rcx,[0000000181E8B848h]
+                    01
+  0000000180A50E27: FF 15 FB D2 22 01  call        qword ptr [0000000181C7E128h]
+  0000000180A50E2D: 48 8B 4C 24 40     mov         rcx,qword ptr [rsp+40h]
+  0000000180A50E32: 4C 8D 05 07 7F 7C  lea         r8,[0000000182218D40h]
+                    01
+  0000000180A50E39: 48 8D 15 80 A9 43  lea         rdx,[0000000181E8B7C0h]
+                    01
+  0000000180A50E40: FF
+
+  Summary
+
+     1C7C000 .text

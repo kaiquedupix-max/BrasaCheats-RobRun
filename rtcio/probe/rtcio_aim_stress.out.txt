@@ -1,0 +1,42 @@
+register status=0x00000000
+modules returned=53 unity_base=0x7ff890a00000
+InputManager=0x224d3778480
+--- baseline tick=104812765
+    +0x68 last_x=0.000 last_y=0.000  +0xDC pend_x=0.000 pend_y=0.000
+game window=0x0000000000250670 previous=0x00000000000607D0 pid=3064 tid=5992 class=Chrome_WidgetWin_1 title="Polex Live Stream - Watch Live on KICK - Google Chrome" image=chrome.exe
+foreground now=0x0000000000250670 pid=6088 tid=20276 class=UnityWndClass title="ROB RUN" image=ROB RUN.exe
+--- foreground tick=104813593
+    +0x68 last_x=0.000 last_y=0.000  +0xDC pend_x=0.000 pend_y=0.000
+idle 2s: events +0 in 0 bumps
+   100 accepted=100 failed=0 events +203 free=99
+   200 accepted=200 failed=0 events +200 free=99
+   300 accepted=300 failed=0 events +201 free=99
+   400 accepted=400 failed=0 events +201 free=99
+   500 accepted=500 failed=0 events +201 free=99
+   600 accepted=600 failed=0 events +200 free=99
+   700 accepted=700 failed=0 events +201 free=99
+   800 accepted=800 failed=0 events +201 free=99
+   900 accepted=900 failed=0 events +201 free=99
+  1000 accepted=1000 failed=0 events +201 free=99
+  1100 accepted=1100 failed=0 events +200 free=99
+  1200 accepted=1200 failed=0 events +838 free=99
+  1300 accepted=1300 failed=0 events +449 free=99
+  1400 accepted=1400 failed=0 events +182 free=99
+  1500 accepted=1500 failed=0 events +105 free=99
+  1600 accepted=1600 failed=0 events +10 free=99
+  1700 accepted=1700 failed=0 events +44 free=99
+  1800 accepted=1800 failed=0 events +0 free=99
+  1900 accepted=1900 failed=0 events +20 free=99
+  2000 accepted=2000 failed=0 events +33 free=99
+  2100 accepted=2100 failed=0 events +0 free=99
+  2200 accepted=2200 failed=0 events +0 free=99
+  2300 accepted=2300 failed=0 events +62 free=99
+  2400 accepted=2400 failed=0 events +0 free=99
+  2500 accepted=2500 failed=0 events +0 free=99
+  2600 accepted=2600 failed=0 events +0 free=99
+  2700 accepted=2700 failed=0 events +0 free=99
+  2800 accepted=2800 failed=0 events +0 free=99
+  2900 accepted=2900 failed=0 events +0 free=99
+  3000 accepted=3000 failed=0 events +0 free=99
+stress: rounds=3000 accepted=3000 failed=0 game events +3953 elapsed=46469ms
+foreground restored=0x00000000000C0698

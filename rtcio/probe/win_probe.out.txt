@@ -1,0 +1,12 @@
+EnumProcessModules failed win32=5
+foreground=0x0000000000250670
+window=0x0000000000250670 class='UnityWndClass' title='ROB RUN' rect=(0,0,1920,1080) visible=1 style=0x94000000 ex=0x00000000
+    thread=20276
+window=0x00000000006D0616 class='MSCTFIME UI' title='MSCTFIME UI' rect=(0,0,0,0) visible=0 style=0x8c000000 ex=0x00000000
+    thread=20276
+window=0x00000000001508A6 class='IME' title='Default IME' rect=(0,0,0,0) visible=0 style=0x8c000000 ex=0x00000000
+    thread=20276
+thread=20276 active=0x0000000000250670 focus=0x0000000000250670 capture=0x0000000000000000 caret=0x0000000000000000 flags=0x00000000
+clip=(960,540,960,540)
+cursor=(959,539)
+mouse speed=10 accel=0,0,0

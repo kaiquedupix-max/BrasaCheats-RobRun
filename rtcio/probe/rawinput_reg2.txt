@@ -1,0 +1,163 @@
+Microsoft (R) COFF/PE Dumper Version 14.44.35230.0
+Copyright (C) Microsoft Corporation.  All rights reserved.
+
+
+Dump of file C:\Program Files (x86)\Steam\steamapps\common\Rob Run\UnityPlayer.dll
+
+File Type: DLL
+
+  0000000180A60C00: 74 08              je          0000000180A60C0A
+  0000000180A60C02: 48 8B 01           mov         rax,qword ptr [rcx]
+  0000000180A60C05: B2 01              mov         dl,1
+  0000000180A60C07: FF 50 18           call        qword ptr [rax+18h]
+  0000000180A60C0A: 48 8B 1D 97 57 78  mov         rbx,qword ptr [00000001821E63A8h]
+                    01
+  0000000180A60C11: 48 85 DB           test        rbx,rbx
+  0000000180A60C14: 74 64              je          0000000180A60C7A
+  0000000180A60C16: 48 8B 05 A3 BA 72  mov         rax,qword ptr [000000018218C6C0h]
+                    01
+  0000000180A60C1D: 48 85 C0           test        rax,rax
+  0000000180A60C20: 75 18              jne         0000000180A60C3A
+  0000000180A60C22: 4C 8D 05 27 8F FF  lea         r8,[0000000180A59B50h]
+                    FF
+  0000000180A60C29: BA 48 01 00 00     mov         edx,148h
+  0000000180A60C2E: 48 8D 0D 8B BA 72  lea         rcx,[000000018218C6C0h]
+                    01
+  0000000180A60C35: E8 D6 79 86 00     call        00000001812C8610
+  0000000180A60C3A: 48 8B 0D 7F BA 72  mov         rcx,qword ptr [000000018218C6C0h]
+                    01
+  0000000180A60C41: BA 01 00 00 00     mov         edx,1
+  0000000180A60C46: C6 81 C0 00 00 00  mov         byte ptr [rcx+00000000000000C0h],0
+                    00
+  0000000180A60C4D: 48 81 C1 C4 00 00  add         rcx,0C4h
+                    00
+  0000000180A60C54: E8 37 68 89 FF     call        00000001802F7490
+  0000000180A60C59: 48 8B 0D 60 BA 72  mov         rcx,qword ptr [000000018218C6C0h]
+                    01
+  0000000180A60C60: 48 8B 89 B8 00 00  mov         rcx,qword ptr [rcx+00000000000000B8h]
+                    00
+  0000000180A60C67: FF 15 43 C8 21 01  call        qword ptr [0000000181C7D4B0h]
+  0000000180A60C6D: 48 8B CB           mov         rcx,rbx
+  0000000180A60C70: 48 83 C4 20        add         rsp,20h
+  0000000180A60C74: 5B                 pop         rbx
+  0000000180A60C75: E9 26 EC FE FF     jmp         0000000180A4F8A0
+  0000000180A60C7A: 48 83 C4 20        add         rsp,20h
+  0000000180A60C7E: 5B                 pop         rbx
+  0000000180A60C7F: C3                 ret
+  0000000180A60C80: 48 83 EC 28        sub         rsp,28h
+  0000000180A60C84: 48 8B 0D 15 57 78  mov         rcx,qword ptr [00000001821E63A0h]
+                    01
+  0000000180A60C8B: 48 85 C9           test        rcx,rcx
+  0000000180A60C8E: 74 08              je          0000000180A60C98
+  0000000180A60C90: 48 8B 01           mov         rax,qword ptr [rcx]
+  0000000180A60C93: 33 D2              xor         edx,edx
+  0000000180A60C95: FF 50 18           call        qword ptr [rax+18h]
+  0000000180A60C98: 48 8B 0D 09 57 78  mov         rcx,qword ptr [00000001821E63A8h]
+                    01
+  0000000180A60C9F: 48 85 C9           test        rcx,rcx
+  0000000180A60CA2: 74 0B              je          0000000180A60CAF
+  0000000180A60CA4: 33 D2              xor         edx,edx
+  0000000180A60CA6: 48 83 C4 28        add         rsp,28h
+  0000000180A60CAA: E9 91 03 FF FF     jmp         0000000180A51040
+  0000000180A60CAF: 48 83 C4 28        add         rsp,28h
+  0000000180A60CB3: C3                 ret
+  0000000180A60CB4: CC                 int         3
+  0000000180A60CB5: CC                 int         3
+  0000000180A60CB6: CC                 int         3
+  0000000180A60CB7: CC                 int         3
+  0000000180A60CB8: CC                 int         3
+  0000000180A60CB9: CC                 int         3
+  0000000180A60CBA: CC                 int         3
+  0000000180A60CBB: CC                 int         3
+  0000000180A60CBC: CC                 int         3
+  0000000180A60CBD: CC                 int         3
+  0000000180A60CBE: CC                 int         3
+  0000000180A60CBF: CC                 int         3
+  0000000180A60CC0: 48 8B C4           mov         rax,rsp
+  0000000180A60CC3: 48 89 58 08        mov         qword ptr [rax+8],rbx
+  0000000180A60CC7: 48 89 70 18        mov         qword ptr [rax+18h],rsi
+  0000000180A60CCB: 57                 push        rdi
+  0000000180A60CCC: 48 83 EC 40        sub         rsp,40h
+  0000000180A60CD0: 33 F6              xor         esi,esi
+  0000000180A60CD2: 0F B6 FA           movzx       edi,dl
+  0000000180A60CD5: 48 39 35 CC 56 78  cmp         qword ptr [00000001821E63A8h],rsi
+                    01
+  0000000180A60CDC: 48 8B D9           mov         rbx,rcx
+  0000000180A60CDF: 74 3D              je          0000000180A60D1E
+  0000000180A60CE1: 48 89 48 E0        mov         qword ptr [rax-20h],rcx
+  0000000180A60CE5: BA 02 00 00 00     mov         edx,2
+  0000000180A60CEA: 48 89 48 F0        mov         qword ptr [rax-10h],rcx
+  0000000180A60CEE: 41 B8 10 00 00 00  mov         r8d,10h
+  0000000180A60CF4: 48 8D 48 D8        lea         rcx,[rax-28h]
+  0000000180A60CF8: 48 C7 40 D8 01 00  mov         qword ptr [rax-28h],20001h
+                    02 00
+  0000000180A60D00: 48 C7 40 E8 01 00  mov         qword ptr [rax-18h],60001h
+                    06 00
+  0000000180A60D08: FF 15 1A CF 21 01  call        qword ptr [0000000181C7DC28h]
+  0000000180A60D0E: 85 C0              test        eax,eax
+  0000000180A60D10: 75 0C              jne         0000000180A60D1E
+  0000000180A60D12: 48 8D 0D 2F A0 42  lea         rcx,[0000000181E8AD48h]
+                    01
+  0000000180A60D19: E8 62 74 91 00     call        0000000181378180
+  0000000180A60D1E: 48 8B 0D 7B 56 78  mov         rcx,qword ptr [00000001821E63A0h]
+                    01
+  0000000180A60D25: 48 85 C9           test        rcx,rcx
+  0000000180A60D28: 74 0D              je          0000000180A60D37
+  0000000180A60D2A: 48 8B 01           mov         rax,qword ptr [rcx]
+  0000000180A60D2D: 4C 8B C3           mov         r8,rbx
+  0000000180A60D30: 40 0F B6 D7        movzx       edx,dil
+  0000000180A60D34: FF 50 20           call        qword ptr [rax+20h]
+  0000000180A60D37: 48 8B CB           mov         rcx,rbx
+  0000000180A60D3A: E8 D1 FD FF FF     call        0000000180A60B10
+  0000000180A60D3F: 40 84 FF           test        dil,dil
+  0000000180A60D42: 75 31              jne         0000000180A60D75
+  0000000180A60D44: 8B 15 EA 93 83 01  mov         edx,dword ptr [000000018229A134h]
+  0000000180A60D4A: 85 D2              test        edx,edx
+  0000000180A60D4C: 74 68              je          0000000180A60DB6
+  0000000180A60D4E: 45 33 C9           xor         r9d,r9d
+  0000000180A60D51: 45 33 C0           xor         r8d,r8d
+  0000000180A60D54: B9 5D 00 00 00     mov         ecx,5Dh
+  0000000180A60D59: FF 15 41 CE 21 01  call        qword ptr [0000000181C7DBA0h]
+  0000000180A60D5F: 89 35 CF 93 83 01  mov         dword ptr [000000018229A134h],esi
+  0000000180A60D65: 48 8B 5C 24 50     mov         rbx,qword ptr [rsp+50h]
+  0000000180A60D6A: 48 8B 74 24 60     mov         rsi,qword ptr [rsp+60h]
+  0000000180A60D6F: 48 83 C4 40        add         rsp,40h
+  0000000180A60D73: 5F                 pop         rdi
+  0000000180A60D74: C3                 ret
+  0000000180A60D75: 45 33 C9           xor         r9d,r9d
+  0000000180A60D78: 89 35 B6 93 83 01  mov         dword ptr [000000018229A134h],esi
+  0000000180A60D7E: 4C 8D 44 24 58     lea         r8,[rsp+58h]
+  0000000180A60D83: 33 D2              xor         edx,edx
+  0000000180A60D85: B9 5E 00 00 00     mov         ecx,5Eh
+  0000000180A60D8A: FF 15 10 CE 21 01  call        qword ptr [0000000181C7DBA0h]
+  0000000180A60D90: 85 C0              test        eax,eax
+  0000000180A60D92: 74 22              je          0000000180A60DB6
+  0000000180A60D94: 8B 44 24 58        mov         eax,dword ptr [rsp+58h]
+  0000000180A60D98: 83 F8 01           cmp         eax,1
+  0000000180A60D9B: 76 19              jbe         0000000180A60DB6
+  0000000180A60D9D: 45 33 C9           xor         r9d,r9d
+  0000000180A60DA0: 89 05 8E 93 83 01  mov         dword ptr [000000018229A134h],eax
+  0000000180A60DA6: 45 33 C0           xor         r8d,r8d
+  0000000180A60DA9: 33 D2              xor         edx,edx
+  0000000180A60DAB: B9 5D 00 00 00     mov         ecx,5Dh
+  0000000180A60DB0: FF 15 EA CD 21 01  call        qword ptr [0000000181C7DBA0h]
+  0000000180A60DB6: 48 8B 5C 24 50     mov         rbx,qword ptr [rsp+50h]
+  0000000180A60DBB: 48 8B 74 24 60     mov         rsi,qword ptr [rsp+60h]
+  0000000180A60DC0: 48 83 C4 40        add         rsp,40h
+  0000000180A60DC4: 5F                 pop         rdi
+  0000000180A60DC5: C3                 ret
+  0000000180A60DC6: CC                 int         3
+  0000000180A60DC7: CC                 int         3
+  0000000180A60DC8: CC                 int         3
+  0000000180A60DC9: CC                 int         3
+  0000000180A60DCA: CC                 int         3
+  0000000180A60DCB: CC                 int         3
+  0000000180A60DCC: CC                 int         3
+  0000000180A60DCD: CC                 int         3
+  0000000180A60DCE: CC                 int         3
+  0000000180A60DCF: CC                 int         3
+  0000000180A60DD0: 48
+
+  Summary
+
+     1C7C000 .text

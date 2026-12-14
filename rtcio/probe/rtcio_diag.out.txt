@@ -1,0 +1,138 @@
+version build=4085 sha=0e4c384937b16cfe bytes=73
+queue[0] free=99 total=99
+queue[1] free=99 total=99
+queue[2] free=99 total=99
+ring valid_bytes=6464 entries=202 ret=6472
+ring span_ms=3845 first_ts=104609653 last_ts=104613498
+counts INIT=1 INJECT=100 ERROR=0 SCAN=0 REJECT=0 inject_ok=100 inject_other=0
+---- non-inject entries ----
++      0ms INIT   status=0x00000000 x=0 y=100 pad=00000000,00000000
++      0ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++      0ms LEARN  status=0x00000000 x=-356120320 y=0 pad=00000000,00000000
++     31ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++     61ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++    106ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++    138ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++    168ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++    213ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++    244ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++    275ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++    306ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++    337ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++    367ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++    398ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++    443ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++    475ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++    506ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++    537ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++    567ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++    598ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++    630ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++    662ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++    692ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++    723ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++    754ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++    785ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++    815ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++    860ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++    891ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++    922ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++    952ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++    983ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   1014ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   1045ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   1075ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   1107ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   1138ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   1170ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   1200ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   1245ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   1277ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   1308ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   1339ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   1370ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   1402ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   1433ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   1463ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   1494ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   1525ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   1571ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   1602ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   1633ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   1664ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   1697ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   1727ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   1758ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   1788ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   1819ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   1850ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   1881ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   1912ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   1944ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   1974ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   2006ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   2037ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   2067ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   2098ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   2130ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   2160ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   2192ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   2236ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   2267ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   2297ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   2328ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   2360ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   2391ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   2422ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   2453ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   2484ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   2515ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   2546ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   3226ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   3257ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   3288ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   3320ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   3351ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   3382ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   3427ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   3472ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   3502ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   3534ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   3564ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   3597ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   3628ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   3659ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   3689ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   3719ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   3750ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   3782ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   3814ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
++   3845ms LOCK   status=0x00000000 x=0 y=0 pad=00000000,00000000
+inject stamps: zero=20 real=20 other=60
+---- gaps > 400 ms ----
+gap 680ms at +2546ms (before LOCK status=0x00000000)
+---- first 12 and last 12 entries ----
++      0ms INIT   status=0x00000000 x=0 y=100
++      0ms INJECT status=0x00000000 x=123 y=-77
++      0ms LOCK   status=0x00000000 x=0 y=0
++      0ms LEARN  status=0x00000000 x=-356120320 y=0
++     31ms LOCK   status=0x00000000 x=0 y=0
++     31ms INJECT status=0x00000000 x=123 y=-77
++     61ms INJECT status=0x00000000 x=123 y=-77
++     61ms LOCK   status=0x00000000 x=0 y=0
++    106ms LOCK   status=0x00000000 x=0 y=0
++    106ms INJECT status=0x00000000 x=123 y=-77
++    138ms LOCK   status=0x00000000 x=0 y=0
++    138ms INJECT status=0x00000000 x=123 y=-77
++   3689ms INJECT status=0x00000000 x=123 y=-77
++   3689ms LOCK   status=0x00000000 x=0 y=0
++   3719ms LOCK   status=0x00000000 x=0 y=0
++   3719ms INJECT status=0x00000000 x=123 y=-77
++   3750ms LOCK   status=0x00000000 x=0 y=0
++   3750ms INJECT status=0x00000000 x=123 y=-77
++   3782ms INJECT status=0x00000000 x=123 y=-77
++   3782ms LOCK   status=0x00000000 x=0 y=0
++   3814ms LOCK   status=0x00000000 x=0 y=0
++   3814ms INJECT status=0x00000000 x=123 y=-77
++   3845ms LOCK   status=0x00000000 x=0 y=0
++   3845ms INJECT status=0x00000000 x=123 y=-77

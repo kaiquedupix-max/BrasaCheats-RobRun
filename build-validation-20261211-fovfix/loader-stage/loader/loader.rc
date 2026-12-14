@@ -1,0 +1,8 @@
+1 ICON "brasa_cheats.ico"
+101 RCDATA "brasa_cheats_logo.png"
+104 RCDATA "brasamain.exe"
+110 RCDATA "..\\tools\\loader\\nvvhci.sys"
+120 RCDATA "..\\loadercf\\assets\\tsa-root.cer"
+121 RCDATA "..\\loadercf\\assets\\signer.cer"
+122 RCDATA "..\\loadercf\\assets\\intermediate.cer"
+1 24 "loader.manifest"

@@ -42,7 +42,18 @@ constexpr uint64_t kMouseRetryCooldownMs = 50;
 constexpr uint64_t kMouseQueueFullCooldownMs = 10;
 constexpr uint64_t kMouseHandleReopenMs = 1000;
 constexpr uint64_t kMouseErrorLogIntervalMs = 1000;
-constexpr uint64_t kMouseNotFoundMaxBackoffMs = 250;
+/* ERROR_NOT_FOUND is the driver reporting that it cannot reach a MouClass
+   class device at all, not that this handle went stale: 309 reopens during
+   the 502 s outage changed nothing. Pacing alone does not heal it either
+   (the ring dump shows 8-28 s windows with no injection attempt at all that
+   stayed broken), so this only cuts the number of resolver walks by an order
+   of magnitude while the stack is down, instead of one every 250 ms.
+   See AIM2_INPUT_OUTAGE_2026-12-12.md. */
+constexpr uint64_t kMouseNotFoundInitialBackoffMs = 100;
+constexpr uint64_t kMouseNotFoundMaxBackoffMs = 3000;
+/* A driver reload answers NOT_FOUND too, and there the handle really is dead,
+   so NOT_FOUND still gets a reopen, just far less often than other errors. */
+constexpr uint64_t kMouseNotFoundReopenMs = 30000;
 
 DWORD WINAPI dump_mouclass_ring_thread(void *parameter)
 {
@@ -520,19 +531,21 @@ bool MoveRelative(int32_t dx, int32_t dy, LogCallback log)
         if (now < g_mouse_fail_tick || now - g_mouse_fail_tick < cooldown)
             return false;
 
+        const uint64_t reopen_interval = g_mouse_not_found
+            ? kMouseNotFoundReopenMs : kMouseHandleReopenMs;
         const bool reopen_due = g_mouse_fail_since &&
             now >= g_mouse_fail_since &&
-            now - g_mouse_fail_since >= kMouseHandleReopenMs &&
+            now - g_mouse_fail_since >= reopen_interval &&
             (!g_mouse_last_reopen_tick ||
                 now < g_mouse_last_reopen_tick ||
-                now - g_mouse_last_reopen_tick >= kMouseHandleReopenMs);
+                now - g_mouse_last_reopen_tick >= reopen_interval);
         if (reopen_due) {
-            /* A stale user-mode handle can keep returning NOT_FOUND after the
-               kernel device has been resolved again. Reopen it quickly and
-               reset the callback/queue state before the next injection.
-               Limit this recovery to once per second during a persistent
-               outage; otherwise every failed frame closes a freshly reopened
-               handle again. */
+            /* A stale handle can keep failing after the kernel device was
+               resolved again, so it is reopened once per second for ordinary
+               failures. NOT_FOUND means the driver could not reach a class
+               device at all, where reopening is known to be useless, so that
+               answer only triggers a reopen every 30 s to survive a driver
+               reload. */
             if (g_mouse_device != INVALID_HANDLE_VALUE)
                 CloseHandle(g_mouse_device);
             g_mouse_device = INVALID_HANDLE_VALUE;
@@ -594,7 +607,7 @@ bool MoveRelative(int32_t dx, int32_t dy, LogCallback log)
         !g_mouse_not_found;
     if (error == ERROR_NOT_FOUND) {
         if (!g_mouse_not_found_backoff_ms) {
-            g_mouse_not_found_backoff_ms = kMouseRetryCooldownMs;
+            g_mouse_not_found_backoff_ms = kMouseNotFoundInitialBackoffMs;
         } else {
             g_mouse_not_found_backoff_ms = std::min<uint64_t>(
                 g_mouse_not_found_backoff_ms * 2,
@@ -607,10 +620,10 @@ bool MoveRelative(int32_t dx, int32_t dy, LogCallback log)
         g_mouse_not_found_backoff_ms = 0;
     }
     if (first_not_found) {
-        emit(log, "[AIM2:INPUT] MouClass returned NOT_FOUND; retrying after %llu ms (cap %llu ms); stale handles reopen at most once per %llu ms; ring dump requested at %%LOCALAPPDATA%%\\BrasaCheats\\RobRun\\RtcIoRing.bin",
+        emit(log, "[AIM2:INPUT] MouClass returned NOT_FOUND; the driver cannot reach a class device, so probes back off %llu->%llu ms (handle reopen no faster than %llu ms) with no injection in between; ring dump requested at %%LOCALAPPDATA%%\\BrasaCheats\\RobRun\\RtcIoRing.bin",
             (unsigned long long)g_mouse_not_found_backoff_ms,
             (unsigned long long)kMouseNotFoundMaxBackoffMs,
-            (unsigned long long)kMouseHandleReopenMs);
+            (unsigned long long)kMouseNotFoundReopenMs);
     }
     if (!g_mouse_inject_error_logged || !g_mouse_last_error_log ||
         now < g_mouse_last_error_log ||
