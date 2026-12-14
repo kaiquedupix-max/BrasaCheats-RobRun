@@ -318,7 +318,7 @@ static BOOL CALLBACK rr_hide_window_cb(HWND hwnd, LPARAM lp)
 /* Request process hiding through the driver.
  * Window styling is applied separately to remove the taskbar/Alt-Tab entry.
  * The return value reports the driver request result, not an independent
- * check of process visibility. RTCIO 4087 has no hide operation, so this
+ * check of process visibility. RTCIO 4089 has no hide operation, so this
  * currently fails and the window styling is skipped.
  */
 static BOOL rr_hide_process(void)

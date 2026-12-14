@@ -49,7 +49,7 @@ DWORD rr_spawn_and_inject_dll(DWORD game_pid, const char* game_path, const char*
 /* Request process hiding through the RtcIo driver and adjust the window
  * style after success. Return 1 on an accepted hide request, otherwise 0.
  * The result does not independently verify visibility in other tools.
- * RTCIO 4087 has no hide operation, so the call currently returns 0 and the
+ * RTCIO 4089 has no hide operation, so the call currently returns 0 and the
  * window is left as-is; the declaration stays for the next signed build.
  */
 int rr_hide_my_process(void);

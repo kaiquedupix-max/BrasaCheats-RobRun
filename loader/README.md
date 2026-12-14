@@ -1,6 +1,6 @@
 # RobRun Loader
 
-The RobRun loader owns its driver. It embeds the signed RtcIo build-4087
+The RobRun loader owns its driver. It embeds the signed RtcIo build-4089
 `nvvhci.sys` (resource 110) and installs it as the demand-start `nvvhci`
 kernel service before the game starts, exactly like the CrossFire loader. A
 fresh machine needs nothing pre-installed: no kdmapper, no external driver
@@ -27,7 +27,7 @@ installer, no temporary service.
    `%SystemRoot%\System32\drivers\nvvhci.sys` atomically.
 4. The `nvvhci` service is created when absent (`SERVICE_KERNEL_DRIVER`,
    `SERVICE_DEMAND_START`), started, and the loader requires
-   `GET_VERSION.build_id == 4087` before waiting for the game.
+   `GET_VERSION.build_id == 4089` before waiting for the game.
 
 A responding device without a running `nvvhci` service is refused, because that
 means a mapper loaded it and the file cannot be replaced safely. Reboot clears
@@ -43,11 +43,16 @@ connection shown as waiting does not prevent the local game overlay from
 rendering. By default, `CoreRR.cfg` is stored persistently under
 `%LOCALAPPDATA%\BrasaCheats\RobRun` so loader TEMP cleanup does not remove it.
 
-Aimbot and recoil relative movement prefer the RtcIo MouClass IOCTL path
-(service callback first, buffered queue fallback). If three driver delivery
-attempts fail in a row, aim assist temporarily falls back to `SendInput` and
-retries MouClass on subsequent moves. Driver/service recovery is logged. The
-reader opens `\\.\RtcIo` with shared access.
+Aimbot and recoil relative movement use the RtcIo MouClass IOCTL path only
+(service callback first, buffered queue fallback). There is no `SendInput`
+fallback: the game reads look from raw input, which ignores the user-mode
+input queue, so `SendInput` measured 0.00 degrees of rotation against 7.2
+degrees through the driver. A MouClass queue that is torn down under the
+driver is recovered instead of hidden — `nvvhci` drops its cached class-device
+pair after 150 ms of an unconsumed write, and the overlay sends
+`IOCTL_RTCIO_RESELECT` when a locked target's error stops shrinking.
+Driver/service recovery is logged. The reader opens `\\.\RtcIo` with shared
+access.
 
 ## Build
 
@@ -59,10 +64,10 @@ build_loader.bat
 
 The default overlay source is the repository's `overlay-source` directory; set
 `RR_OVERLAY_SOURCE` only to intentionally override it. The script builds the
-overlay, embeds it with the signed RtcIo build-4087 driver,
+overlay, embeds it with the signed RtcIo build-4089 driver,
 and trust-chain certificates, links `loadercf/trust.cpp`, and outputs
 `loader\BrasaCheats_Loader.exe`. It deliberately does not bump the driver build
-ID: the loader and the signed driver must match build 4087.
+ID: the loader and the signed driver must match build 4089.
 
 Closing the loader terminates its overlay child and stops the `nvvhci` service.
 

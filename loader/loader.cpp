@@ -64,8 +64,7 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM,
 #define RTCIO_IOCTL(Function) \
     CTL_CODE(FILE_DEVICE_UNKNOWN, (Function), METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_RTCIO_GET_VERSION RTCIO_IOCTL(0x845)
-#define IOCTL_RTCIO_UNLOAD     RTCIO_IOCTL(0x84C)
-#define RTCIO_BUILD_ID 4087u
+#define RTCIO_BUILD_ID 4089u
 #pragma pack(push, 1)
 typedef struct _RTCIO_VERSION_INFO {
     ULONG struct_size;
@@ -84,7 +83,7 @@ static_assert(sizeof(RTCIO_VERSION_INFO) == 73, "RtcIo version struct drift");
 #define API_PATH_REGISTER L"/api/register"
 #define API_PATH_STATUS   L"/api/loader/status"
 #define API_PATH_VERSION  L"/api/version"
-#define LOADER_VERSION    "1.0.86"
+#define LOADER_VERSION    "1.0.90"
 #define LOADER_VERSION_MARKER "BRASA_LOADER_VERSION=" LOADER_VERSION
 static const char kLoaderVersionMarker[] = LOADER_VERSION_MARKER;
 
@@ -483,35 +482,18 @@ static bool driver_version_matches(void) {
 
 // ---------------------------------------------------------------------------
 // Signed driver install + service lifecycle.
-// The signed RtcIo build-4087 nvvhci.sys is embedded (resource 110) and
+// The signed RtcIo build-4089 nvvhci.sys is embedded (resource 110) and
 // installed as the demand-start nvvhci service.
 // The loader no longer depends on a driver somebody else already installed.
+//
+// Shutdown is ControlService(SERVICE_CONTROL_STOP); RtcIo exposes no unload
+// IOCTL, so there is nothing to send the device first. The old 0x84C request
+// was a no-op: 0x84C is INJECT_EX in the driver's ABI, so it always failed
+// with ERROR_INSUFFICIENT_BUFFER and no caller ever read the result.
 // ---------------------------------------------------------------------------
 enum StopResult { STOP_OK, STOP_FAILED, STOP_NOT_ATTEMPTED };
 
 static DWORD find_process(const wchar_t *name);
-
-static bool send_driver_unload_ioctl(void) {
-    HANDLE device = CreateFileW(RTCIO_DEVICE_NAME,
-        GENERIC_READ | GENERIC_WRITE,
-        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (device == INVALID_HANDLE_VALUE) return false;
-    DWORD returned = 0;
-    const BOOL ok = DeviceIoControl(device, IOCTL_RTCIO_UNLOAD,
-        nullptr, 0, nullptr, 0, &returned, nullptr);
-    CloseHandle(device);
-    if (!ok) return false;
-    for (int i = 0; i < 50; ++i) {
-        Sleep(100);
-        HANDLE probe = CreateFileW(RTCIO_DEVICE_NAME,
-            GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (probe == INVALID_HANDLE_VALUE) return true;
-        CloseHandle(probe);
-    }
-    return true;
-}
 
 // 0 = running, 1 = stopped, 2 = absent, 3 = unknown,
 // 4 = stop-pending, 5 = start-pending
@@ -538,8 +520,6 @@ static int query_service_state(const wchar_t *name) {
 
 static StopResult stop_service_once(const wchar_t *name, DWORD *win32_out) {
     if (win32_out) *win32_out = ERROR_SUCCESS;
-
-    send_driver_unload_ioctl();
 
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr,
         SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE);
@@ -3269,6 +3249,8 @@ cleanup:
     CoUninitialize();
     return 0;
 }
+
+
 
 
 

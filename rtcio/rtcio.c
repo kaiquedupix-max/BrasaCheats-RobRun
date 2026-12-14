@@ -577,6 +577,8 @@ static NTSTATUS RtcioHandleTrace(RTCIO_TRACE_PKT *pkt, ULONG_PTR *info)
 #define MC_LOG_REJECT 4  /* diagnostic: direct-path queue snapshot failure; x=consumed */
 #define MC_LOG_LEARN  5  /* ExtraInformation learned from a real entry; x=low32, y=high32 */
 #define MC_LOG_LOCK   6  /* MouClass remove-lock usage count changed; x=count */
+#define MC_LOG_RESELECT 7 /* MouClass device cache dropped on a stalled queue;
+                             x=unread_ms, y=automatic reselect count            */
 
 #pragma pack(push, 1)
 typedef struct {
@@ -1207,9 +1209,25 @@ static volatile LONG   g_mc_cancel_races = 0;
 static PMOUSE_INPUT_DATA g_mc_ring_read_at_write = NULL;
 static volatile LONG64 g_mc_ring_pending_since_ms = 0;
 
+/* Stall self-heal. A ring write only proves the entry reached the queue, not
+   that anything is still draining it: when the mouse stack is torn down and
+   re-created the cached class device keeps pointing at the abandoned queue,
+   which stays readable forever. Every inject then returns success while the
+   game sees nothing. Detect it by watching the read pointer of our own entry
+   and re-resolve the device, with backoff so a game that simply stops polling
+   (minimised, paused, loading) cannot spin the resolution. */
+#define MC_STALL_CONFIRM_MS     150u
+#define MC_RESELECT_COOLDOWN_MS 2000u
+#define MC_RESELECT_MAX_SHIFT   4u   /* 2s, 4s, 8s, 16s, 32s */
+static volatile LONG   g_mc_stall_strikes = 0;
+static volatile LONG64 g_mc_last_auto_reselect_ms = 0;
+static volatile LONG   g_mc_auto_reselects = 0;
+static volatile LONG   g_mc_consumed_entries = 0;
+
 /* Non-blocking replacement for the old 20 ms poll. The raw input thread
-   consumes the ring on its own schedule; this only reports, on a later
-   injection, when a ring entry has gone unread for longer than 100 ms. */
+   consumes the ring on its own schedule; this reports an entry that has gone
+   unread and, once the stall is confirmed, drops the device cache so the next
+   injection binds to the queue the game is reading now. */
 static VOID RtcioCheckRingConsumption(PDEVICE_OBJECT device, const CHAR *deviceName)
 {
     const LONG64 since = InterlockedCompareExchange64(
@@ -1224,6 +1242,8 @@ static VOID RtcioCheckRingConsumption(PDEVICE_OBJECT device, const CHAR *deviceN
     if (!RtcioSnapshotQueue(device, &state)) return;
     if (state.Read != g_mc_ring_read_at_write) {
         InterlockedExchange64(&g_mc_ring_pending_since_ms, 0);
+        InterlockedExchange(&g_mc_stall_strikes, 0);
+        InterlockedIncrement(&g_mc_consumed_entries);
         return;
     }
 
@@ -1239,7 +1259,33 @@ static VOID RtcioCheckRingConsumption(PDEVICE_OBJECT device, const CHAR *deviceN
         RtcioRingLog(MC_LOG_REJECT, STATUS_IO_TIMEOUT,
             (INT32)state.Used, (INT32)state.Free);
     }
+
+    if (now - since < (LONG64)MC_STALL_CONFIRM_MS) return;
+
+    const LONG strikes = InterlockedCompareExchange(&g_mc_stall_strikes, 0, 0);
+    const ULONG shift = strikes > (LONG)MC_RESELECT_MAX_SHIFT
+        ? MC_RESELECT_MAX_SHIFT : (ULONG)strikes;
+    const LONG64 cooldown = (LONG64)MC_RESELECT_COOLDOWN_MS << shift;
+    const LONG64 last = InterlockedCompareExchange64(
+        &g_mc_last_auto_reselect_ms, 0, 0);
+    if (last && now - last < cooldown) return;
+    if (InterlockedCompareExchange64(&g_mc_last_auto_reselect_ms,
+            now, last) != last) return;
+
+    /* Clearing the pending stamp lets the next write arm a fresh check against
+       the queue resolved after the reselect. */
+    InterlockedExchange64(&g_mc_ring_pending_since_ms, 0);
+    InterlockedExchange(&g_mc_reselect_pending, 1);
+    const LONG attempt = InterlockedIncrement(&g_mc_auto_reselects);
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
+        "[RTCIO] stalled queue (%lld ms unread) device=%s attempt=%ld "
+        "cooldown=%lld ms; re-resolving MouClass\n",
+        (long long)(now - since), deviceName ? deviceName : "unknown",
+        attempt, (long long)cooldown);
+    RtcioRingLog(MC_LOG_RESELECT, STATUS_SUCCESS,
+        (INT32)(now - since), (INT32)attempt);
 }
+
 
 static NTSTATUS RtcioInjectDirectBatch(PDEVICE_OBJECT device, const CHAR *deviceName,
     const MOUSE_INPUT_DATA *entries, ULONG requested, ULONG *consumed,
@@ -1355,8 +1401,9 @@ static NTSTATUS RtcioInjectDirectBatch(PDEVICE_OBJECT device, const CHAR *device
     /* A ring write is not a failure: MouClass picks the entry up on the raw
        input thread's next read. Never invalidate the device cache here — the
        former reselect invalidated a working reference and caused random
-       injection stalls. Only STATUS_DATA_ERROR from a failed queue snapshot
-       triggers re-selection. */
+       injection stalls. Re-selection is driven by evidence instead: a failed
+       queue snapshot (STATUS_DATA_ERROR), a confirmed unconsumed entry in
+       RtcioCheckRingConsumption, or an explicit IOCTL_RTCIO_RESELECT. */
     return STATUS_SUCCESS;
 }
 
@@ -1725,6 +1772,22 @@ static NTSTATUS HandleIoctl(PIO_STACK_LOCATION stack, PIRP Irp, ULONG_PTR *infor
         return valid ? STATUS_SUCCESS : STATUS_DATA_ERROR;
     }
 
+    /* ---- RESELECT (no buffer, handled before the buffer gate) ---- */
+    if (ioctl == IOCTL_RTCIO_RESELECT) {
+        /* The cache is honoured by RtcioGetDirectReferences, which clears it
+           before resolving, so this only has to raise the flag. The pending
+           stamp is dropped because it belongs to the queue being abandoned. */
+        InterlockedExchange64(&g_mc_ring_pending_since_ms, 0);
+        InterlockedExchange(&g_mc_stall_strikes, 0);
+        InterlockedExchange64(&g_mc_last_auto_reselect_ms, 0);
+        InterlockedExchange(&g_mc_reselect_pending, 1);
+        RtcioRingLog(MC_LOG_RESELECT, STATUS_SUCCESS, -1, 0);
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
+            "[RTCIO] RESELECT requested by client\n");
+        *information = 0;
+        return STATUS_SUCCESS;
+    }
+
     if (inputBuffer == NULL) return STATUS_INVALID_PARAMETER;
 
     /* ---- GET_VERSION (own buffer layout, not RTCIO_CMD) ---- */
@@ -1769,6 +1832,14 @@ static NTSTATUS HandleIoctl(PIO_STACK_LOCATION stack, PIRP Irp, ULONG_PTR *infor
             outputSize < sizeof(RTCIO_TRACE_PKT))
             return STATUS_BUFFER_TOO_SMALL;
         return RtcioHandleTrace((RTCIO_TRACE_PKT *)inputBuffer, information);
+    }
+
+    /* ---- RESELECT (no buffer): drop the cached MouClass references ---- */
+    if (ioctl == IOCTL_RTCIO_RESELECT) {
+        /* Unreachable: handled before the buffer gate above. Kept so the case
+           list stays complete for anyone reading the dispatch. */
+        *information = 0;
+        return STATUS_SUCCESS;
     }
 
     /* ---- INJECT (own buffer layout, not RTCIO_CMD) ---- */

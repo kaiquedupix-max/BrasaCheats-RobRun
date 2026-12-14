@@ -3,7 +3,7 @@
 
 #include <ntifs.h>
 
-#define RTCIO_BUILD_ID 4087u
+#define RTCIO_BUILD_ID 4089u
 #define RTCIO_CMD_MAX 4096u
 #define RTCIO_MAX_MOVES 64u
 #define RTCIO_RING_SIZE 65536u
@@ -24,6 +24,10 @@
 #define IOCTL_RTCIO_QUEUE_CAPACITY    RTCIO_IOCTL(0x84A)
 #define IOCTL_RTCIO_INJECT_BUFFERED   RTCIO_IOCTL(0x84B)
 #define IOCTL_RTCIO_INJECT_EX         RTCIO_IOCTL(0x84C)
+/* Drop the cached MouClass class-device/file references and re-resolve them on
+ * the next injection. The driver does this by itself when a written entry is
+ * never consumed, but the client can force it too. No input buffer. */
+#define IOCTL_RTCIO_RESELECT          RTCIO_IOCTL(0x84D)
 
 #define RTCIO_IF_OBJECTS         0x0001u
 #define RTCIO_IF_HPOLY           0x0002u

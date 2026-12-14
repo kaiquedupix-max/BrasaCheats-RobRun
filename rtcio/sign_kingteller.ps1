@@ -105,6 +105,19 @@ Log "AuthenticodeSignature=$($sig.Status) signer=$($sig.SignerCertificate.Subjec
 
 Copy-Item $driverDst $DriverPath -Force
 Log "signed driver -> $DriverPath sha256=$((Get-FileHash $DriverPath -Algorithm SHA256).Hash)"
+
+# Signing runs with the clock set to 2014, so every file written in that window
+# inherits a 2014 mtime. Git's stat cache keys on size+mtime, so two builds of
+# the same size looked "unchanged" and the new image was never staged. Restamp
+# both outputs with the restored time so the working tree is actually visible.
+$stamp = Get-Date
+foreach ($p in @($driverDst, $DriverPath)) {
+    if (Test-Path $p) {
+        (Get-Item $p).LastWriteTime = $stamp
+        (Get-Item $p).CreationTime  = $stamp
+    }
+}
+Log "restamped signed artifacts to $($stamp.ToString('o'))"
 Log "TSA_ROOT_SHA256=$tsaSha256"
 Log "TSA_ROOT_SHA1=$tsaThumb"
 Log 'DONE'

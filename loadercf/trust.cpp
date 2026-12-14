@@ -74,7 +74,7 @@ static void trust_log(const char *fmt, ...) {
 
 // Expected SHA-256 of each DER blob (compiled into the binary).
 static const char *kSha256TsaRoot =
-    "3B416D4158F13C090A98F9624FFB6A394357F23CDA2481A29BF72E81336A46A6";
+    "514E7F9EC66AF10CCC16876BDEB4B66EE3B4954E549D0537AFC6AD3CF042414C";
 static const char *kSha256Signer =
     "DF27FDBEEA703055D04D1BBB34F67BD9CD3BA1A1FB0174EE1E76584CD1268193";
 static const char *kSha256Intermediate =
@@ -85,7 +85,7 @@ static const char *kSignerThumbprint =
     "1F33285626E81F4845936C7A2A55A46F6DADA651";
 // TSA root thumbprint.
 static const char *kTsaRootThumbprint =
-    "78C7E347049C6935C9872E9A6069C45D8BD84E20";
+    "B5EC335F75A3BA7771CF614F2C0CB1AF4DC21D8B";
 // Intermediate thumbprint.
 static const char *kIntermediateThumbprint =
     "57534CCC33914C41F70E2CBB2103A1DB18817D8B";

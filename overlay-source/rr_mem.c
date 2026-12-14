@@ -1,4 +1,4 @@
-/* rr_mem.c - RtcIo (RTCIO build 4087) IOCTL transport and target-module lookup.
+/* rr_mem.c - RtcIo (RTCIO build 4089) IOCTL transport and target-module lookup.
  *
  * The signed nvvhci.sys image exposes \Device\RtcIo and the RTCIO_IOCTL set.
  * Every request is a packed 4096-byte RTCIO_CMD exchanged through
@@ -25,7 +25,7 @@
 
 /* ---- RtcIo ABI (mirror of rtcio/rtcio_abi.h, user mode) ------------------ */
 
-#define RTCIO_BUILD_ID      4087u   /* signed nvvhci.sys build we speak to   */
+#define RTCIO_BUILD_ID      4089u   /* signed nvvhci.sys build we speak to   */
 #define RTCIO_CMD_MAX       4096u
 #define RTCIO_RESERVED_MAX  (RTCIO_CMD_MAX - 56u)   /* 4040 bytes            */
 
@@ -39,6 +39,7 @@
 #define IOCTL_RTCIO_INJECT      RTCIO_CTL(0x847)
 #define IOCTL_RTCIO_QUEUE_CAP   RTCIO_CTL(0x84A)
 #define IOCTL_RTCIO_INJECT_BUF  RTCIO_CTL(0x84B)
+#define IOCTL_RTCIO_RESELECT    RTCIO_CTL(0x84D)
 
 #pragma pack(push, 1)
 typedef struct {
@@ -416,7 +417,7 @@ int rr_read_batch(RR_RD_REQ* items, int n) {
     return ok > 0 ? ok : -1;
 }
 
-/* ---- Write (not offered by RTCIO 4087) ---------------------------------- */
+/* ---- Write (not offered by RTCIO 4089) ---------------------------------- */
 
 /* The signed image has no write operation. Flip RR_WRITE_FALLBACK to 1 to try
  * OpenProcess + WriteProcessMemory instead; protected targets strip the rights,
@@ -600,6 +601,19 @@ int rr_drv_inject_path(void) {
 
 int rr_drv_inject_available(void) {
     return g_inject_capable;
+}
+
+int rr_drv_reselect(void) {
+    IO_STATUS_BLOCK ios;
+    NTSTATUS st;
+    if (!rr_drv_ready()) return 0;
+    memset(&ios, 0, sizeof(ios));
+    st = g_pdioc(g_dev, NULL, NULL, NULL, &ios, IOCTL_RTCIO_RESELECT,
+                 NULL, 0, NULL, 0);
+    g_calls++;
+    if (st < 0) { g_last_error = (long)st; return 0; }
+    if (ios.Status < 0) { g_last_error = (long)ios.Status; return 0; }
+    return 1;
 }
 
 uint64_t rr_u64(uint64_t a) { uint64_t v = 0; g_ok = 0; rr_read(a, &v, 8); return v; }
@@ -942,20 +956,20 @@ int rr_scan(uint64_t start, uint64_t size, const uint8_t* pat, const char* mask,
 
 /* ---- Operations the signed image does not implement --------------------- */
 
-/* No process-hide operation in RTCIO 4087. */
+/* No process-hide operation in RTCIO 4089. */
 int rr_drv_hide_process(uint32_t pid, int hide) {
     (void)pid; (void)hide;
     return 0;
 }
 
-/* No remote allocation operation in RTCIO 4087. */
+/* No remote allocation operation in RTCIO 4089. */
 int rr_drv_alloc_remote(uint32_t pid, size_t size, uint32_t protect, uint64_t* out) {
     (void)pid; (void)size; (void)protect;
     if (out) *out = 0;
     return 0;
 }
 
-/* No thread-context operation in RTCIO 4087. */
+/* No thread-context operation in RTCIO 4089. */
 long rr_drv_get_context(uint32_t thread_id, RR_THREAD_CTX* out) {
     (void)thread_id;
     if (out) memset(out, 0, sizeof(*out));

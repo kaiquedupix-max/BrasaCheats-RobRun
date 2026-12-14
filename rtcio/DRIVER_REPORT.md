@@ -81,13 +81,14 @@ still returns `STATUS_SUCCESS`.
 | `BASE` | Returns the process section/image base. |
 | `MODULES` | Walks the target process's PEB loader list and returns module base, size, and truncated name entries. |
 | `REGISTER_PID` | Adds or refreshes a PID in the 16-entry read allowlist. |
-| `GET_VERSION` | Returns build ID `4087` and the driver's `.text` SHA-256. |
+| `GET_VERSION` | Returns build ID `4089` and the driver's `.text` SHA-256. |
 | `HASH_MODULE_TEXT` | Copies a caller-selected target-process image range and hashes its `.text` section. |
 | `INJECT` | Sends relative mouse moves through the discovered MouClass service callback. |
 | `RING_DUMP` | Returns as much as fits of the 64 KiB diagnostic ring. |
 | `TRACE` | Queues a user-mode APC that calls the supplied target-process function pointer with an intersection query. |
 | `QUEUE_CAPACITY` | Reports free and total usable entries in the selected direct MouClass queue. |
 | `INJECT_BUFFERED` | Writes relative mouse moves through the direct class-queue path. |
+| `RESELECT` | `0x84D`. Drops the cached MouClass class-device/service pair without a service restart; no input buffer. The driver raises the same reset by itself when a written queue entry is never consumed (150 ms), with exponential backoff and a reset on the first consumed entry. |
 
 `RTCIO_CMD.op` and `RTCIO_CMD.dst` are not used by the implemented handlers.
 The mouse injection requests set `UnitId` to zero, use `MOUSE_MOVE_RELATIVE`,

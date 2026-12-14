@@ -19,7 +19,7 @@ Private source and build repository for the Stage 21 external overlay and its Wi
 - `recon/stage21/lib/`: shared Stage 21 modules: live reader, snapshot publisher, ESP, aim/input, recoil, resources, and historical evidence.
 - `rtcio/`: RtcIo kernel-driver source, ABI, build script, and probe source.
 - `recon/third_party/imgui/`: vendored Dear ImGui and upstream license.
-- `loader/`: RobRun launcher source/resources. Resource 104 is the Stage 21 executable; resource 110 is the signed RtcIo build-4087 driver; 120–122 are public certificate-chain files.
+- `loader/`: RobRun launcher source/resources. Resource 104 is the Stage 21 executable; resource 110 is the signed RtcIo build-4089 driver; 120–122 are public certificate-chain files.
 - `drivers/kdrv4-mouclass/` and `driver/`: current MouClass driver source plus related base-driver source/project.
 - `shared/`: driver/user-mode packet definitions and build identity.
 - `tools/loader/` and `Assinatura Drivers/`: signed `.sys` artifacts and public certificate files. No exportable signing keys or passwords are committed.
@@ -27,7 +27,7 @@ Private source and build repository for the Stage 21 external overlay and its Wi
 
 ## Runtime architecture
 
-The loader checks prerequisites, installs/verifies the bundled signed `nvvhci.sys` as a demand-start service, and probes the RtcIo ABI first, requiring build 4087 before launching the overlay (with a legacy Kdrv4Mc probe fallback). Stage 21 publishes reader state to an in-process shared structure; the overlay takes coherent snapshots and draws ESP/UI. Aim movement prefers the RtcIo MouClass path and falls back to `SendInput` after repeated driver delivery failures, periodically retrying MouClass.
+The loader checks prerequisites, installs/verifies the bundled signed `nvvhci.sys` as a demand-start service, and probes the RtcIo ABI first, requiring build 4089 before launching the overlay (with a legacy Kdrv4Mc probe fallback). Stage 21 publishes reader state to an in-process shared structure; the overlay takes coherent snapshots and draws ESP/UI. Aim movement uses the RtcIo MouClass path only: the game reads look from raw input, so `SendInput` cannot reach it and is no longer used. A stalled MouClass queue recovers itself — the driver drops its cached class-device pair after 150 ms of an unconsumed write, and the overlay forces a reselect when a locked target's error stops shrinking.
 
 The reader resolves runtime class/field layouts from the matching IL2CPP runtime and metadata, and validates game/module fingerprints plus selected live object chains. Compiling is not proof that every feature works on the live game build. See the logs and state flags described in the docs.
 

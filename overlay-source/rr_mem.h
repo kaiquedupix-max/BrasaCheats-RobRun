@@ -1,6 +1,6 @@
 /* rr_mem.h - Driver transport and target-memory access for ROB RUN.
  *
- * The client opens \\.\RtcIo (signed nvvhci.sys, RTCIO build 4087) and
+ * The client opens \\.\RtcIo (signed nvvhci.sys, RTCIO build 4089) and
  * exchanges METHOD_BUFFERED IOCTLs using the packed 4096-byte RTCIO_CMD.
  * Target reads require the PID to be registered first and are chunked to the
  * driver's 4040-byte reply budget. Modules come from the driver's loader-list
@@ -8,7 +8,7 @@
  * fallback are layout assumptions for the supported x64 build; verify them
  * when changing Windows versions.
  *
- * RTCIO 4087 has no write, region-query, remote-alloc, thread-context or
+ * RTCIO 4089 has no write, region-query, remote-alloc, thread-context or
  * process-hide operation. Those entry points stay declared so callers keep
  * compiling; they report failure. rr_write_available() is the feature flag the
  * menu uses to mark write-dependent options as unavailable.
@@ -32,7 +32,7 @@ unsigned rr_drv_build(void);     /* build reported by GET_VERSION, 0 = none  */
 long     rr_drv_last_error(void);/* last negative NTSTATUS from the driver    */
 
 /* Request process hiding (hide != 0) or restoration (hide == 0).
- * RTCIO 4087 does not implement this operation: it always returns 0.
+ * RTCIO 4089 does not implement this operation: it always returns 0.
  * Callers must treat 0 as "not hidden" and keep their own styling.
  */
 int  rr_drv_hide_process(uint32_t pid, int hide);
@@ -56,7 +56,7 @@ int  rr_read_batch(RR_RD_REQ* items, int n);
 extern long g_batch_status, g_batch_info, g_batch_expected;
 
 /* 1 when a write path exists, 0 when the backend is read-only.
- * RTCIO 4087 is read-only, so this reports 0 unless RR_WRITE_FALLBACK is
+ * RTCIO 4089 is read-only, so this reports 0 unless RR_WRITE_FALLBACK is
  * compiled in; write-dependent features are gated on it.
  */
 int  rr_write_available(void);
@@ -80,9 +80,13 @@ int  rr_drv_inject_move(int32_t dx, int32_t dy);   /* 1 = delivered          */
 int  rr_drv_inject_probe(void);                    /* 1 = buffered queue available */
 int  rr_drv_inject_path(void);                     /* -1 failed, 0 unresolved, 1/2 path */
 int  rr_drv_inject_available(void);                /* -1 unknown, 0 queue absent, 1 ready */
+/* Make the driver forget its cached MouClass class-device/file pair so the next
+ * injection re-resolves them. The driver also does this by itself after 150 ms
+ * of an unconsumed write; this is the client-side trigger. 1 = accepted. */
+int  rr_drv_reselect(void);
 long rr_stat_injected(void);                       /* moves delivered this session  */
 
-/* One memory-region descriptor for a target address. RTCIO 4087 has no region
+/* One memory-region descriptor for a target address. RTCIO 4089 has no region
  * operation: the client uses VirtualQueryEx on the target and falls back to a
  * page-granular readability probe when the handle is refused.
  */
@@ -92,12 +96,12 @@ typedef struct RR_REGION {
 } RR_REGION;
 int  rr_query_region(uint64_t addr, RR_REGION* out);
 
-/* RTCIO 4087 does not implement remote allocation.
+/* RTCIO 4089 does not implement remote allocation.
  * Always returns 0 and stores 0 in *out.
  */
 int  rr_drv_alloc_remote(uint32_t pid, size_t size, uint32_t protect, uint64_t* out);
 
-/* Read a thread's user-mode context. RTCIO 4087 does not implement this;
+/* Read a thread's user-mode context. RTCIO 4089 does not implement this;
  * rr_drv_get_context() returns -1 and zeroes *out.
  */
 typedef struct RR_THREAD_CTX {

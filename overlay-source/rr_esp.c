@@ -4,7 +4,7 @@
  * command dispatch. rr_game.c supplies snapshots, rr_draw.c renders them,
  * and menu_imgui.cpp hosts the in-process ImGui settings page. The transport
  * in rr_mem.c sends game-memory requests to the signed RtcIo driver
- * (nvvhci.sys, build 4087).
+ * (nvvhci.sys, build 4089).
  *
  * Offline modes: --menu, --demo and --selftest.
  * Other diagnostics may attach to a process, use the driver or modify state;
@@ -320,7 +320,7 @@ typedef struct {
 static const CFG_INT g_cfg_ints[] = { BR_SETTINGS(CFG_FIELD) };
 #undef CFG_FIELD
 
-/* Options that only work by writing into target memory. The signed RTCIO 4087
+/* Options that only work by writing into target memory. The signed RTCIO 4089
  * image is read-only (no write operation), so these are pinned to 0 here no
  * matter what the page, a saved profile or a keybind asks for. The menu shows
  * them as under maintenance; drop the key from this list once a signed build
@@ -525,58 +525,42 @@ static void cleanup_overlay_logs(void) {
     /* CoreRR.cfg and brasa_user.dat are deliberately not removed. */
 }
 
-/* Aim-assist movement goes through MouClass injection.
+/* Aim-assist movement goes through MouClass injection, and only through it.
  *
  * Measured live on ROB RUN (--turnprobe): 200 injected counts through the
  * driver rotate the view 7.2 degrees, while the same move through SendInput
  * rotates it 0.00 degrees - the game reads look from raw input, which ignores
- * the user-mode queue.
+ * the user-mode queue. SendInput was dropped for that reason: it could only
+ * ever pretend to deliver while the real path was broken.
  *
- * MouClass can still go quiet mid-session: the class service pair is re-created
- * whenever the mouse stack is, and until the driver re-resolves it every call
- * reports success while nothing reaches the game. Three failed calls in a row
- * switch this to SendInput for half a second, then the driver is probed again
- * with the next move - so a dead path never leaves the aim pressing nothing.
+ * A dead path is therefore not covered up by a second API. Delivery is handled
+ * inside the driver instead: nvvhci drops its cached MouClass class-device pair
+ * after 150 ms of an unconsumed write, and aa_tick() forces a reselect when a
+ * locked target's error stops shrinking. A refusal here means the queue is full
+ * or the class stack is mid-rebuild; it is reported and retried on the next
+ * tick, and it is not the same thing as a failed delivery.
  */
 static void aa_move_mouse(int dx, int dy) {
-    static DWORD last_input_log;
-    static int driver_failures;
-    static DWORD driver_retry_at;
+    static DWORD last_fail_log;
+    static int refusal_run;
     if (!dx && !dy) return;
+    if (!rr_drv_ready()) return;
 
-    const DWORD now = timeGetTime();
-    const int cooling = driver_retry_at != 0 &&
-        (DWORD)(now - driver_retry_at) < 500u;
-    if (rr_drv_ready() && !cooling && rr_drv_inject_path() >= 0) {
-        if (rr_drv_inject_move(dx, dy)) {
-            if (driver_retry_at) {
-                driver_retry_at = 0;
-                hklogf("aim: mouseclass recovered, driver path back (path=%d)",
-                       rr_drv_inject_path());
-            }
-            driver_failures = 0;
-            return;
-        }
-        if (++driver_failures >= 3) {
-            driver_failures = 0;
-            driver_retry_at = now ? now : 1u;
-            hklogf("aim: mouseclass not delivering (path=%d), SendInput fallback",
+    if (rr_drv_inject_move(dx, dy)) {
+        if (refusal_run) {
+            refusal_run = 0;
+            hklogf("aim: mouseclass accepting again (path=%d)",
                    rr_drv_inject_path());
         }
+        return;
     }
 
-    INPUT input;
-    ZeroMemory(&input, sizeof(input));
-    input.type = INPUT_MOUSE;
-    input.mi.dx = dx;
-    input.mi.dy = dy;
-    input.mi.dwFlags = MOUSEEVENTF_MOVE;
-    const UINT sent = SendInput(1, &input, sizeof(input));
-    const DWORD input_error = sent == 1 ? ERROR_SUCCESS : GetLastError();
-    if (sent != 1 && now - last_input_log >= 2000) {
-        last_input_log = now;
-        hklogf("aim: SendInput failed winerr=%lu (mx=%d my=%d)",
-               (unsigned long)input_error, dx, dy);
+    ++refusal_run;
+    const DWORD now = timeGetTime();
+    if (now - last_fail_log >= 2000) {
+        last_fail_log = now;
+        hklogf("aim: mouseclass refused mx=%d my=%d path=%d run=%d",
+               dx, dy, rr_drv_inject_path(), refusal_run);
     }
 }
 
@@ -595,6 +579,15 @@ static void aa_tick(unsigned snapshot_seq, DWORD snapshot_at) {
     static RR_AIM_STEER steer;
     static DWORD last_diag;
     static DWORD last_move_log;
+    /* Convergence watchdog state: a stale MouClass queue accepts writes and
+       reports success, so the only observable symptom is an error that never
+       shrinks. */
+    static uint64_t watch_addr;
+    static DWORD watch_start;
+    static DWORD watch_reselect_at;
+    static float watch_initial;
+    static float watch_best;
+    static int watch_count;
     BR_Config* b = br_get();
     DWORD now = timeGetTime();
     const int key_down = (GetAsyncKeyState(b->aa_key) & 0x8000) != 0;
@@ -688,6 +681,37 @@ static void aa_tick(unsigned snapshot_seq, DWORD snapshot_at) {
     int mx, my;
     rr_aim_step(&steer, pick.dx, pick.dy, g_rcam.fov, vh, b->aa_smooth, b->aa_aim_cal,
                 elapsed, (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0, &mx, &my);
+
+    /* A dead queue looks exactly like a working one from the caller's side:
+     * every inject returns success and the correction is dropped in kernel.
+     * Watch the only honest signal there is - whether the picked point is
+     * getting closer. If a locked target stays beyond 80% of the initial error
+     * for half a second, drop the driver's cached class device. The driver also
+     * detects this itself (150 ms unconsumed write); this catches the case
+     * where the counter is healthy but the writes land nowhere. */
+    const float err_now = sqrtf(pick.dx * pick.dx + pick.dy * pick.dy);
+    if (watch_addr != p->addr) {
+        watch_addr = p->addr;
+        watch_start = now;
+        watch_initial = err_now;
+        watch_best = err_now;
+    } else {
+        if (err_now < watch_best) watch_best = err_now;
+        if ((mx || my) && watch_initial > 4.0f &&
+            (DWORD)(now - watch_start) >= 500u &&
+            watch_best > watch_initial * 0.8f &&
+            (DWORD)(now - watch_reselect_at) >= 2000u) {
+            watch_addr = 0;   /* re-arm the window from the next tick */
+            watch_reselect_at = now ? now : 1u;
+            if (rr_drv_reselect()) {
+                ++watch_count;
+                hklogf("aim: no convergence err=%.1f best=%.1f start=%.1f, "
+                       "driver reselect #%d", err_now, watch_best, watch_initial,
+                       watch_count);
+            }
+        }
+    }
+
     if ((mx || my) && now - last_move_log >= 250) {
         last_move_log = now;
         hklogf("aim: move mx=%d my=%d dist=%.1f err=(%.1f,%.1f)", mx, my, p->dist,
