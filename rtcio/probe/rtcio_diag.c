@@ -56,7 +56,7 @@ static int cmp_entry(const void *a, const void *b)
 
 int main(void)
 {
-    HANDLE h = CreateFileW(L"\\\\.\\RtcIo", GENERIC_READ | GENERIC_WRITE,
+    HANDLE h = CreateFileW(L"\\\\.\\NvvHci", GENERIC_READ | GENERIC_WRITE,
         FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
         FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) {

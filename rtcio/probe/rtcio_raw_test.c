@@ -193,7 +193,7 @@ int main(int argc, char **argv)
     const DWORD listen_ms = listen && argc > 3
         ? (DWORD)strtoul(argv[3], NULL, 10) * 1000u : 0;
 
-    HANDLE h = CreateFileW(L"\\\\.\\RtcIo", GENERIC_READ | GENERIC_WRITE,
+    HANDLE h = CreateFileW(L"\\\\.\\NvvHci", GENERIC_READ | GENERIC_WRITE,
         FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
         FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) {
@@ -205,9 +205,9 @@ int main(int argc, char **argv)
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = listener_proc;
     wc.hInstance = GetModuleHandleW(NULL);
-    wc.lpszClassName = L"RtcIoRawProbe";
+    wc.lpszClassName = L"NvvHciRawProbe";
     RegisterClassExW(&wc);
-    g_listener = CreateWindowExW(0, wc.lpszClassName, L"RtcIo raw probe",
+    g_listener = CreateWindowExW(0, wc.lpszClassName, L"NvvHci raw probe",
         WS_OVERLAPPEDWINDOW, 0, 0, 64, 64, NULL, NULL, wc.hInstance, NULL);
     if (!g_listener) {
         printf("CreateWindow failed win32=%lu\n", GetLastError());

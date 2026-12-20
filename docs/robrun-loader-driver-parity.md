@@ -2,9 +2,10 @@
 
 Date: 2026-12-06
 
-> Historical snapshot: this note records the earlier build-4079/Kdrv4Mc state.
-> The current RobRun package uses the RtcIo build-4089 driver; see
-> `loader/README.md` and `docs/DRIVER_AND_SIGNING.md`.
+> Historical snapshot: this note records the earlier build-4079/Kdrv4Mc state
+> and a later build-4089 package. It is superseded: the current source handoff
+> is unsigned RtcIo build 4096 / ABI v3, and must not be launched or installed.
+> See `loader/README.md` and `docs/DRIVER_AND_SIGNING.md`.
 
 ## What was asked
 

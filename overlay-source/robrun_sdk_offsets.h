@@ -1,8 +1,8 @@
 /* Instance field offsets re-verified against the IL2CPP dump of the build
- * installed on 2026-12-13 (IL2CPP metadata 39; GameAssembly 148,324,352 bytes,
- * 2026-12-11 16:29; CodeRegistration 0x1868FC330, MetadataRegistration
- * 0x187866910). The 2026-12-03 label in rr_build_offsets.h remains for the
- * static-field RVAs only.
+ * installed on 2026-12-18 (IL2CPP metadata 39; GameAssembly 133,274,112 bytes,
+ * PE timestamp 0x6B25229D, SizeOfImage 0x81F1000; CodeRegistration
+ * 0x185E8D7C0, MetadataRegistration 0x186BC5EF0). The static-field RVAs in
+ * rr_build_offsets.h remain disabled until re-derived for this exact binary.
  *
  * Findings of that re-check:
  *   - BattleCharacterSlotData.EOSProductUserId moved 0x40 -> 0x38; .ClanTag

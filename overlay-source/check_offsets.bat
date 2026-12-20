@@ -15,8 +15,12 @@ if not defined VS ( echo VCVARS_NOT_FOUND & exit /b 1 )
 call "%VS%\VC\Auxiliary\Build\vcvars64.bat" >nul
 if errorlevel 1 exit /b 1
 
-for %%T in (offsets_test target_state_test documented_links_test) do (
-    cl /nologo /std:c11 /W3 /O2 /MT %%T.c /Fe:%%T.exe >nul || exit /b 1
+for %%T in (offsets_test target_state_test documented_links_test inject_state_test) do (
+    if /I "%%T"=="inject_state_test" (
+        cl /nologo /std:c11 /W3 /O2 /MT inject_state_test.c rr_aimlog.c user32.lib advapi32.lib /Fe:inject_state_test.exe >nul || exit /b 1
+    ) else (
+        cl /nologo /std:c11 /W3 /O2 /MT %%T.c /Fe:%%T.exe >nul || exit /b 1
+    )
     %%T.exe
     if errorlevel 1 exit /b 1
 )

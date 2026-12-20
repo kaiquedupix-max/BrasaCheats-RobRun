@@ -28,6 +28,16 @@ static RGBA slot_color(int i) {
     return RARGB(255, c[0], c[1], c[2]);
 }
 
+/* Screen-space FOV ring for aim assist; independent of the ESP master switch. */
+static void draw_aim_fov_circle(const BR_Config* b, int vw, int vh) {
+    if (!b->aa_on || !b->aa_show_fov || vw < 16 || vh < 16) return;
+    int r = b->aa_fov_px;
+    if (r < 10) r = 10;
+    if (r > 1200) r = 1200;
+    r_ellipse((float)vw * 0.5f, (float)vh * 0.5f, (float)r, (float)r,
+              slot_color(14), 1.0f);
+}
+
 /* Map replicated role names to marker colors for cops, robbers and civilians. */
 static RGBA role_color(const char* role) {
     if (strstr(role, "cop")) return RRGB(90, 170, 255);
@@ -74,6 +84,29 @@ static RGBA role_badge_color(const RR_PLAYER* p) {
     if (strstr(p->role, "hubber") || strstr(p->role, "civilian") ||
         strstr(p->role, "citizen")) return RRGB(54, 138, 82);
     return RRGB(112, 74, 150);
+}
+
+static RGBA health_bar_color(float ratio) {
+    const float low[3] = { 242.0f, 77.0f, 71.0f };
+    const float mid[3] = { 245.0f, 204.0f, 64.0f };
+    const float high[3] = { 92.0f, 219.0f, 115.0f };
+    const float* a = low;
+    const float* b = mid;
+    float t;
+    if (ratio < 0.30f) {
+        t = ratio / 0.30f;
+    } else if (ratio < 0.60f) {
+        a = mid;
+        b = high;
+        t = (ratio - 0.30f) / 0.30f;
+    } else {
+        a = b = high;
+        t = 0.0f;
+    }
+    const unsigned r = (unsigned)(a[0] + (b[0] - a[0]) * t + 0.5f);
+    const unsigned g = (unsigned)(a[1] + (b[1] - a[1]) * t + 0.5f);
+    const unsigned blue = (unsigned)(a[2] + (b[2] - a[2]) * t + 0.5f);
+    return RRGB(r, g, blue);
 }
 
 static int weapon_level(const char* name) {
@@ -549,7 +582,10 @@ void draw_esp(const RR_PLAYER* arr, int n, const RR_CAMERA* cam, int vw, int vh)
     g_visual_scene_epoch = cam ? cam->scene_epoch : 0;
     BR_Config* b = br_get();
     b->telem_cham_n=0;
-    if (!b->enabled) return;
+    if (!b->enabled) {
+        draw_aim_fov_circle(b, vw, vh);
+        return;
+    }
     /* The screen-space FOV circle does not depend on a player or camera. */
     if (!arr || !cam || !cam->valid || n < 0) n = 0;
 
@@ -696,6 +732,35 @@ void draw_esp(const RR_PLAYER* arr, int n, const RR_CAMERA* cam, int vw, int vh)
         if (b->show_box) {
             corner_box(bx, by, bw, bh, col, line_w);
         }
+        if (b->show_health && p->health >= 0) {
+            int max_health = p->health_max;
+            if (max_health < 1) max_health = p->health <= 100 ? 100 : p->health;
+            if (max_health < p->health) max_health = p->health;
+            float ratio = (float)p->health / (float)max_health;
+            if (ratio < 0.0f) ratio = 0.0f;
+            if (ratio > 1.0f) ratio = 1.0f;
+
+            const float bar_w = 4.0f;
+            const float bar_x = bx - 8.0f;
+            r_fill(bar_x - 1.0f, by - 1.0f, bar_w + 2.0f, bh + 2.0f,
+                   RARGB(235, 8, 10, 14));
+            r_fill(bar_x, by, bar_w, bh, RARGB(230, 54, 57, 65));
+            const float fill_h = bh * ratio;
+            if (fill_h >= 1.0f)
+                r_fill(bar_x, by + bh - fill_h, bar_w, fill_h, health_bar_color(ratio));
+            r_rect(bar_x - 0.5f, by - 0.5f, bar_w + 1.0f, bh + 1.0f,
+                   RARGB(210, 220, 224, 232), 1.0f);
+        }
+        if (b->show_armor && p->armor == 1) {
+            const float armor_w = 4.0f;
+            const float armor_x = bx + bw + 4.0f;
+            r_fill(armor_x - 1.0f, by - 1.0f, armor_w + 2.0f, bh + 2.0f,
+                   RARGB(235, 8, 10, 14));
+            r_fill(armor_x, by, armor_w, bh, RARGB(230, 54, 57, 65));
+            r_fill(armor_x, by, armor_w, bh, slot_color(9));
+            r_rect(armor_x - 0.5f, by - 0.5f, armor_w + 1.0f, bh + 1.0f,
+                   RARGB(210, 220, 224, 232), 1.0f);
+        }
         if (b->show_head && p->mesh_bones && !p->pose_reused) {
             /* Clamp the head-dot radius so nearby players do not produce oversized
              * markers.
@@ -740,10 +805,12 @@ void draw_esp(const RR_PLAYER* arr, int n, const RR_CAMERA* cam, int vw, int vh)
             char label[RR_NAME_MAX];
             if (p->local) fmt_copy(label, sizeof(label), "VOCÊ", 0);
             else if (p->name[0]) fmt_copy(label, sizeof(label), p->name, 0);
+            else if (p->id) snprintf(label, sizeof(label), "#%d", p->id);
             else label[0] = 0;
             if (label[0]) {
-                gpu_font((float)b->esp_name_size);
-                r_text(fx, by - name_height - 3.0f, label, slot_color(6), RT_CENTER | RT_OUTLINE);
+                gpu_font(name_height);
+                r_text(fx, by - name_height - 3.0f, label,
+                       RRGB(255, 255, 255), RT_CENTER | RT_OUTLINE);
             }
         }
         if (p->hidden_in_object) {
@@ -833,15 +900,6 @@ void draw_esp(const RR_PLAYER* arr, int n, const RR_CAMERA* cam, int vw, int vh)
             r_text(fx, label_y, "CROUCHING", slot_color(6), RT_CENTER | RT_OUTLINE);
             label_y += (float)b->esp_info_size * esp_font_scale + 2.0f;
         }
-        if (b->show_armor && p->armor == 1) {
-            const float badge_x = bx + bw + 4.0f;
-            const float badge_y = by + 2.0f;
-            gpu_font((float)b->esp_badge_size);
-            draw_standard_badge(badge_x +
-                (r_text_width("COLETE") + 12.0f) * 0.5f,
-                badge_y, "COLETE", slot_color(9),
-                (float)b->esp_badge_size, esp_font_scale);
-        }
         if (p->dead) {
             gpu_font((float)b->esp_info_size);
             r_text(fx, by + bh * 0.5f, "MORTO", slot_color(5), RT_CENTER | RT_OUTLINE);
@@ -849,14 +907,8 @@ void draw_esp(const RR_PLAYER* arr, int n, const RR_CAMERA* cam, int vw, int vh)
         drawn++;
     }
 
-    /* Aim-assist FOV circle: same circle that defines the capture zone. */
-    if (b->aa_on && b->aa_show_fov) {
-        int r = b->aa_fov_px;
-        if (r < 10) r = 10;
-        if (r > 1200) r = 1200;
-        r_ellipse((float)vw * 0.5f, (float)vh * 0.5f, (float)r, (float)r,
-                  slot_color(14), 1.0f);
-    }
+    draw_aim_fov_circle(b, vw, vh);
+
     if (b->radar_on && n > 0) draw_radar(arr, n, cam, vw, vh, b);
 
     b->telem_targets = drawn;

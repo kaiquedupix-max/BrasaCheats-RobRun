@@ -1,6 +1,6 @@
 /*
  * RTCIO MouClass driver.
- * Device: \Device\RtcIo   DOS alias: \\.\RtcIo
+ * Device: \Device\NvvHci   DOS alias: \\.\NvvHci
  */
 
 #include <ntdef.h>
@@ -12,36 +12,6 @@
 #include <wdmsec.h>
 #include <stddef.h>
 #include "rtcio_abi.h"
-
-/*
- * The public Windows Kit headers do not declare these internal APC helpers.
- * Keep the x64 ABI declarations local so this driver can be rebuilt with the
- * current WDK instead of relying on an older prebuilt binary.
- */
-typedef VOID (NTAPI *PKNORMAL_ROUTINE)(
-    PVOID NormalContext, PVOID SystemArgument1, PVOID SystemArgument2);
-typedef enum _KAPC_ENVIRONMENT {
-    OriginalApcEnvironment,
-    AttachedApcEnvironment,
-    CurrentApcEnvironment,
-    InsertApcEnvironment
-} KAPC_ENVIRONMENT;
-typedef VOID (NTAPI *PKKERNEL_ROUTINE)(
-    PKAPC Apc, PKNORMAL_ROUTINE *NormalRoutine, PVOID *NormalContext,
-    PVOID *SystemArgument1, PVOID *SystemArgument2);
-typedef VOID (NTAPI *PKRUNDOWN_ROUTINE)(PKAPC Apc);
-
-NTKERNELAPI VOID NTAPI KeInitializeApc(
-    PKAPC Apc, PKTHREAD Thread, KAPC_ENVIRONMENT Environment,
-    PKKERNEL_ROUTINE KernelRoutine, PKRUNDOWN_ROUTINE RundownRoutine,
-    PKNORMAL_ROUTINE NormalRoutine, KPROCESSOR_MODE ProcessorMode,
-    PVOID NormalContext);
-NTKERNELAPI BOOLEAN NTAPI KeInsertQueueApc(
-    PKAPC Apc, PVOID SystemArgument1, PVOID SystemArgument2,
-    KPRIORITY Increment);
-
-typedef PETHREAD (NTAPI *PFN_PS_GET_NEXT_PROCESS_THREAD)(
-    PEPROCESS Process, PETHREAD Thread);
 
 /* Kernel-mode builds do not link the user-mode floating-point runtime. */
 int _fltused = 0;
@@ -104,11 +74,12 @@ static CHAR g_DriverTextSha256[65] = {};
 static PVOID g_MappedBase = NULL;
 static ULONG g_MappedSize = 0;
 static volatile LONG g_pool_live_allocations;
-static volatile LONG64 g_pool_last_log_ms;
 
 /* -------------------------------------------------------------------------
  * Pool helpers (identical to base)
  * ---------------------------------------------------------------------- */
+#define RTCIO_POOL_TAG 'NvvH'
+
 static PVOID RtcioAllocatePool(SIZE_T size, ULONG tag)
 {
     PVOID p = ExAllocatePool2(POOL_FLAG_NON_PAGED, size, tag);
@@ -121,19 +92,6 @@ static VOID RtcioFreePool(PVOID p, ULONG tag)
     if (!p) return;
     ExFreePoolWithTag(p, tag);
     InterlockedDecrement(&g_pool_live_allocations);
-}
-
-static VOID RtcioLogPoolCount(VOID)
-{
-    ULONGLONG qpc = 0;
-    const LONG64 now_ms = (LONG64)(KeQueryInterruptTimePrecise(&qpc) / 10000ULL);
-    LONG64 last = InterlockedCompareExchange64(&g_pool_last_log_ms, 0, 0);
-    if (!last) { InterlockedCompareExchange64(&g_pool_last_log_ms, now_ms, 0); return; }
-    if (now_ms - last >= 30000 &&
-        InterlockedCompareExchange64(&g_pool_last_log_ms, now_ms, last) == last)
-        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
-            "[RTCIO:POOL] allocations=%ld\n",
-            InterlockedCompareExchange(&g_pool_live_allocations, 0, 0));
 }
 
 /* -------------------------------------------------------------------------
@@ -202,7 +160,7 @@ static NTSTATUS RtcioHashImageText(PVOID imageBase, ULONG imageSize, PCHAR hashO
     status = BCryptGetProperty(algorithm, BCRYPT_OBJECT_LENGTH,
         (PUCHAR)&objectLength, sizeof(objectLength), &propertyLength, 0);
     if (!NT_SUCCESS(status) || !objectLength) goto Exit;
-    hashObject = (PUCHAR)RtcioAllocatePool(objectLength, 'hDKK');
+    hashObject = (PUCHAR)RtcioAllocatePool(objectLength, RTCIO_POOL_TAG);
     if (!hashObject) { status = STATUS_INSUFFICIENT_RESOURCES; goto Exit; }
     status = BCryptCreateHash(algorithm, &hash, hashObject, objectLength, NULL, 0, 0);
     if (!NT_SUCCESS(status)) goto Exit;
@@ -218,7 +176,7 @@ static NTSTATUS RtcioHashImageText(PVOID imageBase, ULONG imageSize, PCHAR hashO
 
 Exit:
     if (hash)       BCryptDestroyHash(hash);
-    if (hashObject) RtcioFreePool(hashObject, 'hDKK');
+    if (hashObject) RtcioFreePool(hashObject, RTCIO_POOL_TAG);
     if (algorithm)  BCryptCloseAlgorithmProvider(algorithm, 0);
     if (!NT_SUCCESS(status)) RtlZeroMemory(hashOut, 65);
     return status;
@@ -280,10 +238,9 @@ static NTSTATUS RegisterPid(ULONG pid)
     if (!NT_SUCCESS(status)) ObDereferenceObject(process);
     if (replaced) ObDereferenceObject(replaced);
     if (NT_SUCCESS(status))
-        DbgPrint("[RTCIO] REGISTER_PID pid=%lu result=%s count=%lu\n",
-            pid, duplicate ? "duplicate-idempotent" : "registered", count);
+        ((void)0);
     else
-        DbgPrint("[RTCIO] REGISTER_PID rejected pid=%lu status=0x%08X\n", pid, (ULONG)status);
+        ((void)0);
     return status;
 }
 
@@ -306,265 +263,50 @@ static FAST_MUTEX                 g_mc_init_mtx;
 static volatile LONG              g_mc_init_done = 0;
 static volatile LONG64            g_mc_init_defer_until_ms = 0;
 
-/* =========================================================================
- * Trace (IntersectSegment APC) subsystem
- * ======================================================================= */
-static FAST_MUTEX g_trace_mutex;      /* serialises entire trace operation  */
-static ULONG      g_trace_pid  = 0;   /* PID whose APC page we hold         */
-static PVOID      g_trace_page = NULL; /* PAGE_EXECUTE_READWRITE in game VA  */
-static ULONG      g_trace_first_results = 0;
+/* ABI-v3: shared/exclusive guard covering both caches, resolution, and generation
+ * increment. Shared for MOVE hot-path; exclusive for PROBE/INVALIDATE/re-resolve.
+ * Initialized in RealInit; torn down in DriverUnloadDummy. */
+static ERESOURCE                  g_mc_resource;
+static BOOLEAN                    g_mc_resource_init = FALSE;
 
-/* KernelRoutine: frees the KAPC allocation; runs at APC_LEVEL (kernel). */
-static VOID NTAPI TraceApcKernelRoutine(
-    PKAPC                Apc,
-    PKNORMAL_ROUTINE    *NormalRoutine,
-    PVOID               *NormalContext,
-    PVOID               *SystemArg1,
-    PVOID               *SystemArg2)
+/* Generation token: PROBE increments, MOVE validates before injecting. */
+static volatile LONG              g_mc_generation = 0;
+
+/* Performance counter frequency cached at RealInit time. */
+static LARGE_INTEGER              g_perf_freq;
+
+/* Versioned ABI stats counters (all InterlockedIncrement/Exchange). */
+static volatile LONG              g_stat_attempts      = 0;
+static volatile LONG              g_stat_delivered     = 0;
+static volatile LONG              g_stat_dropped       = 0;
+static volatile LONG              g_stat_overruns      = 0;
+static volatile LONG              g_stat_probe_count   = 0;
+static volatile LONG              g_stat_probe_fail    = 0;
+static volatile LONG              g_stat_last_status   = 0;
+static volatile LONG              g_stat_last_latency  = 0;
+
+static VOID RtcioRecordMoveStats(NTSTATUS status, ULONG requested,
+    ULONG consumed, ULONG latencyUs)
 {
-    UNREFERENCED_PARAMETER(NormalRoutine);
-    UNREFERENCED_PARAMETER(NormalContext);
-    UNREFERENCED_PARAMETER(SystemArg1);
-    UNREFERENCED_PARAMETER(SystemArg2);
-    RtcioFreePool(Apc, 'kpAK');
+    if (requested)
+        InterlockedExchangeAdd(&g_stat_attempts, (LONG)requested);
+    if (consumed)
+        InterlockedExchangeAdd(&g_stat_delivered, (LONG)consumed);
+    if (requested > consumed)
+        InterlockedExchangeAdd(&g_stat_dropped, (LONG)(requested - consumed));
+    if (status == STATUS_INSUFFICIENT_RESOURCES)
+        InterlockedIncrement(&g_stat_overruns);
+    InterlockedExchange(&g_stat_last_status, (LONG)status);
+    InterlockedExchange(&g_stat_last_latency, (LONG)latencyUs);
 }
 
-/* x64 PIC stub (~49 bytes):
- *   void NormalRoutine(TraceArg* arg, PVOID, PVOID)   [rcx = arg]
- * Calls arg->fn_ptr(arg->iface_va, arg->query_va, arg->result_va),
- * writes the boolean return to arg->vis, then sets arg->done = 1.
- */
-static const UCHAR g_trace_stub[] = {
-    0x55,                         /* push rbp              */
-    0x48, 0x89, 0xE5,             /* mov  rbp, rsp         */
-    0x48, 0x83, 0xE4, 0xF0,       /* and  rsp, -16         */
-    0x48, 0x83, 0xEC, 0x20,       /* sub  rsp, 20h         */
-    0x49, 0x89, 0xCA,             /* mov  r10, rcx  (arg)  */
-    0x49, 0x8B, 0x02,             /* mov  rax, [r10]       fn_ptr   */
-    0x49, 0x8B, 0x4A, 0x08,       /* mov  rcx, [r10+08h]   iface_va */
-    0x49, 0x8B, 0x52, 0x10,       /* mov  rdx, [r10+10h]   query_va */
-    0x4D, 0x8B, 0x42, 0x18,       /* mov  r8,  [r10+18h]   result_va*/
-    0xFF, 0xD0,                   /* call rax              */
-    0x0F, 0xB6, 0xC0,             /* movzx eax, al         */
-    0x41, 0x88, 0x42, 0x21,       /* mov  [r10+21h], al    vis      */
-    0x41, 0xC6, 0x42, 0x20, 0x01, /* mov  byte [r10+20h],1 done     */
-    0x48, 0x8B, 0xE5,             /* mov  rsp, rbp         */
-    0x5D,                         /* pop  rbp              */
-    0xC3                          /* ret                   */
-};
-
-/* Allocate or reuse the APC page in the game process.
- * Called with g_trace_mutex held.  Leaves g_trace_page valid on success. */
-static NTSTATUS RtcioTraceEnsurePage(PEPROCESS proc, ULONG pid)
+static ULONG RtcioQpcElapsedUs(LARGE_INTEGER start, LARGE_INTEGER end)
 {
-    if (g_trace_page && g_trace_pid == pid) return STATUS_SUCCESS;
-
-    /* PID changed — abandon old page (leak in dead process VA, harmless). */
-    g_trace_page = NULL;
-    g_trace_pid  = 0;
-
-    PVOID   page  = NULL;
-    SIZE_T  sz    = 0x1000;
-    KAPC_STATE apc;
-    KeStackAttachProcess(proc, &apc);
-    NTSTATUS st = ZwAllocateVirtualMemory(NtCurrentProcess(), &page, 0, &sz,
-                                          MEM_COMMIT | MEM_RESERVE,
-                                          PAGE_EXECUTE_READWRITE);
-    if (NT_SUCCESS(st)) {
-        __try {
-            RtlZeroMemory(page, 0x1000);
-            RtlCopyMemory((PUCHAR)page + 0x100,
-                          g_trace_stub, sizeof(g_trace_stub));
-        } __except(EXCEPTION_EXECUTE_HANDLER) { st = GetExceptionCode(); }
-    }
-    KeUnstackDetachProcess(&apc);
-
-    if (!NT_SUCCESS(st)) {
-        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
-            "[RTCIO:TRACE] page alloc pid=%lu st=0x%08X\n", pid, (ULONG)st);
-        return st;
-    }
-
-    g_trace_page = page;
-    g_trace_pid  = pid;
-    g_trace_first_results = 0;
-    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
-        "[RTCIO:TRACE] page=%p pid=%lu stub_off=0x100 stub_bytes=%zu\n",
-        page, pid, sizeof(g_trace_stub));
-    return STATUS_SUCCESS;
-}
-
-static NTSTATUS RtcioHandleTrace(RTCIO_TRACE_PKT *pkt, ULONG_PTR *info)
-{
-    *info = sizeof(*pkt);
-    pkt->result  = 0;   /* no engine answer yet */
-    pkt->err     = 0;
-    /* hit point lives in the first 12 bytes of info (m_Point / LTVector) */
-    ((float *)pkt->info)[0] = ((float *)pkt->info)[1] = ((float *)pkt->info)[2] = 0.0f;
-
-    if (pkt->fn_va == 0) { pkt->err = 2; return STATUS_SUCCESS; } /* no fn */
-
-    UNICODE_STRING nextThreadName =
-        RTL_CONSTANT_STRING(L"PsGetNextProcessThread");
-    PFN_PS_GET_NEXT_PROCESS_THREAD getNextProcessThread =
-        (PFN_PS_GET_NEXT_PROCESS_THREAD)MmGetSystemRoutineAddress(
-            &nextThreadName);
-    if (!getNextProcessThread) {
-        pkt->err = 3;
-        return STATUS_SUCCESS;
-    }
-
-    PEPROCESS proc = NULL;
-    NTSTATUS st = PsLookupProcessByProcessId((HANDLE)(ULONG_PTR)pkt->pid, &proc);
-    if (!NT_SUCCESS(st)) { pkt->err = 4; return STATUS_SUCCESS; }
-
-    ExAcquireFastMutex(&g_trace_mutex);
-
-    st = RtcioTraceEnsurePage(proc, pkt->pid);
-    if (!NT_SUCCESS(st)) {
-        ExReleaseFastMutex(&g_trace_mutex);
-        ObDereferenceObject(proc);
-        pkt->err = 5;
-        return STATUS_SUCCESS;
-    }
-
-    PVOID page = g_trace_page;
-
-    /* Write TraceArg + IntersectQuery into APC page. */
-    {
-        KAPC_STATE kapc;
-        KeStackAttachProcess(proc, &kapc);
-        __try {
-            PUCHAR b = (PUCHAR)page;
-            /* TraceArg */
-            *(ULONGLONG *)(b + 0x00) = pkt->fn_va;
-            *(ULONGLONG *)(b + 0x08) = pkt->iface_va;
-            *(ULONGLONG *)(b + 0x10) = (ULONGLONG)(ULONG_PTR)(b + 0x040);
-            *(ULONGLONG *)(b + 0x18) = (ULONGLONG)(ULONG_PTR)(b + 0x080);
-            *(UCHAR *)(b + 0x20)     = 0; /* done  = 0 */
-            *(UCHAR *)(b + 0x21)     = 0; /* vis   = 0 */
-            /* IntersectQuery at +0x040 */
-            RtlZeroMemory(b + 0x040, 0x40);
-            float *q = (float *)(b + 0x040);
-            q[0] = pkt->from[0]; q[1] = pkt->from[1]; q[2] = pkt->from[2];
-            q[3] = pkt->to[0];   q[4] = pkt->to[1];   q[5] = pkt->to[2];
-            /* flags: caller override, else INTERSECT_OBJECTS|HPOLY|CHECK_HITPOINTS */
-            *(ULONG *)(b + 0x040 + 0x18) = pkt->flags ? pkt->flags
-                                                      : RTCIO_IF_DEFAULT;
-            /* IntersectInfo at +0x080 */
-            RtlZeroMemory(b + 0x080, 0x2C);
-        } __except(EXCEPTION_EXECUTE_HANDLER) {
-            KeUnstackDetachProcess(&kapc);
-            ExReleaseFastMutex(&g_trace_mutex);
-            ObDereferenceObject(proc);
-            pkt->err = 6;
-            return STATUS_SUCCESS;
-        }
-        KeUnstackDetachProcess(&kapc);
-    }
-
-    /* Allocate KAPC and find a live thread to deliver to. */
-    PKAPC apc_obj = (PKAPC)RtcioAllocatePool(sizeof(KAPC), 'kpAK');
-    if (!apc_obj) {
-        ExReleaseFastMutex(&g_trace_mutex);
-        ObDereferenceObject(proc);
-        pkt->err = 7;
-        return STATUS_SUCCESS;
-    }
-
-    PVOID stub_va = (PUCHAR)page + 0x100;
-    BOOLEAN queued = FALSE;
-    ULONG   tid    = 0;
-    PETHREAD thr = NULL, prev = NULL;
-    while ((thr = getNextProcessThread(proc, prev)) != NULL) {
-        if (!PsIsThreadTerminating(thr)) {
-            KeInitializeApc(apc_obj, (PKTHREAD)thr,
-                OriginalApcEnvironment,
-                TraceApcKernelRoutine, NULL,
-                (PKNORMAL_ROUTINE)stub_va,
-                UserMode, page);
-            queued = KeInsertQueueApc(apc_obj, NULL, NULL, IO_NO_INCREMENT);
-            if (queued) {
-                tid = HandleToUlong(PsGetThreadId(thr));
-                ObDereferenceObject(thr);
-                break;
-            }
-        }
-        if (prev) ObDereferenceObject(prev);
-        prev = thr;
-    }
-    if (prev && prev != thr) ObDereferenceObject(prev);
-    if (thr && !queued)      ObDereferenceObject(thr);
-
-    if (!queued) {
-        RtcioFreePool(apc_obj, 'kpAK');
-        ExReleaseFastMutex(&g_trace_mutex);
-        ObDereferenceObject(proc);
-        pkt->err = 8;
-        return STATUS_SUCCESS;
-    }
-
-    /* Poll done flag for up to 50 ms (100-ns tick units: 500 us per step). */
-    ULONGLONG qpc0 = 0, qpcN = 0;
-    ULONGLONG t0 = KeQueryInterruptTimePrecise(&qpc0) / 10000ULL; /* ms */
-    UCHAR done = 0;
-    for (;;) {
-        {
-            KAPC_STATE kapc;
-            KeStackAttachProcess(proc, &kapc);
-            __try { done = *(volatile UCHAR *)((PUCHAR)page + 0x20); }
-            __except(EXCEPTION_EXECUTE_HANDLER) { done = 0; }
-            KeUnstackDetachProcess(&kapc);
-        }
-        if (done) break;
-        ULONGLONG now = KeQueryInterruptTimePrecise(&qpcN) / 10000ULL;
-        if (now - t0 >= 50) break; /* 50 ms timeout */
-        LARGE_INTEGER delay;
-        delay.QuadPart = -5000LL; /* 500 us */
-        KeDelayExecutionThread(KernelMode, FALSE, &delay);
-    }
-
-    ULONGLONG elapsed_us = (KeQueryInterruptTimePrecise(&qpcN) - qpc0) / 10ULL;
-
-    if (!done) {
-        pkt->err    = 1; /* timeout */
-        pkt->result = 0;
-        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
-            "[RTCIO:TRACE] timeout pid=%lu tid=%lu fn=0x%llX\n",
-            pkt->pid, tid, pkt->fn_va);
-    } else {
-        KAPC_STATE kapc;
-        KeStackAttachProcess(proc, &kapc);
-        UCHAR res = 0;
-        float hit[3] = { 0.0f, 0.0f, 0.0f };
-        __try {
-            res = *(UCHAR *)((PUCHAR)page + 0x21);
-            /* IntersectInfo.m_Point (first member, LTVector) so user mode can
-             * tell "hit the target" from "hit the wall". */
-            RtlCopyMemory(hit, (PUCHAR)page + 0x080, sizeof(hit));
-        } __except(EXCEPTION_EXECUTE_HANDLER) { res = 0; }
-        KeUnstackDetachProcess(&kapc);
-
-        pkt->result               = res;
-        ((float *)pkt->info)[0]  = hit[0];
-        ((float *)pkt->info)[1]  = hit[1];
-        ((float *)pkt->info)[2]  = hit[2];
-        pkt->err         = 0;
-        pkt->latency_us  = (elapsed_us > 0xFFFFFFFFULL)
-                           ? 0xFFFFFFFFu : (ULONG)elapsed_us;
-
-        if (g_trace_first_results < 5) {
-            DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
-                "[RTCIO:TRACE] #%lu page=%p tid=%lu fn=0x%llX res=%u hit=(%.1f %.1f %.1f) lat=%luus\n",
-                ++g_trace_first_results, page, tid, pkt->fn_va,
-                pkt->result, ((float *)pkt->info)[0], ((float *)pkt->info)[1], ((float *)pkt->info)[2],
-                pkt->latency_us);
-        }
-    }
-
-    ExReleaseFastMutex(&g_trace_mutex);
-    ObDereferenceObject(proc);
-    return STATUS_SUCCESS;
+    if (g_perf_freq.QuadPart <= 0 || end.QuadPart <= start.QuadPart)
+        return 0;
+    const ULONGLONG ticks = (ULONGLONG)(end.QuadPart - start.QuadPart);
+    return (ULONG)((ticks * 1000000ULL) /
+        (ULONGLONG)g_perf_freq.QuadPart);
 }
 
 /* 64 KB diagnostics ring buffer — 32-byte fixed entries */
@@ -578,7 +320,9 @@ static NTSTATUS RtcioHandleTrace(RTCIO_TRACE_PKT *pkt, ULONG_PTR *info)
 #define MC_LOG_LEARN  5  /* ExtraInformation learned from a real entry; x=low32, y=high32 */
 #define MC_LOG_LOCK   6  /* MouClass remove-lock usage count changed; x=count */
 #define MC_LOG_RESELECT 7 /* MouClass device cache dropped on a stalled queue;
-                             x=unread_ms, y=automatic reselect count            */
+                              x=unread_ms, y=automatic reselect count            */
+#define MC_LOG_SCAN_REJECT 8 /* aligned candidate slots rejected; six packed offsets */
+#define MC_LOG_SCAN_NAME   9 /* lower-device name chunk; status=depth, x=char offset */
 
 #pragma pack(push, 1)
 typedef struct {
@@ -620,33 +364,80 @@ static VOID RtcioRingLog(ULONG type, NTSTATUS st, INT32 x, INT32 y)
     RtcioRingLogEx(type, st, x, y, 0, 0);
 }
 
+static VOID RtcioRingLogRejectedOffsets(ULONG depth,
+    const USHORT offsets[6], ULONG count)
+{
+    ULONG packed[3] = {};
+    if (count > RTL_NUMBER_OF(packed) * 2) count = RTL_NUMBER_OF(packed) * 2;
+    RtlCopyMemory(packed, offsets, count * sizeof(offsets[0]));
+    RtcioRingLogEx(MC_LOG_SCAN_REJECT, (NTSTATUS)depth, (INT32)count,
+        (INT32)packed[0], (INT32)packed[1], packed[2]);
+}
+
+static VOID RtcioRingLogLowerName(PDEVICE_OBJECT lower, ULONG depth)
+{
+    PDEVICE_OBJECT base = IoGetDeviceAttachmentBaseRef(lower);
+    if (!base) {
+        RtcioRingLogEx(MC_LOG_SCAN_NAME, STATUS_NOT_FOUND, (INT32)depth,
+            -1, 0, 0);
+        return;
+    }
+
+    UCHAR storage[512] = {};
+    ULONG returned = 0;
+    POBJECT_NAME_INFORMATION nameInfo = (POBJECT_NAME_INFORMATION)storage;
+    NTSTATUS status = ObQueryNameString(base, nameInfo, sizeof(storage), &returned);
+    if (NT_SUCCESS(status) && nameInfo->Name.Buffer) {
+        const ULONG chars = min(nameInfo->Name.Length / sizeof(WCHAR), 96u);
+        for (ULONG offset = 0; offset < chars; offset += 6) {
+            ULONG packed[3] = {};
+            ULONG chunkChars = min(chars - offset, 6u);
+            RtlCopyMemory(packed, nameInfo->Name.Buffer + offset,
+                chunkChars * sizeof(WCHAR));
+            RtcioRingLogEx(MC_LOG_SCAN_NAME, (NTSTATUS)depth, (INT32)offset,
+                (INT32)packed[0], (INT32)packed[1], packed[2]);
+        }
+        if (!chars)
+            RtcioRingLogEx(MC_LOG_SCAN_NAME, (NTSTATUS)depth, 0, 0, 0, 0);
+    } else {
+        RtcioRingLogEx(MC_LOG_SCAN_NAME, status, (INT32)depth, -1, 0, 0);
+    }
+    ObDereferenceObject(base);
+}
+
+static BOOLEAN RtcioRememberKnownDevice(PDEVICE_OBJECT knownDevs[32],
+    ULONG *knownCount, PDEVICE_OBJECT device)
+{
+    for (ULONG i = 0; i < *knownCount; i++) {
+        if (knownDevs[i] == device) {
+            ObDereferenceObject(device);
+            return TRUE;
+        }
+    }
+    if (*knownCount >= 32) {
+        ObDereferenceObject(device);
+        return FALSE;
+    }
+    knownDevs[(*knownCount)++] = device;
+    return TRUE;
+}
+
 /*
  * RtcioFindService — locate MouseClassServiceCallback via CONNECT_DATA.
  *
  * Strategy (device-stack walk):
  *  1. ObReferenceObjectByName(\Driver\MouClass) — kept alive during entire scan
- *     so ClassDeviceObject can be validated via DriverObject pointer comparison.
- *     This is the key fix: ClassDeviceObject in CONNECT_DATA may be a device object
- *     NOT returned by IoEnumerateDeviceObjectList (mouclass creates secondary class
- *     devices not always in the driver's main device list), so we validate by
- *     DriverObject ownership rather than by exact pointer match.
- *  2. IoEnumerateDeviceObjectList on mouDrv to reach the class-device set;
- *     IoGetLowerDeviceObject on each class device to reach the port device.
- *  3. At each hop, scan DeviceExtension[0..0x1000) for CONNECT_DATA pair:
- *       slot[0] = ClassDeviceObject: non-null, 8-byte aligned,
- *                 DeviceType == FILE_DEVICE_MOUSE (0x0F),
- *                 DriverObject == mouDrv (strict ownership).
- *       slot[1] = ClassService: within mouclass driver image range.
- *     Optional: validate NumberOfButtons (+0x14) and SampleRate (+0x16);
- *               read UnitId (+0x20) from extended layout if present.
- *  4. On success: reference ClassDeviceObject and port device; cache all.
- *  5. Log each hop (driver name hash + depth) and final result in ring.
+ *  2. Keep referenced, known device objects from enumeration and the lower-stack walk.
+ *  3. Scan at most 0x2000 extension bytes for adjacent CONNECT_DATA pointer slots;
+ *     only exact known-device identities may be accepted as ClassDeviceObject.
+ *  4. Accept ClassService only inside the MouClass image and on a 16-byte boundary.
+ *  5. On success: take cache references; on failure, log device name/depth/offsets.
  */
 static NTSTATUS RtcioFindService(void)
 {
     NTSTATUS result = STATUS_NOT_FOUND;
 
-    /* Get mouclass driver — keep referenced until after scan for DriverObject check */
+    /* Keep MouClass referenced while using its image range for callback checks. */
     UNICODE_STRING mouclassName = RTL_CONSTANT_STRING(L"\\Driver\\MouClass");
     PDRIVER_OBJECT mouDrv = NULL;
     NTSTATUS st = ObReferenceObjectByName(&mouclassName, OBJ_CASE_INSENSITIVE, NULL, 0,
@@ -659,110 +450,181 @@ static NTSTATUS RtcioFindService(void)
     PVOID mcBase = mouDrv->DriverStart;
     ULONG mcSize = mouDrv->DriverSize;
 
-    PDEVICE_OBJECT mcDevList[16] = {};
+    /* Enumeration and the lower-stack walk share one bounded reference set. */
+    PDEVICE_OBJECT knownDevs[32] = {};
     ULONG mcDevCount = 0;
-    IoEnumerateDeviceObjectList(mouDrv, mcDevList, sizeof(mcDevList), &mcDevCount);
+    ULONG knownCount = 0;
+    st = IoEnumerateDeviceObjectList(mouDrv, knownDevs, sizeof(knownDevs),
+        &mcDevCount);
+    BOOLEAN listValid = NT_SUCCESS(st);
+    if (!listValid) {
+        /* A too-small output array can still contain referenced objects. */
+        for (ULONG i = 0; i < RTL_NUMBER_OF(knownDevs); i++) {
+            if (knownDevs[i]) {
+                ObDereferenceObject(knownDevs[i]);
+                knownDevs[i] = NULL;
+            }
+        }
+        ObDereferenceObject(mouDrv);
+        RtcioRingLog(MC_LOG_INIT, STATUS_NOT_FOUND, 0, 0);
+        return STATUS_NOT_FOUND;
+    }
+    if (mcDevCount > RTL_NUMBER_OF(knownDevs))
+        mcDevCount = RTL_NUMBER_OF(knownDevs);
+    knownCount = mcDevCount;
 
-    /* SCAN[0]: status=devCount, x=mcBase_low32, y=mcSize */
-    RtcioRingLog(MC_LOG_SCAN, (LONG)mcDevCount, (INT32)(ULONG_PTR)mcBase, (INT32)mcSize);
+    /* SCAN[0]: x=0x1000|count, y=mcBase_low32 */
+    RtcioRingLog(MC_LOG_SCAN, 0x1000 | (LONG)(mcDevCount & 0xFF),
+        (INT32)(ULONG_PTR)mcBase, (INT32)mcSize);
 
     if (mcDevCount == 0) {
+        for (ULONG i = 0; i < knownCount; i++)
+            ObDereferenceObject(knownDevs[i]);
         ObDereferenceObject(mouDrv);
         RtcioRingLog(MC_LOG_INIT, STATUS_NOT_FOUND, 0, 0);
         return STATUS_NOT_FOUND;
     }
 
-    for (ULONG m = 0; m < mcDevCount && m < 16 && result != STATUS_SUCCESS; m++) {
-        PDEVICE_OBJECT mcDev = mcDevList[m];
+    for (ULONG m = 0; m < mcDevCount && m < 32 && result != STATUS_SUCCESS; m++) {
+        PDEVICE_OBJECT mcDev = knownDevs[m];
         if (!mcDev) continue;
 
         PDEVICE_OBJECT lower = IoGetLowerDeviceObject(mcDev);
-        for (ULONG depth = 0; lower && depth < 5 && result != STATUS_SUCCESS; depth++) {
-            /* Encode first 4 chars of driver name stem (after "\Driver\") for ring */
-            INT32 drvHash = 0;
-            __try {
-                PUNICODE_STRING dn = &lower->DriverObject->DriverName;
-                if (dn->Buffer && dn->Length > 16) {
-                    ULONG start = 8; /* skip "\Driver\" (8 wchars) */
-                    ULONG end   = min(start + 4, (ULONG)(dn->Length / sizeof(WCHAR)));
-                    for (ULONG ci = start; ci < end; ci++)
-                        drvHash = (drvHash << 8) | (dn->Buffer[ci] & 0xFF);
-                }
-            } __except (EXCEPTION_EXECUTE_HANDLER) {}
-
+        if (lower && !RtcioRememberKnownDevice(knownDevs, &knownCount, lower))
+            lower = NULL;
+        for (ULONG depth = 0; lower && depth < 4 && result != STATUS_SUCCESS; depth++) {
             PVOID ext = lower->DeviceExtension;
-            BOOLEAN foundInThisHop = FALSE;
+            BOOLEAN found = FALSE;
+            USHORT rejectedOffsets[6] = {};
+            ULONG rejectedCount = 0;
 
             if (ext) {
-                __try {
-                    for (ULONG off = 0;
-                         off + 2 * sizeof(ULONG_PTR) <= 0x1000 && !foundInThisHop;
-                         off += sizeof(ULONG_PTR))
-                    {
-                        ULONG_PTR *slot = (ULONG_PTR *)((PUCHAR)ext + off);
-                        ULONG_PTR devPtr = slot[0];
-
-                        /* Must be non-null and 8-byte aligned */
-                        if (!devPtr || (devPtr & 7)) continue;
-
-                        /* Validate ClassDeviceObject by type and driver ownership.
-                         * This catches devices not in mcDevList (secondary class devs). */
-                        PDEVICE_OBJECT candidate = (PDEVICE_OBJECT)devPtr;
-                        if (candidate->DeviceType != FILE_DEVICE_MOUSE) continue;
-                        if (candidate->DriverObject != mouDrv) continue;
-
-                        /* Validate ClassService falls within mouclass image */
-                        ULONG_PTR svc = slot[1];
-                        BOOLEAN svcOk;
-                        if (mcBase && mcSize) {
-                            svcOk = (svc > (ULONG_PTR)mcBase &&
-                                     svc < (ULONG_PTR)mcBase + mcSize);
-                        } else {
-                            svcOk = (svc > 0xFFFF000000000000ULL && (svc & 3) == 0);
-                        }
-                        if (!svcOk) continue;
-
-                        USHORT unitId = 0;
-
-                        /* FOUND — reference ClassDeviceObject and port device */
-                        ObReferenceObject(candidate);
-                        ObReferenceObject(lower);
-
-                        g_mc_device   = candidate;
-                        g_mc_port_dev = lower;
-                        g_mc_service  = (PSERVICE_CALLBACK_ROUTINE)svc;
-                        g_mc_unit_id  = unitId;
-                        result        = STATUS_SUCCESS;
-                        foundInThisHop = TRUE;
-
-                        /* SCAN_HIT: status=offset, x=depth|drvHash<<8, y=svc_low16|unitId<<16 */
-                        RtcioRingLog(MC_LOG_SCAN, (LONG)off,
-                                      (INT32)((ULONG)depth | ((ULONG)drvHash << 8)),
-                                      (INT32)(((ULONG)(ULONG_PTR)svc & 0xFFFF) |
-                                              ((ULONG)unitId << 16)));
+                const ULONG_PTR extAddress = (ULONG_PTR)ext;
+                const ULONG_PTR pageMask = PAGE_SIZE - 1;
+                ULONG_PTR currentPage = extAddress & ~pageMask;
+                for (ULONG off = 0;
+                     off + 2 * sizeof(ULONG_PTR) <= 0x2000;
+                     off += sizeof(ULONG_PTR)) {
+                    const ULONG_PTR slotAddress = extAddress + off;
+                    const ULONG_PTR slotLastPage =
+                        (slotAddress + sizeof(ULONG_PTR) - 1) & ~pageMask;
+                    if (slotLastPage != currentPage) {
+                        /* Continue only if the next page's first byte is valid.
+                           This is a page-bound check, not object validation. */
+                        if (!MmIsAddressValid((PVOID)slotLastPage)) break;
+                        currentPage = slotLastPage;
                     }
+
+                    ULONG_PTR value = 0;
+                    /* This SEH protects the slot read only; it does not make a
+                       dereference of an arbitrary kernel virtual address safe. */
+                    __try {
+                        value = *(ULONG_PTR *)slotAddress;
+                    } __except (EXCEPTION_EXECUTE_HANDLER) {
+                        continue;
+                    }
+                    if (!value || (value & 7)) continue;
+
+                    BOOLEAN known = FALSE;
+                    for (ULONG i = 0; i < knownCount; i++) {
+                        if (knownDevs[i] == (PDEVICE_OBJECT)value) {
+                            known = TRUE;
+                            break;
+                        }
+                    }
+                    if (!known) {
+                        rejectedOffsets[rejectedCount++] = (USHORT)off;
+                        if (rejectedCount == RTL_NUMBER_OF(rejectedOffsets)) {
+                            RtcioRingLogRejectedOffsets(depth, rejectedOffsets,
+                                rejectedCount);
+                            rejectedCount = 0;
+                            RtlZeroMemory(rejectedOffsets, sizeof(rejectedOffsets));
+                        }
+                        continue;
+                    }
+
+                    const ULONG_PTR callbackAddress = slotAddress + sizeof(ULONG_PTR);
+                    const ULONG_PTR callbackLastPage =
+                        (callbackAddress + sizeof(ULONG_PTR) - 1) & ~pageMask;
+                    if (callbackLastPage != currentPage) {
+                        if (!MmIsAddressValid((PVOID)callbackLastPage)) {
+                            rejectedOffsets[rejectedCount++] = (USHORT)off;
+                            if (rejectedCount == RTL_NUMBER_OF(rejectedOffsets)) {
+                                RtcioRingLogRejectedOffsets(depth, rejectedOffsets,
+                                    rejectedCount);
+                                rejectedCount = 0;
+                                RtlZeroMemory(rejectedOffsets, sizeof(rejectedOffsets));
+                            }
+                            break;
+                        }
+                        currentPage = callbackLastPage;
+                    }
+
+                    ULONG_PTR callback = 0;
+                    __try {
+                        callback = *(ULONG_PTR *)callbackAddress;
+                    } __except (EXCEPTION_EXECUTE_HANDLER) {
+                        rejectedOffsets[rejectedCount++] = (USHORT)off;
+                        if (rejectedCount == RTL_NUMBER_OF(rejectedOffsets)) {
+                            RtcioRingLogRejectedOffsets(depth, rejectedOffsets,
+                                rejectedCount);
+                            rejectedCount = 0;
+                            RtlZeroMemory(rejectedOffsets, sizeof(rejectedOffsets));
+                        }
+                        continue;
+                    }
+                    if (!mcBase || !mcSize ||
+                        callback <= (ULONG_PTR)mcBase ||
+                        callback >= (ULONG_PTR)mcBase + mcSize ||
+                        (callback & 0xF)) {
+                        rejectedOffsets[rejectedCount++] = (USHORT)off;
+                        if (rejectedCount == RTL_NUMBER_OF(rejectedOffsets)) {
+                            RtcioRingLogRejectedOffsets(depth, rejectedOffsets,
+                                rejectedCount);
+                            rejectedCount = 0;
+                            RtlZeroMemory(rejectedOffsets, sizeof(rejectedOffsets));
+                        }
+                        continue;
+                    }
+
+                    PDEVICE_OBJECT classDevice = (PDEVICE_OBJECT)value;
+                    ObReferenceObject(classDevice);
+                    ObReferenceObject(lower);
+                    g_mc_device   = classDevice;
+                    g_mc_port_dev = lower;
+                    g_mc_service  = (PSERVICE_CALLBACK_ROUTINE)callback;
+                    g_mc_unit_id  = 0;
+                    result = STATUS_SUCCESS;
+                    found = TRUE;
+                    RtcioRingLog(MC_LOG_SCAN,
+                        0x4000 | (LONG)(min(off, 0x3FFFu)),
+                        (INT32)off, (INT32)(off + sizeof(ULONG_PTR)));
+                    break;
                 }
-                __except (EXCEPTION_EXECUTE_HANDLER) {}
             }
 
-            if (!foundInThisHop) {
-                /* SCAN_MISS: x=drvHash, y=depth */
-                RtcioRingLog(MC_LOG_ERROR, STATUS_NOT_FOUND, drvHash, (INT32)depth);
-            }
+            if (rejectedCount)
+                RtcioRingLogRejectedOffsets(depth, rejectedOffsets, rejectedCount);
+            if (!found) RtcioRingLogLowerName(lower, depth);
 
-            /* Step to next lower device; always release IoGetLowerDeviceObject ref.
-             * g_mc_port_dev holds its own separate ObReferenceObject ref. */
-            PDEVICE_OBJECT next = (result == STATUS_SUCCESS)
-                ? NULL : IoGetLowerDeviceObject(lower);
-            ObDereferenceObject(lower);
+            /* SCAN_HOP: status=depth, x=found, y=rejected-offset count */
+            RtcioRingLog(MC_LOG_SCAN, 0x2000 | (LONG)(depth & 0xFF),
+                found ? 1 : 0, (INT32)rejectedCount);
+            if (found) break;
+
+            /* SCAN_MISS: status=depth, x=stack depth marker, y=0 */
+            RtcioRingLog(MC_LOG_ERROR, STATUS_NOT_FOUND, (INT32)depth, 0);
+
+            PDEVICE_OBJECT next = IoGetLowerDeviceObject(lower);
+            if (depth + 1 >= 4) break;
+            if (!next) break;
+            if (!RtcioRememberKnownDevice(knownDevs, &knownCount, next)) break;
             lower = next;
         }
-        if (lower) ObDereferenceObject(lower);
     }
 
-    /* Deref all enumerated mouclass devices and mouDrv */
-    for (ULONG m = 0; m < mcDevCount && m < 16; m++)
-        if (mcDevList[m]) ObDereferenceObject(mcDevList[m]);
+    for (ULONG i = 0; i < knownCount; i++)
+        ObDereferenceObject(knownDevs[i]);
     ObDereferenceObject(mouDrv);
 
     RtcioRingLog(MC_LOG_INIT, result, 0, 0);
@@ -831,10 +693,14 @@ static volatile LONG g_logged_count_mismatch = 0;
 static volatile LONG g_mc_resolve_failure_logged = 0;
 static volatile LONG64 g_mc_resolve_retry_after_ms = 0;
 #define MC_RESOLVE_RETRY_MS 250u
+#define MC_MAX_POINTER_CLASS_INDEX 256u
 static volatile LONG g_mc_callback_service_reset_pending = 0;
 static volatile LONG64 g_last_not_consumed_log_ms = 0;
 static FAST_MUTEX g_mc_direct_mtx;
 static PVOID g_mouse_interface_notify = NULL;
+/* Set before the notification is unregistered so an in-flight callback returns
+   immediately instead of racing the teardown. */
+static volatile LONG g_mouse_unloading = 0;
 
 static BOOLEAN RtcioIsKernelPointer(ULONG_PTR value)
 {
@@ -972,9 +838,7 @@ static BOOLEAN RtcioReadQueueStateLocked(PUCHAR ext, RTCIO_QUEUE_STATE *state)
             ? state->InputCount - state->Used > 2
             : state->Used - state->InputCount > 2) {
         if (InterlockedCompareExchange(&g_logged_count_mismatch, 1, 0) == 0)
-            DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
-                "[RTCIO] InputCount mismatch input=%lu pointer_used=%lu; trusting pointers\n",
-                state->InputCount, state->Used);
+            ((void)0);
     }
 
     state->Free = state->MaxEntries - state->Used - 1;
@@ -1027,10 +891,23 @@ static NTSTATUS RtcioResolveDirectLocked(void)
     NTSTATUS result = STATUS_NOT_FOUND;
     static const WCHAR prefix[] = L"\\Device\\PointerClass";
     WCHAR nameBuffer[40];
-    for (ULONG index = 0; index < 16 && !NT_SUCCESS(result); index++) {
+    for (ULONG index = 0;
+         index < MC_MAX_POINTER_CLASS_INDEX && !NT_SUCCESS(result);
+         index++) {
         RtlCopyMemory(nameBuffer, prefix, sizeof(prefix));
         ULONG position = RTL_NUMBER_OF(prefix) - 1;
-        if (index >= 10) nameBuffer[position++] = L'0' + (WCHAR)(index / 10);
+
+        /* MouClass assigns monotonically increasing PointerClass indices as
+         * mouse interfaces are created. Disconnected/stale devices can leave
+         * the active interface well beyond the first 16 names; keep two-digit
+         * formatting for existing names and extend the bounded scan through
+         * three-digit indices so a re-enumerated mouse remains discoverable. */
+        if (index >= 100) {
+            nameBuffer[position++] = L'0' + (WCHAR)(index / 100);
+            nameBuffer[position++] = L'0' + (WCHAR)((index / 10) % 10);
+        } else if (index >= 10) {
+            nameBuffer[position++] = L'0' + (WCHAR)(index / 10);
+        }
         nameBuffer[position++] = L'0' + (WCHAR)(index % 10);
         nameBuffer[position] = L'\0';
 
@@ -1059,9 +936,7 @@ static NTSTATUS RtcioResolveDirectLocked(void)
         }
 
         if (!classDevice) {
-            DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
-                "[RTCIO] rejected device=PointerClass%lu reason=no_valid_mouclass depth=%lu\n",
-                index, depth);
+            ((void)0);
             ObDereferenceObject(fileObject);
             continue;
         }
@@ -1077,9 +952,7 @@ static NTSTATUS RtcioResolveDirectLocked(void)
                resolver try the next PointerClass device instead of caching a
                device that will make every buffered injection fail with
                STATUS_DATA_ERROR. */
-            DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
-                "[RTCIO] rejected device=PointerClass%lu reason=invalid_queue_state\n",
-                index);
+            ((void)0);
             RtcioRingLog(MC_LOG_INIT, STATUS_DATA_ERROR,
                 (INT32)index, 0);
             ObDereferenceObject(classDevice);
@@ -1092,20 +965,25 @@ static NTSTATUS RtcioResolveDirectLocked(void)
         static const CHAR deviceStem[] = "PointerClass";
         RtlCopyMemory(g_mc_direct_name, deviceStem, sizeof(deviceStem) - 1);
         ULONG namePosition = sizeof(deviceStem) - 1;
-        if (index >= 10) {
-            g_mc_direct_name[namePosition++] = '1';
-            g_mc_direct_name[namePosition++] = '0' + (CHAR)(index - 10);
-        } else {
-            g_mc_direct_name[namePosition++] = '0' + (CHAR)index;
+        if (index >= 100) {
+            g_mc_direct_name[namePosition++] = '0' + (CHAR)(index / 100);
+            g_mc_direct_name[namePosition++] = '0' + (CHAR)((index / 10) % 10);
+        } else if (index >= 10) {
+            g_mc_direct_name[namePosition++] = '0' + (CHAR)(index / 10);
         }
+        g_mc_direct_name[namePosition++] = '0' + (CHAR)(index % 10);
         g_mc_direct_name[namePosition] = '\0';
         g_mc_direct_ok = 1;
         result = STATUS_SUCCESS;
-        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
-            "[RTCIO] selected device=%s total=%lu usable=%lu UnitId=0\n",
-            g_mc_direct_name, snap.MaxEntries, snap.MaxEntries ? snap.MaxEntries - 1 : 0);
+        ((void)0);
         RtcioRingLog(MC_LOG_INIT, STATUS_SUCCESS, (INT32)index,
             (INT32)snap.MaxEntries);
+    }
+
+    if (!NT_SUCCESS(result)) {
+        RtcioRingLog(MC_LOG_ERROR, result,
+            (INT32)MC_MAX_POINTER_CLASS_INDEX, 0);
+        ((void)0);
     }
 
     ObDereferenceObject(mouDrv);
@@ -1150,19 +1028,14 @@ static BOOLEAN RtcioGetDirectReferences(
                 now + MC_RESOLVE_RETRY_MS);
             if (InterlockedExchange(&g_mc_resolve_failure_logged, 1) == 0) {
                 RtcioRingLog(MC_LOG_ERROR, resolveStatus, 0, 0);
-                DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
-                    "[RTCIO] direct MouClass resolution failed status=0x%08lX; "
-                    "retrying with backoff=%lu ms\n",
-                    (ULONG)resolveStatus, (ULONG)MC_RESOLVE_RETRY_MS);
+                ((void)0);
             }
             ExReleaseFastMutex(&g_mc_direct_mtx);
             return FALSE;
         }
         if (InterlockedExchange(&g_mc_resolve_failure_logged, 0) &&
             g_mc_direct_name[0]) {
-            DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
-                "[RTCIO] direct MouClass resolution recovered device=%s\n",
-                g_mc_direct_name);
+            ((void)0);
         }
         InterlockedExchange64(&g_mc_resolve_retry_after_ms, 0);
     }
@@ -1252,10 +1125,7 @@ static VOID RtcioCheckRingConsumption(PDEVICE_OBJECT device, const CHAR *deviceN
     if ((!previous || now - previous >= 1000) &&
         InterlockedCompareExchange64(&g_last_not_consumed_log_ms,
             now, previous) == previous) {
-        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
-            "[RTCIO] ring entry not consumed after %lld ms device=%s used=%lu free=%lu\n",
-            (long long)(now - since), deviceName ? deviceName : "unknown",
-            state.Used, state.Free);
+        ((void)0);
         RtcioRingLog(MC_LOG_REJECT, STATUS_IO_TIMEOUT,
             (INT32)state.Used, (INT32)state.Free);
     }
@@ -1277,11 +1147,7 @@ static VOID RtcioCheckRingConsumption(PDEVICE_OBJECT device, const CHAR *deviceN
     InterlockedExchange64(&g_mc_ring_pending_since_ms, 0);
     InterlockedExchange(&g_mc_reselect_pending, 1);
     const LONG attempt = InterlockedIncrement(&g_mc_auto_reselects);
-    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
-        "[RTCIO] stalled queue (%lld ms unread) device=%s attempt=%ld "
-        "cooldown=%lld ms; re-resolving MouClass\n",
-        (long long)(now - since), deviceName ? deviceName : "unknown",
-        attempt, (long long)cooldown);
+    ((void)0);
     RtcioRingLog(MC_LOG_RESELECT, STATUS_SUCCESS,
         (INT32)(now - since), (INT32)attempt);
 }
@@ -1314,6 +1180,20 @@ static NTSTATUS RtcioInjectDirectBatch(PDEVICE_OBJECT device, const CHAR *device
         BOOLEAN wroteRing = FALSE;
         KIRQL irql;
         PKSPIN_LOCK queueLock = (PKSPIN_LOCK)(ext + MC_OFF_SPINLOCK);
+        /* Spin limit (item 1): if the MouClass spinlock is contended, back off
+         * immediately as BUSY rather than spinning indefinitely.  The user side
+         * treats BUSY as a temporary refuse and accumulates the delta as carry.
+         * ~1 ms budget: 1000 iterations × KeStallExecutionProcessor(1 µs). */
+        {
+            ULONG spin_tries = 1000;
+            while (!KeTestSpinLock(queueLock)) {
+                if (--spin_tries == 0) {
+                    if (*consumed == 0) *freeCapacity = 0;
+                    return *consumed > 0 ? STATUS_SUCCESS : STATUS_DEVICE_BUSY;
+                }
+                KeStallExecutionProcessor(1);
+            }
+        }
         KeAcquireSpinLock(queueLock, &irql);
         __try {
             RTCIO_QUEUE_STATE state = {};
@@ -1325,6 +1205,16 @@ static NTSTATUS RtcioInjectDirectBatch(PDEVICE_OBJECT device, const CHAR *device
                     pendingChecked = TRUE;
                     PLIST_ENTRY link = pending->Flink;
                     PIRP irp = CONTAINING_RECORD(link, IRP, Tail.Overlay.ListEntry);
+                    /* Guard before ANY IRP field access. We are at DISPATCH_LEVEL
+                     * (spinlock held) so __try/__except does NOT catch page faults:
+                     * an invalid irp pointer causes BSOD 0x50. MmIsAddressValid is
+                     * safe at any IRQL; paging is inhibited at DISPATCH_LEVEL so
+                     * the result is stable for the rest of this critical section.
+                     * Check both ends because IRP (~200 B) can span a page boundary. */
+                    if (!MmIsAddressValid(irp) ||
+                        !MmIsAddressValid((PUCHAR)irp + sizeof(IRP) - 1)) {
+                        /* Stale / corrupt LIST_ENTRY — treat as no pending IRP. */
+                    } else
                     /* Clear the cancel routine BEFORE unlinking. A NULL return
                        with Irp->Cancel set means the cancel routine has already
                        been started and owns the IRP: it completes the IRP and
@@ -1411,6 +1301,16 @@ static NTSTATUS RtcioPnpNotify(PVOID notification, PVOID context)
 {
     UNREFERENCED_PARAMETER(notification);
     UNREFERENCED_PARAMETER(context);
+    if (InterlockedCompareExchange(&g_mouse_unloading, 0, 0) != 0)
+        return STATUS_SUCCESS;
+    if (!g_mc_resource_init)
+        return STATUS_SUCCESS;
+
+    /* Exclusive: prevents an in-flight MOVE from using the stale device
+     * object after the hardware has been removed. (B3/7) */
+    KeEnterCriticalRegion();
+    ExAcquireResourceExclusiveLite(&g_mc_resource, TRUE);
+
     ExAcquireFastMutex(&g_mc_direct_mtx);
     RtcioClearDirectLocked();
     ExReleaseFastMutex(&g_mc_direct_mtx);
@@ -1424,6 +1324,12 @@ static NTSTATUS RtcioPnpNotify(PVOID notification, PVOID context)
     g_mc_unit_id = 0;
     g_mc_init_done = 0;
     ExReleaseFastMutex(&g_mc_init_mtx);
+
+    InterlockedIncrement(&g_mc_generation);
+
+    ExReleaseResourceLite(&g_mc_resource);
+    KeLeaveCriticalRegion();
+
     if (port) ObDereferenceObject(port);
     if (classDevice) ObDereferenceObject(classDevice);
     return STATUS_SUCCESS;
@@ -1453,7 +1359,7 @@ static VOID RtcioDeleteAliasIfOwned(PCWSTR aliasPath, PDEVICE_OBJECT expected)
     UNICODE_STRING alias;
     RtlInitUnicodeString(&alias, aliasPath);
     NTSTATUS status = IoDeleteSymbolicLink(&alias);
-    DbgPrint("[RTCIO] unload alias=%ws owned=yes delete=0x%08X\n", aliasPath, status);
+    ((void)0);
 }
 
 /* =========================================================================
@@ -1474,23 +1380,21 @@ static NTSTATUS RealInit(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPa
     PVOID imageBase = g_MappedBase ? g_MappedBase : DriverObject->DriverStart;
     ULONG imageSize = g_MappedBase ? g_MappedSize : 0;
     if (!imageBase) {
-        DbgPrint("[RTCIO] RealInit: no image base build=%lu\n", RTCIO_BUILD_ID);
+        ((void)0);
         return STATUS_INVALID_IMAGE_FORMAT;
     }
     if (!imageSize && !NT_SUCCESS(RtcioGetImageSize(imageBase, &imageSize))) {
-        DbgPrint("[RTCIO] image headers invalid build=%lu base=%p\n",
-            RTCIO_BUILD_ID, imageBase);
+        ((void)0);
         return STATUS_INVALID_IMAGE_FORMAT;
     }
     status = RtcioHashImageText(imageBase, imageSize, g_DriverTextSha256);
     if (!NT_SUCCESS(status)) {
-        DbgPrint("[RTCIO] .text hash failed build=%lu status=0x%08X\n",
-            RTCIO_BUILD_ID, status);
+        ((void)0);
         return status;
     }
 
-    static const WCHAR kDeviceName[] = L"\\Device\\RtcIo";
-    static const WCHAR kSymLink[]    = L"\\DosDevices\\RtcIo";
+    static const WCHAR kDeviceName[] = L"\\Device\\NvvHci";
+    static const WCHAR kSymLink[]    = L"\\DosDevices\\NvvHci";
     static const WCHAR kDeviceSddl[] = L"D:P(A;;GA;;;SY)(A;;GA;;;BA)";
     static const GUID kDeviceClassGuid =
         { 0x3cf6f4e1, 0xd00d, 0x4fb2, { 0x91, 0x28, 0x52, 0x54, 0x43, 0x49, 0x4f, 0x31 } };
@@ -1505,20 +1409,19 @@ static NTSTATUS RealInit(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPa
         FILE_DEVICE_UNKNOWN, FILE_DEVICE_SECURE_OPEN, FALSE,
         &deviceSddl, &kDeviceClassGuid, &deviceObject);
     if (status == STATUS_OBJECT_NAME_COLLISION) {
-        DbgPrint("[RTCIO] dual_load_guard build=%lu already_loaded\n", RTCIO_BUILD_ID);
+        ((void)0);
         return STATUS_DEVICE_BUSY;
     }
     if (!NT_SUCCESS(status)) {
-        DbgPrint("[RTCIO] FATAL IoCreateDevice name=%wZ status=0x%08X\n",
-            &deviceName, status);
+        ((void)0);
         return status;
     }
-    DbgPrint("[RTCIO] IoCreateDevice OK build=%lu name=%wZ base=%p image=0x%lX sha256=%s\n",
-        RTCIO_BUILD_ID, &deviceName, imageBase, imageSize, g_DriverTextSha256);
+    ((void)0);
 
     DriverObject->MajorFunction[IRP_MJ_CREATE]         = DriverDispatch;
     DriverObject->MajorFunction[IRP_MJ_CLOSE]          = DriverDispatch;
     DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL] = DriverDispatch;
+    DriverObject->MajorFunction[IRP_MJ_POWER]          = DriverDispatch;
     DriverObject->DriverUnload                         = DriverUnloadDummy;
     DriverObject->Flags |= DO_BUFFERED_IO;
     g_DriverObject     = DriverObject;
@@ -1529,19 +1432,25 @@ static NTSTATUS RealInit(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPa
     KeInitializeSpinLock(&g_ring_lock);
     ExInitializeFastMutex(&g_mc_init_mtx);
     ExInitializeFastMutex(&g_mc_direct_mtx);
-    ExInitializeFastMutex(&g_trace_mutex);
+    ExInitializeResourceLite(&g_mc_resource);
+    g_mc_resource_init = TRUE;
+    {
+        LARGE_INTEGER dummy = KeQueryPerformanceCounter(&g_perf_freq);
+        UNREFERENCED_PARAMETER(dummy);
+    }
+    InterlockedExchange(&g_mouse_unloading, 0);
 
     RtlInitUnicodeString(&symLink, kSymLink);
     status = IoCreateSymbolicLink(&symLink, &deviceName);
     if (status == STATUS_OBJECT_NAME_COLLISION) {
         /* Stale symlink from a previous run whose Unload didn't clean up.
            Delete it and retry once. */
-        DbgPrint("[RTCIO] stale symlink %wZ — deleting and retrying\n", &symLink);
+        ((void)0);
         IoDeleteSymbolicLink(&symLink);
         status = IoCreateSymbolicLink(&symLink, &deviceName);
     }
     if (!NT_SUCCESS(status)) {
-        DbgPrint("[RTCIO] FATAL symlink name=%wZ status=0x%08X\n", &symLink, status);
+        ((void)0);
         IoDeleteDevice(deviceObject);
         g_RtcioDeviceObject = NULL;
         return status;
@@ -1560,12 +1469,15 @@ static NTSTATUS RealInit(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPa
         IoDeleteDevice(deviceObject);
         g_RtcioDeviceObject = NULL;
         g_DriverObject = NULL;
+        if (g_mc_resource_init) {
+            g_mc_resource_init = FALSE;
+            ExDeleteResourceLite(&g_mc_resource);
+        }
         return status;
     }
 
     deviceObject->Flags &= ~DO_DEVICE_INITIALIZING;
-    DbgPrint("[RTCIO] ready build=%lu device=%wZ symlink=%wZ\n",
-        RTCIO_BUILD_ID, &deviceName, &symLink);
+    ((void)0);
     return STATUS_SUCCESS;
 }
 
@@ -1593,7 +1505,7 @@ static NTSTATUS RtcioFindMappedBase(PVOID *pBase, PULONG pSize)
         }
         __except (EXCEPTION_EXECUTE_HANDLER) {}
     }
-    DbgPrint("[RTCIO] RtcioFindMappedBase: scan exhausted build=%lu\n", RTCIO_BUILD_ID);
+    ((void)0);
     return STATUS_INVALID_IMAGE_FORMAT;
 }
 
@@ -1619,10 +1531,9 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         if (imageSize < 0x1000 || imageSize > 0x40000000) return STATUS_INVALID_IMAGE_FORMAT;
         g_MappedBase = base;
         g_MappedSize = imageSize;
-        DbgPrint("[RTCIO] PassAllocationPtr base=%p size=0x%lX build=%lu\n",
-            base, imageSize, RTCIO_BUILD_ID);
+        ((void)0);
         UNICODE_STRING driverName;
-        RtlInitUnicodeString(&driverName, L"\\Driver\\RtcIo");
+        RtlInitUnicodeString(&driverName, L"\\Driver\\NvvHci");
         return IoCreateDriver(&driverName, RealInit);
     }
 
@@ -1630,13 +1541,12 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     if (DriverObject == NULL || RegistryPath == NULL) {
         NTSTATUS st = RtcioFindMappedBase(&g_MappedBase, &g_MappedSize);
         if (!NT_SUCCESS(st)) {
-            DbgPrint("[RTCIO] DriverEntry: PE scan failed build=%lu\n", RTCIO_BUILD_ID);
+            ((void)0);
             return st;
         }
-        DbgPrint("[RTCIO] DriverEntry mapped scan base=%p size=0x%lX build=%lu\n",
-            g_MappedBase, g_MappedSize, RTCIO_BUILD_ID);
+        ((void)0);
         UNICODE_STRING driverName;
-        RtlInitUnicodeString(&driverName, L"\\Driver\\RtcIo");
+        RtlInitUnicodeString(&driverName, L"\\Driver\\NvvHci");
         return IoCreateDriver(&driverName, RealInit);
     }
 
@@ -1665,6 +1575,72 @@ static VOID RtcioBuildBatch(MOUSE_INPUT_DATA *batch, const RTCIO_MOVE *moves,
         batch[i].ButtonData      = 0;
         batch[i].ExtraInformation = stamp;
     }
+}
+
+/* Caller holds the shared ERESOURCE while taking this snapshot. The device
+ * reference remains valid after the shared lock is released and PROBE clears
+ * the global callback cache. */
+static BOOLEAN RtcioGetServiceReferences(
+    PSERVICE_CALLBACK_ROUTINE *service,
+    PDEVICE_OBJECT *device,
+    USHORT *unitId)
+{
+    *service = NULL;
+    *device = NULL;
+    if (unitId) *unitId = 0;
+
+    ExAcquireFastMutex(&g_mc_init_mtx);
+    if (g_mc_service && g_mc_device) {
+        *service = g_mc_service;
+        *device = g_mc_device;
+        if (unitId) *unitId = g_mc_unit_id;
+        ObReferenceObject(*device);
+    }
+    ExReleaseFastMutex(&g_mc_init_mtx);
+    return *service != NULL && *device != NULL;
+}
+
+static NTSTATUS RtcioInjectServiceMoves(PSERVICE_CALLBACK_ROUTINE service,
+    PDEVICE_OBJECT device, USHORT unitId, const RTCIO_MOVE *moves,
+    ULONG requested, ULONG *consumed)
+{
+    *consumed = 0;
+    if (!service || !device || !moves || requested == 0 ||
+        requested > RTCIO_MAX_MOVES)
+        return STATUS_INVALID_PARAMETER;
+
+    RTCIO_QUEUE_STATE queueState = {};
+    if (RtcioSnapshotQueue(device, &queueState) && queueState.Free == 0)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    for (ULONG i = 0; i < requested; ++i) {
+        MOUSE_INPUT_DATA data = {};
+        data.UnitId = unitId;
+        data.Flags = MOUSE_MOVE_RELATIVE;
+        data.LastX = moves[i].dx;
+        data.LastY = moves[i].dy;
+        ULONG itemConsumed = 0;
+        __try {
+            service(device, &data, &data + 1, &itemConsumed);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            const NTSTATUS exceptionStatus = GetExceptionCode();
+            InterlockedExchange(&g_mc_callback_service_reset_pending, 1);
+            RtcioRingLog(MC_LOG_ERROR, exceptionStatus, 0x11, (INT32)i);
+            return exceptionStatus;
+        }
+        if (itemConsumed != 1) {
+            RtlZeroMemory(&queueState, sizeof(queueState));
+            if (RtcioSnapshotQueue(device, &queueState) &&
+                queueState.Free == 0)
+                return STATUS_INSUFFICIENT_RESOURCES;
+            InterlockedExchange(&g_mc_callback_service_reset_pending, 1);
+            return STATUS_NOT_FOUND;
+        }
+        ++*consumed;
+        RtcioRingLog(MC_LOG_INJECT, STATUS_SUCCESS,
+            moves[i].dx, moves[i].dy);
+    }
+    return STATUS_SUCCESS;
 }
 
 static volatile LONG g_mc_logged_remove_count = -1;
@@ -1739,6 +1715,245 @@ static NTSTATUS RtcioInjectMoves(const RTCIO_MOVE *moves, ULONG requested,
     return st;
 }
 
+/* Core PROBE work shared by IOCTL_RTCIO_PROBE and IOCTL_RTCIO_RESELECT.
+ * Acquires/releases exclusive ERESOURCE internally — caller must NOT hold it.
+ * On success: fills *out (if non-NULL), sets *information, increments generation.
+ * The previous direct cache is retained across a failed re-resolution and is
+ * not discarded when only the optional callback self-test fails. A full
+ * MouClass queue returns STATUS_INSUFFICIENT_RESOURCES without clearing the
+ * cache or changing generation. A confirmed dead context returns
+ * STATUS_NOT_FOUND, clears the cache and leaves generation unchanged. */
+static NTSTATUS RtcioDoProbeWork(RTCIO_PROBE_OUT *out, ULONG_PTR *information)
+{
+    InterlockedIncrement(&g_stat_probe_count);
+
+    KeEnterCriticalRegion();
+    ExAcquireResourceExclusiveLite(&g_mc_resource, TRUE);
+
+    /* Detach the direct cache without dereferencing it yet. If the bounded
+     * re-resolution fails, the previously working direct route is restored
+     * instead of being discarded because the optional callback route failed. */
+    PDEVICE_OBJECT oldDirectDev = NULL;
+    PFILE_OBJECT   oldDirectFile = NULL;
+    CHAR           oldDirectName[32] = {};
+    BOOLEAN        oldDirectUsable = FALSE;
+    ExAcquireFastMutex(&g_mc_direct_mtx);
+    oldDirectDev  = g_mc_direct_dev;
+    oldDirectFile = g_mc_direct_file;
+    oldDirectUsable = (g_mc_direct_ok != 0 && oldDirectDev != NULL &&
+                       oldDirectFile != NULL);
+    if (oldDirectUsable)
+        RtlCopyMemory(oldDirectName, g_mc_direct_name, sizeof(oldDirectName));
+    g_mc_direct_dev  = NULL;
+    g_mc_direct_file = NULL;
+    g_mc_direct_name[0] = '\0';
+    g_mc_direct_ok = 0;
+    ExReleaseFastMutex(&g_mc_direct_mtx);
+
+    /* Flush callback cache */
+    ExAcquireFastMutex(&g_mc_init_mtx);
+    PDEVICE_OBJECT stalePort  = g_mc_port_dev;
+    PDEVICE_OBJECT staleClass = g_mc_device;
+    g_mc_port_dev    = NULL;
+    g_mc_device      = NULL;
+    g_mc_service     = NULL;
+    g_mc_init_done   = 0;
+    InterlockedExchange64((volatile LONG64 *)&g_mc_init_defer_until_ms, 0);
+    ExReleaseFastMutex(&g_mc_init_mtx);
+    if (stalePort)  ObDereferenceObject(stalePort);
+    if (staleClass) ObDereferenceObject(staleClass);
+
+    /* Re-resolve both paths. Another injector thread may have resolved a
+     * fresh direct cache while we were clearing the callback path; keep that
+     * newer cache instead of overwriting it with a second resolution. */
+    NTSTATUS resolveStatus;
+    BOOLEAN directUsable = FALSE;
+    ExAcquireFastMutex(&g_mc_direct_mtx);
+    if (g_mc_direct_ok && g_mc_direct_dev && g_mc_direct_file) {
+        resolveStatus = STATUS_SUCCESS;
+        directUsable = TRUE;
+        InterlockedExchange64((volatile LONG64 *)&g_mc_resolve_retry_after_ms, 0);
+    } else {
+        resolveStatus = RtcioResolveDirectLocked();
+    }
+    if (directUsable) {
+        /* Keep the cache another thread resolved after the detach. */
+    } else if (NT_SUCCESS(resolveStatus)) {
+        directUsable = TRUE;
+        InterlockedExchange64((volatile LONG64 *)&g_mc_resolve_retry_after_ms, 0);
+    } else if (oldDirectUsable) {
+        g_mc_direct_dev  = oldDirectDev;
+        g_mc_direct_file = oldDirectFile;
+        RtlCopyMemory(g_mc_direct_name, oldDirectName, sizeof(g_mc_direct_name));
+        g_mc_direct_ok = 1;
+        oldDirectDev = NULL;
+        oldDirectFile = NULL;
+        directUsable = TRUE;
+        resolveStatus = STATUS_SUCCESS;
+        InterlockedExchange64((volatile LONG64 *)&g_mc_resolve_retry_after_ms, 0);
+    }
+    ExReleaseFastMutex(&g_mc_direct_mtx);
+    if (oldDirectDev) {
+        if (oldDirectDev->DeviceExtension)
+            RtcioResetLearningLocked((PUCHAR)oldDirectDev->DeviceExtension);
+        ObDereferenceObject(oldDirectDev);
+    }
+    if (oldDirectFile) ObDereferenceObject(oldDirectFile);
+
+    ExAcquireFastMutex(&g_mc_init_mtx);
+    NTSTATUS cbStatus = RtcioFindService();
+    if (NT_SUCCESS(cbStatus)) {
+        g_mc_init_done = 1;
+        InterlockedExchange64((volatile LONG64 *)&g_mc_init_defer_until_ms, 0);
+    }
+    /* Snapshot + extra ref for self-test: taken while holding mutex so the
+     * pointers cannot be cleared between snapshot and ObRef. */
+    PSERVICE_CALLBACK_ROUTINE svcSnap = g_mc_service;
+    PDEVICE_OBJECT             devSnap = g_mc_device;
+    if (devSnap) ObReferenceObject(devSnap);
+    ExReleaseFastMutex(&g_mc_init_mtx);
+
+    /* Self-test: zero-delta inject via ClassService confirms the CONNECT_DATA
+     * pointer is live.  dx=0, dy=0 produces no visible cursor movement.
+     * Called at PASSIVE_LEVEL with critical region entered (kernel APCs off)
+     * while exclusive ERESOURCE is held — ClassService uses an internal
+     * spinlock (independent domain), so no deadlock is possible. */
+    BOOLEAN selfTestOk = FALSE;
+    NTSTATUS selfTestStatus = STATUS_NOT_FOUND;
+    if (svcSnap && devSnap) {
+        RTCIO_QUEUE_STATE queueState = {};
+        BOOLEAN queueKnown = RtcioSnapshotQueue(devSnap, &queueState);
+        if (queueKnown && queueState.Free == 0) {
+            selfTestStatus = STATUS_INSUFFICIENT_RESOURCES;
+        } else {
+            MOUSE_INPUT_DATA pkt;
+            RtlZeroMemory(&pkt, sizeof(pkt));
+            pkt.Flags = MOUSE_MOVE_RELATIVE;
+            ULONG consumed = 0;
+            __try {
+                svcSnap(devSnap, &pkt, &pkt + 1, &consumed);
+                selfTestOk = (consumed == 1);
+                selfTestStatus = selfTestOk ? STATUS_SUCCESS : STATUS_NOT_FOUND;
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                const NTSTATUS exCode = GetExceptionCode();
+                InterlockedExchange(&g_mc_callback_service_reset_pending, 1);
+                RtcioRingLog(MC_LOG_ERROR, exCode, 0x10, 0);
+                ((void)0);
+                selfTestStatus = STATUS_NOT_FOUND;
+            }
+            if (!selfTestOk) {
+                queueKnown = RtcioSnapshotQueue(devSnap, &queueState);
+                if (queueKnown && queueState.Free == 0)
+                    selfTestStatus = STATUS_INSUFFICIENT_RESOURCES;
+            }
+        }
+    }
+
+    if (!selfTestOk && selfTestStatus == STATUS_INSUFFICIENT_RESOURCES) {
+        InterlockedIncrement(&g_stat_probe_fail);
+        if (devSnap) ObDereferenceObject(devSnap);
+        ExReleaseResourceLite(&g_mc_resource);
+        KeLeaveCriticalRegion();
+        ((void)0);
+        if (out) RtlZeroMemory(out, sizeof(*out));
+        if (information) *information = out ? sizeof(*out) : 0;
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    if (!selfTestOk && directUsable) {
+        /* The callback route is unhealthy, but the direct MouClass queue
+         * resolved (or the previous direct cache remains valid). Keep the
+         * direct cache, drop only the callback cache, bump the generation so
+         * clients refresh their tokens, and report the route as live. */
+        InterlockedIncrement(&g_stat_probe_fail);
+        if (devSnap) ObDereferenceObject(devSnap);
+
+        ExAcquireFastMutex(&g_mc_init_mtx);
+        PDEVICE_OBJECT deadPort  = g_mc_port_dev;
+        PDEVICE_OBJECT deadClass = g_mc_device;
+        g_mc_port_dev  = NULL;
+        g_mc_device    = NULL;
+        g_mc_service   = NULL;
+        g_mc_init_done = 0;
+        ExReleaseFastMutex(&g_mc_init_mtx);
+        if (deadPort)  ObDereferenceObject(deadPort);
+        if (deadClass) ObDereferenceObject(deadClass);
+
+        const LONG newGen = InterlockedIncrement(&g_mc_generation);
+        if (out) {
+            out->generation   = (ULONG)newGen;
+            out->abi_version  = RTCIO_ABI_VERSION;
+            out->build_id     = RTCIO_BUILD_ID;
+            out->unit_id      = g_mc_unit_id;
+            out->device_flags = RTCIO_DEV_MOVE;
+            out->refcount     = (ULONG)InterlockedCompareExchange(&g_stat_probe_count, 0, 0);
+        }
+        if (information) *information = out ? sizeof(*out) : 0;
+
+        ExReleaseResourceLite(&g_mc_resource);
+        KeLeaveCriticalRegion();
+
+        ((void)0);
+        return STATUS_SUCCESS;
+    }
+
+    if (!selfTestOk) {
+        /* Context is dead: clear what we just resolved.
+         * Generation is NOT incremented — stale MOVE tokens will get
+         * NOT_FOUND from the inject path; the client invalidates and probes. */
+        InterlockedIncrement(&g_stat_probe_fail);
+
+        ExAcquireFastMutex(&g_mc_direct_mtx);
+        RtcioClearDirectLocked();
+        ExReleaseFastMutex(&g_mc_direct_mtx);
+
+        ExAcquireFastMutex(&g_mc_init_mtx);
+        PDEVICE_OBJECT deadPort  = g_mc_port_dev;
+        PDEVICE_OBJECT deadClass = g_mc_device;
+        g_mc_port_dev  = NULL;
+        g_mc_device    = NULL;
+        g_mc_service   = NULL;
+        g_mc_init_done = 0;
+        ExReleaseFastMutex(&g_mc_init_mtx);
+        if (deadPort)  ObDereferenceObject(deadPort);
+        if (deadClass) ObDereferenceObject(deadClass);
+        /* devSnap is the extra snapshot reference. Release it after clearing
+         * and dereferencing the cache's independent reference. */
+        if (devSnap) ObDereferenceObject(devSnap);
+
+        ExReleaseResourceLite(&g_mc_resource);
+        KeLeaveCriticalRegion();
+
+        ((void)0);
+
+        if (out) RtlZeroMemory(out, sizeof(*out));
+        if (information) *information = out ? sizeof(*out) : 0;
+        return STATUS_NOT_FOUND;
+    }
+
+    /* The cache retains its own reference; release only the self-test snapshot. */
+    if (devSnap) ObDereferenceObject(devSnap);
+
+    /* Self-test passed: increment generation and report live context. */
+    const LONG newGen = InterlockedIncrement(&g_mc_generation);
+
+    if (out) {
+        out->generation   = (ULONG)newGen;
+        out->abi_version  = RTCIO_ABI_VERSION;
+        out->build_id     = RTCIO_BUILD_ID;
+        out->unit_id      = g_mc_unit_id;
+        out->device_flags = RTCIO_DEV_MOVE;
+        out->refcount     = (ULONG)InterlockedCompareExchange(&g_stat_probe_count, 0, 0);
+    }
+    if (information) *information = out ? sizeof(*out) : 0;
+
+    ExReleaseResourceLite(&g_mc_resource);
+    KeLeaveCriticalRegion();
+
+    ((void)0);
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS HandleIoctl(PIO_STACK_LOCATION stack, PIRP Irp, ULONG_PTR *information)
 {
     NTSTATUS status = STATUS_SUCCESS;
@@ -1746,6 +1961,147 @@ static NTSTATUS HandleIoctl(PIO_STACK_LOCATION stack, PIRP Irp, ULONG_PTR *infor
     ULONG inputSize  = stack->Parameters.DeviceIoControl.InputBufferLength;
     ULONG outputSize = stack->Parameters.DeviceIoControl.OutputBufferLength;
     ULONG ioctl      = stack->Parameters.DeviceIoControl.IoControlCode;
+
+    /* ---- PROBE: re-resolve caches, self-test, increment generation ---- */
+    if (ioctl == IOCTL_RTCIO_PROBE) {
+        if (outputSize < sizeof(RTCIO_PROBE_OUT)) return STATUS_BUFFER_TOO_SMALL;
+        RTCIO_PROBE_OUT *out = (RTCIO_PROBE_OUT *)Irp->AssociatedIrp.SystemBuffer;
+        if (!out) return STATUS_INVALID_PARAMETER;
+        /* PROBE is in/out for versioned callers: non-zero ABI/build fields are
+         * the caller's expectations, with no layout or IOCTL-number change. */
+        if (inputSize >= sizeof(RTCIO_PROBE_OUT) &&
+            ((out->abi_version != 0 &&
+              out->abi_version != RTCIO_ABI_VERSION) ||
+             (out->build_id != 0 && out->build_id != RTCIO_BUILD_ID)))
+            return STATUS_REVISION_MISMATCH;
+        RtlZeroMemory(out, sizeof(*out));
+        return RtcioDoProbeWork(out, information);
+    }
+
+    /* ---- MOVE: validate magic/abi/generation then inject ---- */
+    if (ioctl == IOCTL_RTCIO_MOVE) {
+        if (inputSize < sizeof(RTCIO_MOVE_IN) || outputSize < sizeof(RTCIO_MOVE_OUT))
+            return STATUS_BUFFER_TOO_SMALL;
+        RTCIO_MOVE_IN  *in  = (RTCIO_MOVE_IN  *)Irp->AssociatedIrp.SystemBuffer;
+        RTCIO_MOVE_OUT *out = (RTCIO_MOVE_OUT *)Irp->AssociatedIrp.SystemBuffer;
+        if (!in) return STATUS_INVALID_PARAMETER;
+
+        /* Check build identity before any cache lock or reference lookup. */
+        if (in->build_id != RTCIO_BUILD_ID) {
+            *information = 0;
+            return STATUS_REVISION_MISMATCH;
+        }
+        /* Validate ABI magic and version before touching the cache. */
+        if (in->magic != RTCIO_MOVE_MAGIC || in->abi_version != RTCIO_ABI_VERSION) {
+            *information = 0;
+            return STATUS_REVISION_MISMATCH;
+        }
+        const ULONG callerGen = in->generation;
+        const ULONG dx = (ULONG)in->dx, dy = (ULONG)in->dy;
+        const ULONG seq = in->seq;
+        UNREFERENCED_PARAMETER(seq);
+
+        /* Fast generation check without lock (TOCTOU is acceptable; PROBE recovers). */
+        const LONG curGen = InterlockedCompareExchange(&g_mc_generation, 0, 0);
+        if (callerGen != (ULONG)curGen) {
+            *information = 0;
+            return STATUS_REVISION_MISMATCH;
+        }
+
+        /* Snapshot the callback and a referenced class device before releasing
+         * shared. The callback runs outside the ERESOURCE, so PROBE cannot
+         * deadlock waiting for a MOVE that is inside MouClass. */
+        KeEnterCriticalRegion();
+        ExAcquireResourceSharedLite(&g_mc_resource, TRUE);
+
+        /* Re-check generation under lock to catch a concurrent PROBE. */
+        const LONG curGen2 = InterlockedCompareExchange(&g_mc_generation, 0, 0);
+        if (callerGen != (ULONG)curGen2) {
+            ExReleaseResourceLite(&g_mc_resource);
+            KeLeaveCriticalRegion();
+            *information = 0;
+            return STATUS_REVISION_MISMATCH;
+        }
+
+        PSERVICE_CALLBACK_ROUTINE service = NULL;
+        PDEVICE_OBJECT classDevice = NULL;
+        USHORT unitId = 0;
+        const BOOLEAN haveService = RtcioGetServiceReferences(
+            &service, &classDevice, &unitId);
+        ExReleaseResourceLite(&g_mc_resource);
+        KeLeaveCriticalRegion();
+
+        LARGE_INTEGER t0 = KeQueryPerformanceCounter(NULL);
+
+        RTCIO_MOVE mv = { (LONG)dx, (LONG)dy, 0 };
+        ULONG consumed = 0;
+        NTSTATUS injectStatus = haveService
+            ? RtcioInjectServiceMoves(service, classDevice, unitId,
+                &mv, 1, &consumed)
+            : STATUS_NOT_FOUND;
+
+        LARGE_INTEGER t1 = KeQueryPerformanceCounter(NULL);
+        const ULONG latency_us = RtcioQpcElapsedUs(t0, t1);
+
+        if (classDevice) ObDereferenceObject(classDevice);
+        RtcioRecordMoveStats(injectStatus, 1, consumed, latency_us);
+
+        NTSTATUS retStatus = injectStatus;
+
+        RtlZeroMemory(out, sizeof(*out));
+        out->consumed    = consumed;
+        out->ntstatus    = (ULONG)injectStatus;
+        out->latency_us  = latency_us;
+        out->queue_depth = 0;
+        *information = sizeof(*out);
+        return retStatus;
+    }
+
+    /* ---- INVALIDATE: tear down caches, bump generation (no re-resolve) ---- */
+    if (ioctl == IOCTL_RTCIO_INVALIDATE) {
+        KeEnterCriticalRegion();
+        ExAcquireResourceExclusiveLite(&g_mc_resource, TRUE);
+
+        ExAcquireFastMutex(&g_mc_direct_mtx);
+        RtcioClearDirectLocked();
+        ExReleaseFastMutex(&g_mc_direct_mtx);
+
+        ExAcquireFastMutex(&g_mc_init_mtx);
+        PDEVICE_OBJECT iPort  = g_mc_port_dev;
+        PDEVICE_OBJECT iClass = g_mc_device;
+        g_mc_port_dev  = NULL;
+        g_mc_device    = NULL;
+        g_mc_service   = NULL;
+        g_mc_init_done = 0;
+        ExReleaseFastMutex(&g_mc_init_mtx);
+        if (iPort)  ObDereferenceObject(iPort);
+        if (iClass) ObDereferenceObject(iClass);
+
+        InterlockedIncrement(&g_mc_generation);
+
+        ExReleaseResourceLite(&g_mc_resource);
+        KeLeaveCriticalRegion();
+
+        *information = 0;
+        return STATUS_SUCCESS;
+    }
+
+    /* ---- STATS: return lifetime counters (lock-free snapshot) ---- */
+    if (ioctl == IOCTL_RTCIO_STATS) {
+        if (outputSize < sizeof(RTCIO_STATS)) return STATUS_BUFFER_TOO_SMALL;
+        RTCIO_STATS *st = (RTCIO_STATS *)Irp->AssociatedIrp.SystemBuffer;
+        if (!st) return STATUS_INVALID_PARAMETER;
+        st->attempts      = (ULONG)InterlockedCompareExchange(&g_stat_attempts,     0, 0);
+        st->delivered     = (ULONG)InterlockedCompareExchange(&g_stat_delivered,    0, 0);
+        st->dropped       = (ULONG)InterlockedCompareExchange(&g_stat_dropped,      0, 0);
+        st->overruns      = (ULONG)InterlockedCompareExchange(&g_stat_overruns,     0, 0);
+        st->probe_count   = (ULONG)InterlockedCompareExchange(&g_stat_probe_count,  0, 0);
+        st->probe_fail    = (ULONG)InterlockedCompareExchange(&g_stat_probe_fail,   0, 0);
+        st->last_status   = (ULONG)InterlockedCompareExchange(&g_stat_last_status,  0, 0);
+        st->last_latency_us = (ULONG)InterlockedCompareExchange(&g_stat_last_latency, 0, 0);
+        *information = sizeof(*st);
+        return STATUS_SUCCESS;
+    }
 
     /* ---- QUEUE_CAPACITY (output-only, may have NULL inputBuffer with inputSize=0) ---- */
     if (ioctl == IOCTL_RTCIO_QUEUE_CAPACITY) {
@@ -1772,20 +2128,19 @@ static NTSTATUS HandleIoctl(PIO_STACK_LOCATION stack, PIRP Irp, ULONG_PTR *infor
         return valid ? STATUS_SUCCESS : STATUS_DATA_ERROR;
     }
 
-    /* ---- RESELECT (no buffer, handled before the buffer gate) ---- */
+    /* ---- RESELECT: alias of PROBE (re-resolve + self-test + gen increment) ---- */
     if (ioctl == IOCTL_RTCIO_RESELECT) {
-        /* The cache is honoured by RtcioGetDirectReferences, which clears it
-           before resolving, so this only has to raise the flag. The pending
-           stamp is dropped because it belongs to the queue being abandoned. */
-        InterlockedExchange64(&g_mc_ring_pending_since_ms, 0);
+        /* Reset stall accounting for the queue being abandoned. */
+        InterlockedExchange64((volatile LONG64 *)&g_mc_ring_pending_since_ms, 0);
         InterlockedExchange(&g_mc_stall_strikes, 0);
-        InterlockedExchange64(&g_mc_last_auto_reselect_ms, 0);
-        InterlockedExchange(&g_mc_reselect_pending, 1);
+        InterlockedExchange64((volatile LONG64 *)&g_mc_last_auto_reselect_ms, 0);
         RtcioRingLog(MC_LOG_RESELECT, STATUS_SUCCESS, -1, 0);
-        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
-            "[RTCIO] RESELECT requested by client\n");
-        *information = 0;
-        return STATUS_SUCCESS;
+        ((void)0);
+        /* Write PROBE_OUT if the caller provided enough output space. */
+        RTCIO_PROBE_OUT *pout = NULL;
+        if (outputSize >= sizeof(RTCIO_PROBE_OUT))
+            pout = (RTCIO_PROBE_OUT *)Irp->AssociatedIrp.SystemBuffer;
+        return RtcioDoProbeWork(pout, information);
     }
 
     if (inputBuffer == NULL) return STATUS_INVALID_PARAMETER;
@@ -1800,8 +2155,7 @@ static NTSTATUS HandleIoctl(PIO_STACK_LOCATION stack, PIRP Irp, ULONG_PTR *infor
         version->build_id    = RTCIO_BUILD_ID;
         RtlCopyMemory(version->text_sha256, g_DriverTextSha256, sizeof(version->text_sha256));
         *information = sizeof(*version);
-        DbgPrint("[RTCIO] GET_VERSION build=%lu sha256=%s\n",
-            version->build_id, version->text_sha256);
+        ((void)0);
         return STATUS_SUCCESS;
     }
 
@@ -1826,14 +2180,6 @@ static NTSTATUS HandleIoctl(PIO_STACK_LOCATION stack, PIRP Irp, ULONG_PTR *infor
         return STATUS_SUCCESS;
     }
 
-    /* ---- TRACE (IntersectSegment via APC) ---- */
-    if (ioctl == IOCTL_RTCIO_TRACE) {
-        if (inputSize  < sizeof(RTCIO_TRACE_PKT) ||
-            outputSize < sizeof(RTCIO_TRACE_PKT))
-            return STATUS_BUFFER_TOO_SMALL;
-        return RtcioHandleTrace((RTCIO_TRACE_PKT *)inputBuffer, information);
-    }
-
     /* ---- RESELECT (no buffer): drop the cached MouClass references ---- */
     if (ioctl == IOCTL_RTCIO_RESELECT) {
         /* Unreachable: handled before the buffer gate above. Kept so the case
@@ -1854,10 +2200,12 @@ static NTSTATUS HandleIoctl(PIO_STACK_LOCATION stack, PIRP Irp, ULONG_PTR *infor
         inj->free_capacity = 0;
         if (inj->requested_count == 0 || inj->requested_count > RTCIO_MAX_MOVES)
             return STATUS_INVALID_PARAMETER;
+
+        /* Validate and snapshot under shared, then release before ClassService. */
+        KeEnterCriticalRegion();
+        ExAcquireResourceSharedLite(&g_mc_resource, TRUE);
+
         if (InterlockedExchange(&g_mc_callback_service_reset_pending, 0)) {
-            /* A failed service call means CONNECT_DATA/ClassDeviceObject may
-               have been re-created. Drop the cache so the next RtcioEnsureInit
-               re-scans the device stack instead of reusing a dead pointer. */
             ExAcquireFastMutex(&g_mc_init_mtx);
             PDEVICE_OBJECT staleDevice = g_mc_device;
             g_mc_device = NULL;
@@ -1869,55 +2217,27 @@ static NTSTATUS HandleIoctl(PIO_STACK_LOCATION stack, PIRP Irp, ULONG_PTR *infor
             if (staleDevice) ObDereferenceObject(staleDevice);
         }
         RtcioEnsureInit();
-        PDEVICE_OBJECT classDevice = NULL;
         PSERVICE_CALLBACK_ROUTINE service = NULL;
-        ExAcquireFastMutex(&g_mc_init_mtx);
-        if (g_mc_service && g_mc_device) {
-            classDevice = g_mc_device;
-            service = g_mc_service;
-            ObReferenceObject(classDevice);
-        }
-        ExReleaseFastMutex(&g_mc_init_mtx);
-
-        if (!service || !classDevice) {
-            DbgPrint("[RTCIO] INJECT: service not available\n");
+        PDEVICE_OBJECT classDevice = NULL;
+        USHORT unitId = 0;
+        const BOOLEAN haveService = RtcioGetServiceReferences(
+            &service, &classDevice, &unitId);
+        ExReleaseResourceLite(&g_mc_resource);
+        KeLeaveCriticalRegion();
+        LARGE_INTEGER t0 = KeQueryPerformanceCounter(NULL);
+        if (!haveService) {
+            RtcioRecordMoveStats(STATUS_NOT_FOUND, inj->requested_count, 0, 0);
             RtcioRingLog(MC_LOG_ERROR, STATUS_NOT_FOUND, 0, 0);
             return STATUS_NOT_FOUND;
         }
-        for (ULONG i = 0; i < inj->requested_count; i++) {
-            MOUSE_INPUT_DATA data = {};
-            data.UnitId      = 0;
-            data.Flags       = MOUSE_MOVE_RELATIVE;
-            data.LastX       = inj->moves[i].dx;
-            data.LastY       = inj->moves[i].dy;
-            data.ButtonFlags = 0;
-            data.ButtonData  = 0;
-            data.ExtraInformation = 0;
-            ULONG consumed   = 0;
-            __try {
-                service(classDevice, &data, &data + 1, &consumed);
-            } __except (EXCEPTION_EXECUTE_HANDLER) {
-                const NTSTATUS exceptionStatus = GetExceptionCode();
-                InterlockedExchange(&g_mc_callback_service_reset_pending, 1);
-                RtcioRingLog(MC_LOG_ERROR, exceptionStatus, 1, (INT32)i);
-                DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
-                    "[RTCIO] service callback exception=0x%08lX; cached CONNECT_DATA will be re-resolved\n",
-                    (ULONG)exceptionStatus);
-                break;
-            }
-            if (!consumed) {
-                /* A stale callback/class-device pair often returns zero
-                   without raising. Re-resolve it on the next request. */
-                InterlockedExchange(&g_mc_callback_service_reset_pending, 1);
-                RtcioRingLog(MC_LOG_ERROR, STATUS_NOT_FOUND, 2, (INT32)i);
-                break;
-            }
-            inj->consumed++;
-            RtcioRingLog(MC_LOG_INJECT, STATUS_SUCCESS,
-                inj->moves[i].dx, inj->moves[i].dy);
-        }
+
+        NTSTATUS injectStatus = RtcioInjectServiceMoves(service, classDevice,
+            unitId, inj->moves, inj->requested_count, &inj->consumed);
+        LARGE_INTEGER t1 = KeQueryPerformanceCounter(NULL);
         ObDereferenceObject(classDevice);
-        return inj->consumed ? STATUS_SUCCESS : STATUS_NOT_FOUND;
+        RtcioRecordMoveStats(injectStatus, inj->requested_count,
+            inj->consumed, RtcioQpcElapsedUs(t0, t1));
+        return injectStatus;
     }
 
     /* ---- INJECT_BUFFERED (direct ring path) ---- */
@@ -1928,8 +2248,20 @@ static NTSTATUS HandleIoctl(PIO_STACK_LOCATION stack, PIRP Irp, ULONG_PTR *infor
 
         RTCIO_INJECT *inj = (RTCIO_INJECT *)inputBuffer;
         *information = sizeof(RTCIO_INJECT);
-        return RtcioInjectMoves(inj->moves, inj->requested_count, FALSE, 0,
+        if (inj->requested_count == 0 || inj->requested_count > RTCIO_MAX_MOVES)
+            return STATUS_INVALID_PARAMETER;
+        KeEnterCriticalRegion();
+        ExAcquireResourceSharedLite(&g_mc_resource, TRUE);
+        ExReleaseResourceLite(&g_mc_resource);
+        KeLeaveCriticalRegion();
+        LARGE_INTEGER t0 = KeQueryPerformanceCounter(NULL);
+        NTSTATUS injectStatus = RtcioInjectMoves(inj->moves,
+            inj->requested_count, FALSE, 0,
             &inj->consumed, &inj->free_capacity);
+        LARGE_INTEGER t1 = KeQueryPerformanceCounter(NULL);
+        RtcioRecordMoveStats(injectStatus, inj->requested_count,
+            inj->consumed, RtcioQpcElapsedUs(t0, t1));
+        return injectStatus;
     }
 
     /* ---- INJECT_EX (diagnostic: explicit ExtraInformation) ---- */
@@ -1940,8 +2272,20 @@ static NTSTATUS HandleIoctl(PIO_STACK_LOCATION stack, PIRP Irp, ULONG_PTR *infor
         RTCIO_INJECT_EX *inj = (RTCIO_INJECT_EX *)inputBuffer;
         *information = sizeof(RTCIO_INJECT_EX);
         if (inj->flags != 0) return STATUS_INVALID_PARAMETER;
-        return RtcioInjectMoves(inj->moves, inj->requested_count, TRUE,
+        if (inj->requested_count == 0 || inj->requested_count > RTCIO_MAX_MOVES)
+            return STATUS_INVALID_PARAMETER;
+        KeEnterCriticalRegion();
+        ExAcquireResourceSharedLite(&g_mc_resource, TRUE);
+        ExReleaseResourceLite(&g_mc_resource);
+        KeLeaveCriticalRegion();
+        LARGE_INTEGER t0 = KeQueryPerformanceCounter(NULL);
+        NTSTATUS injectStatus = RtcioInjectMoves(inj->moves,
+            inj->requested_count, TRUE,
             inj->extra, &inj->consumed, &inj->free_capacity);
+        LARGE_INTEGER t1 = KeQueryPerformanceCounter(NULL);
+        RtcioRecordMoveStats(injectStatus, inj->requested_count,
+            inj->consumed, RtcioQpcElapsedUs(t0, t1));
+        return injectStatus;
     }
 
     /* ---- All other IOCTLs use RTCIO_CMD ---- */
@@ -1961,8 +2305,7 @@ static NTSTATUS HandleIoctl(PIO_STACK_LOCATION stack, PIRP Irp, ULONG_PTR *infor
         break;
 
     case IOCTL_RTCIO_READ: {
-        DbgPrint("[RTCIO] READ pid=%lu src=0x%llx size=%llu\n",
-            cmd->pid, cmd->src, cmd->size);
+        ((void)0);
         if (cmd->pid == 0) { cmd->status = STATUS_INVALID_PARAMETER; break; }
         if (!IsPidAllowed(cmd->pid)) { cmd->status = STATUS_ACCESS_DENIED; break; }
         if (cmd->size == 0 || cmd->size > sizeof(cmd->reserved)) {
@@ -1976,7 +2319,7 @@ static NTSTATUS HandleIoctl(PIO_STACK_LOCATION stack, PIRP Irp, ULONG_PTR *infor
         status = PsLookupProcessByProcessId((HANDLE)(ULONG_PTR)cmd->pid, &targetProcess);
         if (!NT_SUCCESS(status)) { cmd->status = STATUS_NOT_FOUND; break; }
 
-        PVOID kernelBuffer = RtcioAllocatePool((SIZE_T)cmd->size, 'vrDK');
+        PVOID kernelBuffer = RtcioAllocatePool((SIZE_T)cmd->size, RTCIO_POOL_TAG);
         if (!kernelBuffer) {
             ObDereferenceObject(targetProcess);
             cmd->status = STATUS_INSUFFICIENT_RESOURCES; break;
@@ -1995,7 +2338,7 @@ static NTSTATUS HandleIoctl(PIO_STACK_LOCATION stack, PIRP Irp, ULONG_PTR *infor
             }
         }
 
-        RtcioFreePool(kernelBuffer, 'vrDK');
+        RtcioFreePool(kernelBuffer, RTCIO_POOL_TAG);
         ObDereferenceObject(targetProcess);
         cmd->status = status;
         break;
@@ -2081,7 +2424,7 @@ static NTSTATUS HandleIoctl(PIO_STACK_LOCATION stack, PIRP Irp, ULONG_PTR *infor
         PEPROCESS targetProcess = NULL;
         status = PsLookupProcessByProcessId((HANDLE)(ULONG_PTR)cmd->pid, &targetProcess);
         if (!NT_SUCCESS(status)) { cmd->status = STATUS_NOT_FOUND; break; }
-        PVOID kernelBuffer = RtcioAllocatePool((SIZE_T)cmd->size, 'txDK');
+        PVOID kernelBuffer = RtcioAllocatePool((SIZE_T)cmd->size, RTCIO_POOL_TAG);
         if (!kernelBuffer) {
             ObDereferenceObject(targetProcess);
             cmd->status = STATUS_INSUFFICIENT_RESOURCES; break;
@@ -2098,7 +2441,7 @@ static NTSTATUS HandleIoctl(PIO_STACK_LOCATION stack, PIRP Irp, ULONG_PTR *infor
             status = RtcioHashImageText(kernelBuffer, (ULONG)cmd->size, hashBuf);
             if (NT_SUCCESS(status)) RtlCopyMemory(cmd->reserved, hashBuf, 65);
         }
-        RtcioFreePool(kernelBuffer, 'txDK');
+        RtcioFreePool(kernelBuffer, RTCIO_POOL_TAG);
         ObDereferenceObject(targetProcess);
         cmd->status = status;
         break;
@@ -2112,9 +2455,52 @@ static NTSTATUS HandleIoctl(PIO_STACK_LOCATION stack, PIRP Irp, ULONG_PTR *infor
     return status;
 }
 
+/* IRP_MJ_POWER handler: on SET_POWER, the hardware may be going to sleep and
+ * the MouClass device object may be torn down on wake. Invalidate cached
+ * pointers now so the next PROBE re-resolves cleanly. (B3/8) */
+static NTSTATUS HandlePower(PDEVICE_OBJECT DeviceObject, PIRP Irp)
+{
+    UNREFERENCED_PARAMETER(DeviceObject);
+    PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(Irp);
+
+    if (stack->MinorFunction == IRP_MN_SET_POWER &&
+        g_mc_resource_init &&
+        InterlockedCompareExchange(&g_mouse_unloading, 0, 0) == 0) {
+
+        KeEnterCriticalRegion();
+        ExAcquireResourceExclusiveLite(&g_mc_resource, TRUE);
+
+        ExAcquireFastMutex(&g_mc_direct_mtx);
+        RtcioClearDirectLocked();
+        ExReleaseFastMutex(&g_mc_direct_mtx);
+
+        ExAcquireFastMutex(&g_mc_init_mtx);
+        PDEVICE_OBJECT iPort  = g_mc_port_dev;
+        PDEVICE_OBJECT iClass = g_mc_device;
+        g_mc_port_dev  = NULL;
+        g_mc_device    = NULL;
+        g_mc_service   = NULL;
+        g_mc_init_done = 0;
+        ExReleaseFastMutex(&g_mc_init_mtx);
+
+        InterlockedIncrement(&g_mc_generation);
+
+        ExReleaseResourceLite(&g_mc_resource);
+        KeLeaveCriticalRegion();
+
+        if (iPort)  ObDereferenceObject(iPort);
+        if (iClass) ObDereferenceObject(iClass);
+    }
+
+    PoStartNextPowerIrp(Irp);
+    Irp->IoStatus.Status      = STATUS_SUCCESS;
+    Irp->IoStatus.Information = 0;
+    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS DriverDispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 {
-    RtcioLogPoolCount();
     PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(Irp);
     NTSTATUS status = STATUS_SUCCESS;
     ULONG_PTR information = 0;
@@ -2125,6 +2511,8 @@ NTSTATUS DriverDispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp)
         status = STATUS_SUCCESS; break;
     case IRP_MJ_DEVICE_CONTROL:
         status = HandleIoctl(stack, Irp, &information); break;
+    case IRP_MJ_POWER:
+        return HandlePower(DeviceObject, Irp);
     default:
         status = STATUS_INVALID_DEVICE_REQUEST; break;
     }
@@ -2140,25 +2528,67 @@ VOID DriverUnloadDummy(PDRIVER_OBJECT DriverObject)
     PDEVICE_OBJECT device = g_RtcioDeviceObject;
     if (!device && DriverObject) device = DriverObject->DeviceObject;
     if (DriverObject == g_DriverObject) {
+        /* The ERESOURCE drains active MOVE/IOCTL users. Fast mutexes remain
+           try-only because an abandoned owner must not wedge service unload. */
+        DriverObject->DriverUnload = NULL;
+        g_DriverObject = NULL;
+        InterlockedExchange(&g_mouse_unloading, 1);
+
+        BOOLEAN haveResource = FALSE;
+        if (g_mc_resource_init) {
+            KeEnterCriticalRegion();
+            ExAcquireResourceExclusiveLite(&g_mc_resource, TRUE);
+            haveResource = TRUE;
+        }
+
+        const BOOLEAN haveDirect = ExTryToAcquireFastMutex(&g_mc_direct_mtx);
+        const BOOLEAN haveInit = ExTryToAcquireFastMutex(&g_mc_init_mtx);
+        if (!haveDirect || !haveInit)
+            ((void)0);
+
+        if (haveDirect) {
+            RtcioClearDirectLocked();
+        }
+
+        PDEVICE_OBJECT portDev = NULL;
+        PDEVICE_OBJECT classDev = NULL;
+        if (haveInit) {
+            portDev = g_mc_port_dev;
+            classDev = g_mc_device;
+            g_mc_port_dev = NULL;
+            g_mc_device = NULL;
+            g_mc_service = NULL;
+            g_mc_init_done = 0;
+        }
+
+        /*
+         * Release nested fast mutexes in reverse acquisition order.
+         * Each acquisition saves the prior IRQL in its mutex: releasing
+         * direct before init can leave this unload routine at APC_LEVEL.
+         */
+        if (haveInit) ExReleaseFastMutex(&g_mc_init_mtx);
+        if (haveDirect) ExReleaseFastMutex(&g_mc_direct_mtx);
+
+        /* Drain any in-flight shared MOVE/legacy operation before deleting the
+         * resource or the device object. */
+        if (haveResource) {
+            ExReleaseResourceLite(&g_mc_resource);
+            KeLeaveCriticalRegion();
+        }
+
+        /* Unregister only after no callback can be inside the section above:
+           g_mouse_unloading is set, and both mutexes are free again or were
+           never taken. Unregistering while a callback waited on a mutex held
+           here would deadlock the unload against itself. */
         if (g_mouse_interface_notify) {
             IoUnregisterPlugPlayNotificationEx(g_mouse_interface_notify);
             g_mouse_interface_notify = NULL;
         }
 
-        ExAcquireFastMutex(&g_mc_direct_mtx);
-        RtcioClearDirectLocked();
-        ExReleaseFastMutex(&g_mc_direct_mtx);
-
-        ExAcquireFastMutex(&g_mc_init_mtx);
-        PDEVICE_OBJECT portDev = g_mc_port_dev;
-        PDEVICE_OBJECT classDev = g_mc_device;
-        g_mc_port_dev = NULL;
-        g_mc_device = NULL;
-        g_mc_service = NULL;
-        g_mc_init_done = 0;
-        ExReleaseFastMutex(&g_mc_init_mtx);
-        if (portDev) ObDereferenceObject(portDev);
-        if (classDev) ObDereferenceObject(classDev);
+        if (haveInit) {
+            if (portDev) ObDereferenceObject(portDev);
+            if (classDev) ObDereferenceObject(classDev);
+        }
 
         RTCIO_PID_ENTRY oldEntries[RTCIO_PID_ALLOWLIST_CAP] = {};
         KIRQL pidIrql;
@@ -2178,13 +2608,20 @@ VOID DriverUnloadDummy(PDRIVER_OBJECT DriverObject)
            IoCreateSymbolicLink to return STATUS_OBJECT_NAME_COLLISION on the
            very next StartService call (Win32=183 in the loader). */
         UNICODE_STRING rtcioAlias;
-        RtlInitUnicodeString(&rtcioAlias, L"\\DosDevices\\RtcIo");
+        RtlInitUnicodeString(&rtcioAlias, L"\\DosDevices\\NvvHci");
         IoDeleteSymbolicLink(&rtcioAlias);
         if (device) IoDeleteDevice(device);
         g_RtcioDeviceObject = NULL;
-        g_DriverObject     = NULL;
         g_DriverBase       = NULL;
         g_DriverSize       = 0;
         RtlZeroMemory(g_DriverTextSha256, sizeof(g_DriverTextSha256));
+
+        if (g_mc_resource_init) {
+            g_mc_resource_init = FALSE;
+            ExDeleteResourceLite(&g_mc_resource);
+        }
+
+        ((void)0);
     }
+    NT_ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
 }

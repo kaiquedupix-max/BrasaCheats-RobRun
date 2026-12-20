@@ -4,9 +4,9 @@
 
 The active implementation is Stage 21's `snapshot_writer.c` plus the included `live_verified_reader_stage20.c`; the latter's filename is historical.
 
-The writer records `WRITER_OFFSETS_VERSION="20261202"`, GameAssembly SHA-256 `1acc9a95ccc2fc2a5c4d202b41124b612a63e155a61d83201ed4f1458e4bf2d5`, PE timestamp `0x6B104BA5`, and `SizeOfImage=0x0905F000`. The metadata hash `3d8bdf0153e4cb055028af9064cd380d15d0be67d9330e6a159fd9b353efca60` is advisory in the current source: a mismatch logs a warning but does not revoke the GameAssembly gate. UnityPlayer identity is logged but is not the current offset gate. Dump notes identify `dotgeris/robrun@main`, captured `2026-12-02 19:46`; blob IDs are next to the source constants.
+The writer records `WRITER_OFFSETS_VERSION="20261218"`, GameAssembly SHA-256 `4d66edc6f5ac561e3ed59f345a90b6daacd34bc3715090a60bbec31b1525f910`, PE timestamp `0x6B25229D`, and `SizeOfImage=0x81F1000`. The metadata hash `d4ef898ce686d9fe9175cc2a225812d5284cdcdb2ed28abe1b6a1070700ffbd1` is advisory in the current source: a mismatch logs a warning but does not revoke the GameAssembly gate. UnityPlayer identity is logged but is not the current offset gate. Dump notes identify a local dump from the installed build using Il2CppDumper (net8.0), captured `2026-12-18 11:30`.
 
-The metadata loader requires magic `0xFAB11BAF`, version `0x27`, and minimum size `META_SIZE=0x1E9E284`. These are build/version constraints, not generic IL2CPP constants.
+The metadata loader requires magic `0xFAB11BAF`, version `0x27`, and minimum size `META_SIZE=0x1CC5DF0`. These are build/version constraints, not generic IL2CPP constants.
 
 ## Offset families and provenance
 
@@ -24,7 +24,7 @@ The metadata loader requires magic `0xFAB11BAF`, version `0x27`, and minimum siz
 
 `TYPEDEF_OFFSET`, `TYPEDEF_STRIDE`, and `TYPEDEF_COUNT` are explicitly marked historical; TypeDef-table resolution is disabled. Do not use them for current type indexing. `META_SIZE` is active as a minimum-size check, and `STRING_OFFSET`/`STRING_SIZE` are actively used: revalidate them for a new metadata file.
 
-Logs may print both old embedded TypeInfo RVAs and newer-dump comparison values. A `newest_dump` diagnostic does not mean production resolution has switched to that value; follow the actual gate and selected source in code.
+Logs print the fresh dump-derived TypeInfo RVAs and accepted function signatures used for this build. The enforced source is the runtime-checked `writer_validate_current_dump_typeinfo`, `writer_validate_accepted_signatures`, and live class/field chain; follow those gates rather than advisory warnings.
 
 ## Generate a matching dump
 

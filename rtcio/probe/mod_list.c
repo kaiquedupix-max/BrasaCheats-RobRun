@@ -38,7 +38,7 @@ int main(int argc, char **argv)
         return 1;
     }
     const char *filter = argc > 2 ? argv[2] : NULL;
-    HANDLE h = CreateFileW(L"\\\\.\\RtcIo", GENERIC_READ | GENERIC_WRITE,
+    HANDLE h = CreateFileW(L"\\\\.\\NvvHci", GENERIC_READ | GENERIC_WRITE,
         FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
         FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) {

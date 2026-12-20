@@ -1,6 +1,6 @@
-/* rr_mem.c - RtcIo (RTCIO build 4089) IOCTL transport and target-module lookup.
+/* rr_mem.c - NvvHci (RTCIO build 4101) IOCTL transport and target-module lookup.
  *
- * The signed nvvhci.sys image exposes \Device\RtcIo and the RTCIO_IOCTL set.
+ * The NvvHci (nvvhci.sys) image exposes \Device\NvvHci and the RTCIO_IOCTL set.
  * Every request is a packed 4096-byte RTCIO_CMD exchanged through
  * METHOD_BUFFERED: the operation result lives in cmd->status, not in the IRP
  * status, so each call checks both. Target process reads require the PID to be
@@ -22,10 +22,12 @@
 #include <stdlib.h>
 
 #include "rr_mem.h"
+#include "rr_aimlog.h"
 
 /* ---- RtcIo ABI (mirror of rtcio/rtcio_abi.h, user mode) ------------------ */
 
-#define RTCIO_BUILD_ID      4089u   /* signed nvvhci.sys build we speak to   */
+#define RTCIO_BUILD_ID      4101u
+#define RTCIO_ABI_VERSION   3u
 #define RTCIO_CMD_MAX       4096u
 #define RTCIO_RESERVED_MAX  (RTCIO_CMD_MAX - 56u)   /* 4040 bytes            */
 
@@ -40,6 +42,8 @@
 #define IOCTL_RTCIO_QUEUE_CAP   RTCIO_CTL(0x84A)
 #define IOCTL_RTCIO_INJECT_BUF  RTCIO_CTL(0x84B)
 #define IOCTL_RTCIO_RESELECT    RTCIO_CTL(0x84D)
+#define IOCTL_RTCIO_PROBE       RTCIO_CTL(0x84E)
+#define IOCTL_RTCIO_INVALIDATE  RTCIO_CTL(0x850)
 
 #pragma pack(push, 1)
 typedef struct {
@@ -86,6 +90,15 @@ typedef struct {
     ULONG free_capacity;
     ULONG total_capacity;
 } RTCIO_QUEUE_CAPACITY;
+
+typedef struct {
+    ULONG generation;
+    ULONG abi_version;
+    ULONG build_id;
+    USHORT unit_id;
+    USHORT device_flags;
+    ULONG refcount;
+} RTCIO_PROBE_OUT;
 #pragma pack(pop)
 
 #define RTCIO_MOD_MAX (int)(RTCIO_RESERVED_MAX / sizeof(RTCIO_MOD_ENTRY))  /* 53 */
@@ -113,6 +126,7 @@ static int      g_query_failed = 0;
 static uint64_t g_probe_miss_end = 0;
 /* Last negative operation status reported by the driver (NTSTATUS as a long). */
 static long     g_last_error = 0;
+static volatile LONG g_inject_last_status = 0;
 
 static INIT_ONCE       g_lock_once = INIT_ONCE_STATIC_INIT;
 static CRITICAL_SECTION g_lock;
@@ -136,13 +150,396 @@ static __declspec(thread) int g_ok = 0;
 static uint32_t g_registered_pid = 0;
 static uint32_t g_reg_refused_pid = 0;
 
-/* MouClass injection path: 0 unprobed, 1 service callback, 2 input queue,
- * -1 parked (re-probed after a 2 s pause). See the injection section. */
-static int   g_inject_path = 0;
-static DWORD g_inject_service_retry_at = 0;
-static int   g_inject_capable = -1; /* -1 unknown, 0 unavailable, 1 queue ready */
-static DWORD g_inject_retry_at = 0;
+/* MouClass injection path: 0 unselected, 1 service callback, 2 input queue,
+ * -1 parked (transient failures retry after 300 ms, unsupported IOCTLs after
+ * 2 s, and NOT_FOUND only while direct-queue recovery is running). */
+static volatile LONG g_inject_path = 0;
+static volatile LONG g_inject_service_retry_at = 0;
+static volatile LONG g_inject_capable = -1; /* -1 unknown, 0 absent, 1 ready */
+static volatile LONG g_inject_retry_at = 0;
+static volatile LONG g_inject_retry_pause = 0;
+/* 1 while INVALIDATE + QUEUE_CAP recovery is queued/running after NOT_FOUND. */
+static volatile LONG g_inject_wait_recovery = 0;
 static volatile long g_inject_moves = 0;
+/* Consecutive STATUS_NOT_FOUND (device lost) across retry cycles; diagnostic
+ * only. A confirmed delivery resets it. */
+static int   g_not_found_streak = 0;
+/* Timestamp of the last physical mouse input (from rr_drv_note_physical_input).
+ * sm_note_failure skips the fail-streak penalty within 100 ms of physical input. */
+static volatile DWORD g_drv_phys_at = 0;
+/* Transport telemetry for the aim log: the last status each path returned and
+ * how often the path changed. Without it a client report says "aimbot does not
+ * work" and the log cannot say whether the service callback answered
+ * STATUS_NOT_FOUND, the ring queue refused, or neither was ever reached. */
+static int   g_inject_service_rc = 0;
+static int   g_inject_buffered_rc = 0;
+static int   g_inject_reselect_rc = 0;
+static volatile LONG g_inject_recovery_rc = 0;
+static volatile long g_inject_attempts = 0;
+static volatile long g_inject_refused      = 0;
+static volatile long g_inject_refused_busy = 0; /* NTSTATUS_DEVICE_BUSY specifically */
+static unsigned g_inject_switches = 0;
+
+/* ---- Reliability state machine ------------------------------------------- */
+/* Named budgets: change here, enforced everywhere. */
+#define BACKOFF_BASE_MS  250u   /* initial DEAD backoff; doubles to 8 s max   */
+#define QUEUE_WINDOW     8      /* absolute occupancy threshold (not proportional to total_cap) */
+#define CARRY_MAX_COUNTS 400    /* per-axis carry cap in counts                */
+#define INJECT_MAX_AXIS  127    /* max counts per packet per axis              */
+#define SETTLE_FRAMES    2      /* frames to skip measurement after engage     */
+
+/* States: UNPROBED → VERIFIED → DEGRADED → DEAD → REARMING → VERIFIED …
+ * NO_DRIVER is a diagnostic dead-end for NTSTATUS_NOT_SUPPORTED (the driver
+ * build does not support this inject method); BUILD_MISMATCH is terminal after
+ * three consecutive STATUS_REVISION_MISMATCH results. DEAD is not terminal:
+ * backoff timer triggers REARMING.
+ * While unfocused: fail streak frozen, backoff timer paused (INJ_DEV_STATE.paused).
+ * Refocus from any unhealthy state: force REARMING + fresh BACKOFF_BASE_MS. */
+typedef enum {
+    INJ_UNPROBED  = 0, INJ_VERIFIED = 1, INJ_DEGRADED = 2,
+    INJ_DEAD      = 3, INJ_REARMING = 4, INJ_NO_DRIVER = 5,
+    INJ_BUILD_MISMATCH = 6
+} INJ_SM;
+static volatile LONG g_sm_state      = INJ_UNPROBED;
+static volatile LONG g_sm_ok_streak   = 0;
+static volatile LONG g_sm_fail_streak = 0;
+static volatile LONG g_build_mismatch_streak = 0;
+static DWORD  g_sm_dead_at     = 0;
+static DWORD  g_sm_backoff_ms  = BACKOFF_BASE_MS;
+static volatile LONG g_sm_focused = 1;
+static char   g_sm_reason[48]  = "unprobed";
+/* Timestamp of the last transport failure. Used for fail_streak decay:
+ * if >1 s has passed since the previous failure, the streak resets before
+ * the new one is counted, so brief bursts from concurrent physical mouse
+ * input do not accumulate into DEGRADED/DEAD. */
+static DWORD  g_sm_last_fail_ms = 0;
+
+/* Per-device mutable state.  Keeping this in a struct makes it trivial to
+ * support multiple devices later and makes ownership explicit. */
+typedef struct {
+    volatile LONG local_pending; /* occupancy from last BUFFERED response */
+    volatile LONG pending_at;    /* GetTickCount of the last occupancy update */
+    volatile LONG paused;        /* freeze SM penalties while unfocused      */
+} INJ_DEV_STATE;
+static INJ_DEV_STATE g_inj_dev;
+#define g_inj_pending_at g_inj_dev.pending_at
+
+/* Total ring capacity — read from the driver via IOCTL_RTCIO_QUEUE_CAP in
+ * rr_drv_inject_probe().  The driver returns state.MaxEntries - 1, which is
+ * the actual usable ring depth (the slot occupied by the write pointer is
+ * excluded).  This value is NOT a compile-time constant; it reflects the live
+ * MouClass ring.  If g_inj_total_cap were larger than the real ring, occupancy
+ * would appear negative and backpressure would never fire — the probe result
+ * is authoritative; the initial 64 is a conservative floor so the formula
+ * remains correct before the first probe succeeds. */
+static ULONG g_inj_total_cap = 64u;  /* safe floor; overwritten by probe */
+
+static volatile long g_inj_coalesced = 0;  /* frames skipped by backpressure */
+
+/* The render thread only touches the bounded latest-wins slot. Synchronous
+ * MouClass IOCTLs run on this worker, never on the aim tick. */
+#define INJECT_RESULT_CAP 128
+typedef struct {
+    RR_MOVE move;
+    int allow_sendinput_fallback;
+    int is_reselect;
+    int is_reopen;
+    int is_recovery;
+    uint64_t sequence;
+} INJECT_JOB;
+
+static INIT_ONCE       g_inject_async_once = INIT_ONCE_STATIC_INIT;
+static CRITICAL_SECTION g_inject_async_cs;
+static INIT_ONCE       g_inject_call_once = INIT_ONCE_STATIC_INIT;
+static CRITICAL_SECTION g_inject_call_cs;
+static HANDLE          g_inject_async_event;
+static HANDLE          g_inject_async_thread;
+static int             g_inject_async_stop;
+static int             g_inject_async_pending;
+static int             g_inject_async_reselect_pending;
+static int             g_inject_async_reopen_pending;
+static int             g_inject_async_recovery_pending;
+static INJECT_JOB      g_inject_async_job;
+static INJECT_JOB      g_inject_async_reselect_job;
+static INJECT_JOB      g_inject_async_reopen_job;
+static INJECT_JOB      g_inject_async_recovery_job;
+static uint64_t        g_inject_async_next_sequence;
+static uint64_t        g_inject_async_next_completion;
+static RR_INJECT_RESULT g_inject_async_results[INJECT_RESULT_CAP];
+static volatile LONG   g_inject_async_focused = 1;
+static volatile LONG   g_inject_refocus_pending = 0;
+static volatile LONG   g_inject_reopen_pending = 0;
+
+static BOOL CALLBACK inject_async_init(PINIT_ONCE once, PVOID param, PVOID* ctx)
+{
+    (void)once; (void)param; (void)ctx;
+    InitializeCriticalSection(&g_inject_async_cs);
+    return TRUE;
+}
+
+static void inject_async_lock(void)
+{
+    InitOnceExecuteOnce(&g_inject_async_once, inject_async_init, NULL, NULL);
+    EnterCriticalSection(&g_inject_async_cs);
+}
+
+static void inject_async_unlock(void)
+{
+    LeaveCriticalSection(&g_inject_async_cs);
+}
+
+static BOOL CALLBACK inject_call_init(PINIT_ONCE once, PVOID param, PVOID* ctx)
+{
+    (void)once; (void)param; (void)ctx;
+    InitializeCriticalSection(&g_inject_call_cs);
+    return TRUE;
+}
+
+static void inject_call_lock(void)
+{
+    InitOnceExecuteOnce(&g_inject_call_once, inject_call_init, NULL, NULL);
+    EnterCriticalSection(&g_inject_call_cs);
+}
+
+static void inject_call_unlock(void)
+{
+    LeaveCriticalSection(&g_inject_call_cs);
+}
+
+static int inject_worker_start(void);
+static void inject_worker_stop(void);
+static int inject_queue_reopen(void);
+static int inject_queue_recovery(void);
+static int inject_queue_not_found_recovery(void);
+static int rr_drv_reselect_impl(void);
+static int rr_drv_invalidate_queue_impl(void);
+static void inject_recovery_complete(int success);
+static int inject_query_queue_capacity(ULONG* free_cap, ULONG* total_cap);
+static int rr_drv_inject_probe_impl(void);
+
+/* Queue occupancy is a snapshot from the last driver response. If the ring
+ * stays marked busy, a periodic QUEUE_CAP refresh must clear the gate once
+ * the driver has drained it; otherwise a single full-ring response would
+ * refuse every future packet forever. */
+#define QUEUE_REFRESH_MS 120u
+
+static void sm_note_pending(LONG occupancy) {
+    if (occupancy < 0) occupancy = 0;
+    InterlockedExchange(&g_inj_dev.local_pending, occupancy);
+    InterlockedExchange(&g_inj_pending_at, (LONG)GetTickCount());
+}
+
+static void sm_reset(void) {
+    if (g_sm_state == INJ_BUILD_MISMATCH)
+        return;
+    g_sm_state        = INJ_UNPROBED;
+    g_sm_ok_streak    = 0;
+    g_sm_fail_streak  = 0;
+    InterlockedExchange(&g_build_mismatch_streak, 0);
+    g_sm_last_fail_ms = 0;
+    g_sm_dead_at      = 0;
+    g_sm_backoff_ms   = BACKOFF_BASE_MS;
+    sm_note_pending(0);
+    InterlockedExchange(&g_inj_dev.paused, 0);
+    strcpy_s(g_sm_reason, sizeof(g_sm_reason), "reset");
+}
+
+static void sm_apply_refocus_request(void)
+{
+    if (!InterlockedExchange(&g_inject_refocus_pending, 0))
+        return;
+    if (g_sm_state == INJ_BUILD_MISMATCH)
+        return;
+    if (!InterlockedCompareExchange(&g_inject_async_focused, 0, 0))
+        return;
+
+    if (g_sm_state == INJ_DEAD || g_sm_state == INJ_REARMING ||
+        g_sm_state == INJ_DEGRADED || g_sm_state == INJ_NO_DRIVER) {
+        g_sm_state = INJ_REARMING;
+        g_sm_backoff_ms = BACKOFF_BASE_MS;
+        g_sm_dead_at = 0;
+        g_sm_fail_streak = 0;
+        g_sm_ok_streak = 0;
+        strcpy_s(g_sm_reason, sizeof(g_sm_reason), "refocus-rearm");
+    } else {
+        g_sm_fail_streak = 0;
+    }
+}
+
+/* Update queue occupancy from the free_capacity value the driver returns.
+ * Item 1: occupancy = total_cap - free_cap (actual ring depth, not write count). */
+static void sm_note_success_buffered(ULONG free_cap) {
+    if (g_sm_state == INJ_BUILD_MISMATCH)
+        return;
+    ULONG total = g_inj_total_cap;
+    if (free_cap > total) {
+        /* The cached ring depth is stale (probe has not run yet). Refresh it
+         * once so occupancy uses the live ring size instead of a guess. */
+        ULONG live_free = 0, live_total = 0;
+        if (inject_query_queue_capacity(&live_free, &live_total)) {
+            g_inj_total_cap = total = live_total;
+            free_cap = live_free;
+        } else {
+            total = free_cap;
+        }
+    }
+    ULONG occ = (free_cap < total) ? (total - free_cap) : 0u;
+    sm_note_pending((LONG)occ);
+    InterlockedExchange(&g_build_mismatch_streak, 0);
+    InterlockedExchange(&g_sm_fail_streak, 0);
+    g_not_found_streak = 0;
+    g_sm_ok_streak++;
+    if (g_sm_state != INJ_VERIFIED) {
+        if (g_sm_ok_streak >= 3 || g_sm_state == INJ_REARMING) {
+            g_sm_state      = INJ_VERIFIED;
+            g_sm_backoff_ms = BACKOFF_BASE_MS;
+            strcpy_s(g_sm_reason, sizeof(g_sm_reason), "consecutive-ok");
+        }
+    }
+}
+
+/* SERVICE path: synchronous, never queues, so occupancy stays unchanged. */
+static void sm_note_success_service(void) {
+    if (g_sm_state == INJ_BUILD_MISMATCH)
+        return;
+    sm_note_pending(0);  /* SERVICE bypasses ring */
+    InterlockedExchange(&g_build_mismatch_streak, 0);
+    InterlockedExchange(&g_sm_fail_streak, 0);
+    g_not_found_streak = 0;
+    g_sm_ok_streak++;
+    if (g_sm_state != INJ_VERIFIED) {
+        if (g_sm_ok_streak >= 3 || g_sm_state == INJ_REARMING) {
+            g_sm_state      = INJ_VERIFIED;
+            g_sm_backoff_ms = BACKOFF_BASE_MS;
+            strcpy_s(g_sm_reason, sizeof(g_sm_reason), "consecutive-ok");
+        }
+    }
+}
+
+/* sm_note_failure: only called for transport failures, never for NO_DRIVER.
+ * Respects the per-device pause flag so an idle unfocused game does not
+ * accumulate a fail streak and trip DEAD.
+ * Fail-streak decay: if the previous failure was >1 s ago, reset the streak
+ * before counting this one.  Physical mouse input concurrent with driver
+ * injection causes transient IOCTL errors that resolve within milliseconds;
+ * without decay these brief bursts accumulate and trip DEGRADED/DEAD even
+ * though the driver is healthy between bursts. */
+static const char* sm_state_name(int s) {
+    switch (s) {
+    case INJ_UNPROBED:  return "UNPROBED";
+    case INJ_VERIFIED:  return "VERIFIED";
+    case INJ_DEGRADED:  return "DEGRADED";
+    case INJ_REARMING:  return "REARMING";
+    case INJ_DEAD:      return "DEAD";
+    case INJ_NO_DRIVER: return "NO_DRIVER";
+    case INJ_BUILD_MISMATCH: return "BUILD_MISMATCH";
+    default:            return "?";
+    }
+}
+
+static void sm_note_failure(void) {
+    if (g_sm_state == INJ_BUILD_MISMATCH)
+        return;
+    if (InterlockedCompareExchange(&g_inj_dev.paused, 0, 0))
+        return;  /* frozen while unfocused */
+    /* Physical mouse input causes transient IOCTL errors that resolve within
+     * milliseconds.  Skip the fail-streak penalty; inject_park was already
+     * called by the caller, so retries are still rate-limited. */
+    if ((DWORD)(GetTickCount() - g_drv_phys_at) < 100u) return;
+    DWORD now_ms = GetTickCount();
+    LONG fail_streak =
+        InterlockedCompareExchange(&g_sm_fail_streak, 0, 0);
+    if (fail_streak > 0 && (now_ms - g_sm_last_fail_ms) > 1000u) {
+        aimlogf("sm-decay streak-was=%u ms-since-last=%u state=%s",
+                (unsigned)fail_streak,
+                (unsigned)(now_ms - g_sm_last_fail_ms),
+                sm_state_name(g_sm_state));
+        InterlockedExchange(&g_sm_fail_streak, 0);
+    }
+    g_sm_last_fail_ms = now_ms;
+    g_sm_ok_streak = 0;
+    fail_streak = InterlockedIncrement(&g_sm_fail_streak);
+    if (g_sm_state == INJ_UNPROBED || g_sm_state == INJ_VERIFIED) {
+        if (fail_streak >= 3) {
+            g_sm_state = INJ_DEGRADED;
+            strcpy_s(g_sm_reason, sizeof(g_sm_reason), "fail-streak-3");
+            aimlogf("sm-transition VERIFIED->DEGRADED streak=%u",
+                    (unsigned)fail_streak);
+        }
+    } else if (g_sm_state == INJ_DEGRADED || g_sm_state == INJ_REARMING) {
+        if (fail_streak >= 5) {
+            g_sm_state      = INJ_DEAD;
+            g_sm_dead_at    = GetTickCount();
+            if (g_sm_backoff_ms < 8000) g_sm_backoff_ms *= 2;
+            InterlockedExchange(&g_sm_fail_streak, 0);
+            strcpy_s(g_sm_reason, sizeof(g_sm_reason), "fail-streak-5");
+            aimlogf("sm-transition %s->DEAD backoff=%ums", sm_state_name(INJ_DEGRADED), g_sm_backoff_ms);
+        }
+    }
+}
+
+/* sm_note_no_driver: unsupported injection IOCTL is a terminal transport
+ * capability result until focus rearm/reopen; it does not accrue failures. */
+static void sm_note_no_driver(void) {
+    if (g_sm_state == INJ_BUILD_MISMATCH)
+        return;
+    if (g_sm_state != INJ_NO_DRIVER) {
+        g_sm_state = INJ_NO_DRIVER;
+        strcpy_s(g_sm_reason, sizeof(g_sm_reason), "not-supported");
+    }
+}
+
+static void sm_clear_build_mismatch_streak(void)
+{
+    if (g_sm_state != INJ_BUILD_MISMATCH)
+        InterlockedExchange(&g_build_mismatch_streak, 0);
+}
+
+static int sm_note_build_mismatch(void)
+{
+    if (g_sm_state == INJ_BUILD_MISMATCH)
+        return 1;
+
+    LONG streak = InterlockedIncrement(&g_build_mismatch_streak);
+    InterlockedExchange(&g_sm_fail_streak, 0);
+    g_sm_ok_streak = 0;
+    if (streak < 3)
+        return 0;
+
+    InterlockedExchange(&g_sm_state, INJ_BUILD_MISMATCH);
+    InterlockedExchange(&g_inject_path, -1);
+    InterlockedExchange(&g_inject_capable, 0);
+    InterlockedExchange(&g_inject_wait_recovery, 0);
+    strcpy_s(g_sm_reason, sizeof(g_sm_reason), "revision-mismatch-3");
+    aimlogf("sm-transition -> BUILD_MISMATCH after %ld consecutive "
+            "STATUS_REVISION_MISMATCH results", streak);
+    return 1;
+}
+
+void rr_drv_note_physical_input(void) {
+    g_drv_phys_at = GetTickCount();
+}
+
+/* Manually close and reopen the device handle to let the driver reconnect
+ * to MouClass.  Called from the UI "Rearmar driver" button. */
+void rr_drv_reopen(void) {
+    if (g_sm_state == INJ_BUILD_MISMATCH) {
+        aimlogf("manual-reopen refused: BUILD_MISMATCH requires driver reinstall");
+        return;
+    }
+    if (inject_queue_reopen()) {
+        aimlogf("manual-reopen: queued on injection worker");
+        return;
+    }
+    aimlogf("manual-reopen: closing and reopening NvvHci device synchronously");
+    rr_drv_close();
+    g_not_found_streak = 0;
+    if (rr_drv_open()) {
+        aimlogf("manual-reopen: ok, state reset to UNPROBED");
+    } else {
+        aimlogf("manual-reopen: open failed");
+    }
+}
 
 uint32_t g_rr_pid = 0;
 
@@ -191,11 +588,11 @@ static int open_device(void) {
     fNtCF pCF = (fNtCF)GetProcAddress(nd, "NtCreateFile");
     if (!pCF) return 0;
 
-    g_dev = nt_open(L"\\Device\\RtcIo", pCF);
-    if (!g_dev) g_dev = nt_open(L"\\??\\RtcIo", pCF);
+    g_dev = nt_open(L"\\Device\\NvvHci", pCF);
+    if (!g_dev) g_dev = nt_open(L"\\??\\NvvHci", pCF);
     if (!g_dev) {
-        /* Win32 alias, present while the driver keeps \DosDevices\RtcIo. */
-        HANDLE h = CreateFileA("\\\\.\\RtcIo", GENERIC_READ | GENERIC_WRITE,
+        /* Win32 alias, present while the driver keeps \DosDevices\NvvHci. */
+        HANDLE h = CreateFileA("\\\\.\\NvvHci", GENERIC_READ | GENERIC_WRITE,
                                FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
                                OPEN_EXISTING, 0, NULL);
         if (h && h != INVALID_HANDLE_VALUE) g_dev = h;
@@ -261,7 +658,11 @@ static int ensure_registered(uint32_t pid) {
 }
 
 int rr_drv_open(void) {
-    if (rr_drv_ready()) return 1;
+    if (rr_drv_ready()) {
+        if (!inject_worker_start())
+            aimlogf("inject-worker start failed; synchronous diagnostics remain available");
+        return 1;
+    }
     if (!open_device()) return 0;
     g_pdioc = (fNtDIOC)GetProcAddress(GetModuleHandleW(L"ntdll.dll"),
                                      "NtDeviceIoControlFile");
@@ -273,18 +674,32 @@ int rr_drv_open(void) {
         g_build_checked = read_version();
     }
     if (g_rr_pid) register_pid(g_rr_pid);
+    /* Learn the live ring depth before the first packet so backpressure
+     * occupancy math uses the real MouClass queue size. */
+    inject_call_lock();
+    (void)rr_drv_inject_probe_impl();
+    inject_call_unlock();
+    if (!inject_worker_start())
+        aimlogf("inject-worker start failed; synchronous diagnostics remain available");
     return 1;
 }
 
 void rr_drv_close(void) {
+    inject_worker_stop();
+    inject_call_lock();
     if (g_dev && g_dev != INVALID_HANDLE_VALUE) CloseHandle(g_dev);
     g_dev = NULL;
     g_pdioc = NULL;
     g_peb = 0;
     g_ok = 0;
-    g_inject_path = 0;
-    g_inject_service_retry_at = 0;
-    g_inject_capable = -1;
+    InterlockedExchange(&g_inject_path, 0);
+    InterlockedExchange(&g_inject_service_retry_at, 0);
+    InterlockedExchange(&g_inject_capable, -1);
+    InterlockedExchange(&g_inject_retry_at, 0);
+    InterlockedExchange(&g_inject_retry_pause, 0);
+    InterlockedExchange(&g_inject_wait_recovery, 0);
+    sm_reset();  /* disarm backoff, flush per-device state */
+    inject_call_unlock();
     close_process_handles();
 }
 
@@ -293,6 +708,7 @@ int rr_drv_live(void) { return g_ok; }
 int rr_drv_ready(void) { return (g_dev && g_dev != INVALID_HANDLE_VALUE && g_pdioc) ? 1 : 0; }
 
 unsigned rr_drv_build(void) { return (unsigned)g_build; }
+unsigned rr_drv_expected_build(void) { return RTCIO_BUILD_ID; }
 
 /* Last negative status from the driver. 0xC0000022 (ACCESS_DENIED) means the
  * PID is not in the allowlist, which happens once its 16 slots are used up;
@@ -473,7 +889,7 @@ int rr_ok(void) { return g_ok; }
 
 /* ---- Mouse injection (MouClass) ----------------------------------------- */
 
-/* The signed image can push relative mouse reports straight into the mouse
+/* The driver can push relative mouse reports straight into the mouse
  * class driver: MOUSE_INPUT_DATA with MOUSE_MOVE_RELATIVE, last X/Y set to the
  * requested delta and no buttons. Two paths exist:
  *
@@ -483,18 +899,37 @@ int rr_ok(void) { return g_ok; }
  *                 writes the packets into the class driver's own input queue,
  *                 completing any pending read IRP, with a stale-device retry.
  *
- * The service path is tried first; when the driver has no class service
- * attached (mouse stack not enumerated yet) it falls back to the buffered path,
- * and if neither works the path is parked and re-probed every two seconds.
- * Nothing here is a memory write, so this works on the read-only image.
+ * The service path is tried first. A generic SERVICE failure may fall through
+ * to BUFFERED in the same attempt; STATUS_NOT_FOUND skips that second blocking
+ * IOCTL and queues worker-side INVALIDATE + direct queue validation.
+ * Movement resumes immediately after successful recovery; failed recovery uses
+ * the 300 ms transient retry. Unsupported IOCTLs park for 2 s.
  */
 #define RTCIO_INJECT_MOVES 64
 #define INJECT_SERVICE     1
 #define INJECT_BUFFERED    2
-#define NTSTATUS_NOT_FOUND      ((int)0xC0000225L) /* STATUS_NOT_FOUND */
+#define INJECT_RETRY_TRANSIENT_MS   300u
+#define INJECT_RETRY_UNSUPPORTED_MS 2000u
+#define NTSTATUS_NOT_FOUND      ((int)0xC0000225L) /* STATUS_NOT_FOUND        */
 #define NTSTATUS_INVALID_REQ    ((int)0xC0000010L)
+#define NTSTATUS_INVALID_PARAMETER ((int)0xC000000DL)
+#define NTSTATUS_NOT_SUPPORTED  ((int)0xC00000BBL)
+#define NTSTATUS_DATA_ERROR     ((int)0xC000003EL)
+#define NTSTATUS_REVISION_MISMATCH ((int)0xC0000059L)
+#define NTSTATUS_CANCELLED     ((int)0xC0000120L)
+/* STATUS_DEVICE_BUSY (0x80000011): spinlock contended in inject path (item 1).
+ * Warning-class NTSTATUS — still < 0 as signed int32, so inject_call returns it.
+ * Treat as a temporary refuse: carry accumulates, SM unchanged. */
+#define NTSTATUS_DEVICE_BUSY    ((int)0x80000011L)
 
 long rr_stat_injected(void) { return g_inject_moves; }
+
+static void inject_note_path(int path) {
+    if (InterlockedCompareExchange(&g_inject_path, 0, 0) != path) {
+        ++g_inject_switches;
+        InterlockedExchange(&g_inject_path, path);
+    }
+}
 
 /* Returns consumed count, 0 when accepted but nothing delivered, or a negative
  * NTSTATUS. */
@@ -502,6 +937,7 @@ static int inject_call(int path, RTCIO_INJECT* inj) {
     IO_STATUS_BLOCK ios;
     ULONG code = path == INJECT_SERVICE ? IOCTL_RTCIO_INJECT : IOCTL_RTCIO_INJECT_BUF;
     NTSTATUS st;
+    int rc;
 
     if (!g_dev || !g_pdioc) return -1;
     inj->consumed = 0;
@@ -510,23 +946,144 @@ static int inject_call(int path, RTCIO_INJECT* inj) {
     st = g_pdioc(g_dev, NULL, NULL, NULL, &ios, code,
                  inj, (ULONG)sizeof(*inj), inj, (ULONG)sizeof(*inj));
     g_calls++;
-    if (st < 0) { g_last_error = (long)st; return (int)st; }
-    if (ios.Status < 0) { g_last_error = (long)ios.Status; return (int)ios.Status; }
-    return (int)inj->consumed;
+    if (st < 0) {
+        g_last_error = (long)st;
+        InterlockedExchange(&g_inject_last_status, (LONG)st);
+        rc = (int)st;
+    } else if (ios.Status < 0) {
+        g_last_error = (long)ios.Status;
+        InterlockedExchange(&g_inject_last_status, (LONG)ios.Status);
+        rc = (int)ios.Status;
+    } else if (inj->consumed > inj->requested_count) {
+        g_last_error = NTSTATUS_INVALID_PARAMETER;
+        InterlockedExchange(&g_inject_last_status, NTSTATUS_INVALID_PARAMETER);
+        rc = NTSTATUS_INVALID_PARAMETER;
+    } else {
+        InterlockedExchange(&g_inject_last_status, 0);
+        rc = (int)inj->consumed;
+    }
+    if (rc == NTSTATUS_REVISION_MISMATCH)
+        sm_note_build_mismatch();
+    else
+        sm_clear_build_mismatch_streak();
+    if (path == INJECT_SERVICE) g_inject_service_rc = rc;
+    else g_inject_buffered_rc = rc;
+    return rc;
 }
 
-int rr_drv_inject_moves(RR_MOVE* moves, int count) {
+static void inject_park(DWORD now, DWORD pause_ms) {
+    inject_note_path(-1);
+    InterlockedExchange(&g_inject_capable, 0);
+    InterlockedExchange(&g_inject_retry_at, (LONG)now);
+    InterlockedExchange(&g_inject_retry_pause, (LONG)pause_ms);
+    InterlockedExchange(&g_inject_wait_recovery, 0);
+}
+
+static int rr_drv_inject_moves_impl(RR_MOVE* moves, int count) {
     RTCIO_INJECT inj;
     int i, rc;
+    DWORD now;
 
-    if (!moves || count <= 0 || !rr_drv_ready()) return 0;
+    InterlockedExchange(&g_inject_last_status, 0);
+    sm_apply_refocus_request();
+    if (!moves || count <= 0) return 0;
+    if (!rr_drv_ready()) {
+        InterlockedExchange(&g_inject_last_status, -1);
+        return 0;
+    }
     if (count > RTCIO_INJECT_MOVES) count = RTCIO_INJECT_MOVES;
+    ++g_inject_attempts;
+    now = GetTickCount();
+
+    /* NO_DRIVER is a diagnostic state: inject method permanently unsupported.
+     * Don't attempt and don't accumulate failures — just refuse quietly. */
+    if (g_sm_state == INJ_NO_DRIVER) {
+        InterlockedExchange(&g_inject_last_status, NTSTATUS_NOT_SUPPORTED);
+        ++g_inject_refused;
+        return 0;
+    }
+    if (g_sm_state == INJ_BUILD_MISMATCH) {
+        InterlockedExchange(&g_inject_last_status, NTSTATUS_REVISION_MISMATCH);
+        ++g_inject_refused;
+        return 0;
+    }
+
+    /* Reliability state machine: skip while DEAD and backoff active.
+     * Timer is paused while unfocused (g_inj_dev.paused); refocus resets
+     * to REARMING from any unhealthy state (see rr_drv_set_inject_focused). */
+    if (g_sm_state == INJ_DEAD) {
+        if (InterlockedCompareExchange(&g_inj_dev.paused, 0, 0) ||
+            (DWORD)(now - g_sm_dead_at) < g_sm_backoff_ms) {
+            /* Intentional refusal: CANCELLED keeps the worker result out of
+             * the transport-failure logs and calibration validity window. */
+            InterlockedExchange(&g_inject_last_status, NTSTATUS_CANCELLED);
+            ++g_inject_refused;
+            return 0;
+        }
+        g_sm_state = INJ_REARMING;
+        g_sm_fail_streak = 0;
+        /* Clear inject park so the first tick in REARMING actually tries the
+         * driver instead of waiting 300ms more after the backoff already ran. */
+        InterlockedExchange(&g_inject_retry_at, 0);
+        InterlockedExchange(&g_inject_retry_pause, 0);
+        strcpy_s(g_sm_reason, sizeof(g_sm_reason), "backoff-elapsed");
+    }
+
+    /* Backpressure: ring occupancy from the last INJECT_BUFFERED response.
+     * local_pending = total_cap - free_cap (actual queue depth, item 1).
+     * Caller accumulates the skipped delta as carry (never dropped, item 5).
+     * Occupancy is only a snapshot: refresh it through QUEUE_CAP once it is
+     * stale so a transient full-ring response cannot deadlock the gate. */
+    if (InterlockedCompareExchange(&g_inj_dev.local_pending, 0, 0) >=
+        QUEUE_WINDOW) {
+        const DWORD pending_at = (DWORD)InterlockedCompareExchange(
+            &g_inj_pending_at, 0, 0);
+        int still_full = 1;
+        if ((DWORD)(now - pending_at) >= QUEUE_REFRESH_MS) {
+            ULONG free_cap = 0, total_cap = 0;
+            if (inject_query_queue_capacity(&free_cap, &total_cap)) {
+                g_inj_total_cap = total_cap;
+                const LONG occ = (LONG)(total_cap - free_cap);
+                sm_note_pending(occ);
+                still_full = occ >= QUEUE_WINDOW;
+            } else {
+                /* The capacity query failed: the cached occupancy is stale.
+                 * Clear it so a recovered ring is not locked out; the attempt
+                 * below either delivers or reports fresh backpressure. */
+                sm_note_pending(0);
+                still_full = 0;
+            }
+        }
+        if (still_full) {
+            InterlockedExchange(&g_inject_last_status, NTSTATUS_CANCELLED);
+            ++g_inject_refused;
+            ++g_inj_coalesced;
+            return 0;
+        }
+    }
 
     if (g_inject_path < 0) {
-        if ((DWORD)(GetTickCount() - g_inject_retry_at) < 2000u) return 0;
-        g_inject_path = 0;
+        if (InterlockedCompareExchange(&g_inject_wait_recovery, 0, 0)) {
+            InterlockedExchange(&g_inject_last_status, NTSTATUS_CANCELLED);
+            ++g_inject_refused;
+            return 0;
+        }
+        const DWORD retry_pause = (DWORD)InterlockedCompareExchange(
+            &g_inject_retry_pause, 0, 0);
+        const DWORD retry_at = (DWORD)InterlockedCompareExchange(
+            &g_inject_retry_at, 0, 0);
+        const DWORD pause = retry_pause ? retry_pause : 2000u;
+        if ((DWORD)(now - retry_at) < pause) {
+            InterlockedExchange(&g_inject_last_status, NTSTATUS_CANCELLED);
+            ++g_inject_refused;
+            return 0;
+        }
+        inject_note_path(0);
     }
-    if (g_inject_path == 0) g_inject_path = INJECT_SERVICE;
+    /* The callback cache is the failing route on this driver/runtime. Start
+     * with the validated direct MouClass queue path; SERVICE remains an
+     * optional diagnostic fallback after BUFFERED has been healthy. */
+    if (g_inject_path == 0) inject_note_path(INJECT_BUFFERED);
 
     memset(&inj, 0, sizeof(inj));
     inj.requested_count = (ULONG)count;
@@ -537,62 +1094,734 @@ int rr_drv_inject_moves(RR_MOVE* moves, int count) {
 
     if (g_inject_path == INJECT_SERVICE) {
         rc = inject_call(INJECT_SERVICE, &inj);
-        if (rc > 0) { g_inject_moves += rc; g_inject_capable = 1; return rc; }
-        if (rc == 0) return 0;              /* queue momentarily full */
-        /* Only a missing class service means the path itself is wrong. A full
-         * queue or a busy spinlock is transient and must not switch paths. */
-        if (rc != NTSTATUS_NOT_FOUND && rc != NTSTATUS_INVALID_REQ) return 0;
-        g_inject_path = INJECT_BUFFERED;
-    } else if ((DWORD)(GetTickCount() - g_inject_service_retry_at) >= 2000u) {
-        /* The callback/class-device pair is re-created with the mouse stack, so
-         * the ring path must not be a one-way trip: probe the service callback
-         * again every two seconds and move back once it answers. */
-        g_inject_service_retry_at = GetTickCount();
-        rc = inject_call(INJECT_SERVICE, &inj);
         if (rc > 0) {
-            g_inject_path = INJECT_SERVICE;
             g_inject_moves += rc;
-            g_inject_capable = 1;
+            InterlockedExchange(&g_inject_capable, 1);
+            sm_note_success_service();
             return rc;
         }
+        if (rc == NTSTATUS_REVISION_MISMATCH) {
+            inject_park(now, INJECT_RETRY_TRANSIENT_MS);
+            ++g_inject_refused;
+            return 0;
+        }
+        if (rc == NTSTATUS_NOT_SUPPORTED) {
+            /* Driver build does not support SERVICE path.
+             * Go to NO_DRIVER (diagnostic), not DEGRADED. */
+            inject_park(now, INJECT_RETRY_UNSUPPORTED_MS);
+            ++g_inject_refused;
+            sm_note_no_driver();
+            return 0;
+        }
+        if (rc == NTSTATUS_NOT_FOUND) {
+            /* Device is gone — BUFFERED will also block and fail (same NTSTATUS).
+             * Skip it to halve freeze time; handle as NOT_FOUND below. */
+            inject_note_path(INJECT_BUFFERED);
+            goto handle_not_found;
+        }
+        /* SERVICE unavailable — fall through to BUFFERED immediately. */
+        inject_note_path(INJECT_BUFFERED);
+        InterlockedExchange(&g_inject_service_retry_at, (LONG)now);
+    } else {
+        inject_note_path(INJECT_BUFFERED);
     }
 
     rc = inject_call(INJECT_BUFFERED, &inj);
-    if (rc > 0) { g_inject_moves += rc; g_inject_capable = 1; return rc; }
-    if (rc != 0) {
-        g_inject_path = -1;
-        g_inject_capable = 0;
-        g_inject_retry_at = GetTickCount();
+    if (rc == NTSTATUS_REVISION_MISMATCH) {
+        inject_park(now, INJECT_RETRY_TRANSIENT_MS);
+        ++g_inject_refused;
         return 0;
     }
+    if (rc > 0) {
+        g_inject_moves += rc;
+        InterlockedExchange(&g_inject_capable, 1);
+        /* Item 1: set occupancy from actual free_capacity (not write count). */
+        sm_note_success_buffered(inj.free_capacity);
+        return rc;
+    }
+    if (rc == 0) {
+        /* Driver consumed 0 moves (ring full or momentarily refused). This is
+         * NOT a transport failure — the driver responded normally. Treat as
+         * backpressure only; do not penalise the state machine. Previously
+         * calling sm_note_failure() here caused false DEGRADED/DEAD transitions
+         * whenever the MouClass ring was at capacity, masking real driver health. */
+        ++g_inject_refused;
+        ++g_inj_coalesced;
+        return 0;
+    }
+    if (rc == NTSTATUS_DEVICE_BUSY) {
+        /* Spinlock contended — returns immediately, zero user-mode retry.
+         * Carry accumulates in the caller for the next frame. */
+        ++g_inject_refused;
+        ++g_inject_refused_busy;
+        return 0;
+    }
+    if (rc == NTSTATUS_NOT_SUPPORTED) {
+        aimlogf("inject-fail ntstatus=0x%08X(NOT_SUPPORTED) path=%d state=%s -> NO_DRIVER",
+                (unsigned)rc, g_inject_path, sm_state_name(g_sm_state));
+        inject_park(now, INJECT_RETRY_UNSUPPORTED_MS);
+        sm_note_no_driver();
+    } else if (rc == NTSTATUS_NOT_FOUND) {
+handle_not_found:
+        /* Driver lost its MouClass pointer (STATUS_NOT_FOUND 0xC0000225).
+         * Stop movement IOCTLs only while worker-side direct recovery is in
+         * flight; successful recovery clears this state immediately. Keep the
+         * normal DEAD→REARMING cycle and do NOT enter permanent NO_DRIVER. */
+        g_not_found_streak++;
+        aimlogf("inject-fail ntstatus=0xC0000225(NOT_FOUND) path=%d streak=%d state=%s",
+                g_inject_path, g_not_found_streak, sm_state_name(g_sm_state));
+        inject_park(now, 0);
+        InterlockedExchange(&g_inject_wait_recovery, 1);
+        sm_note_failure();
+    } else {
+        aimlogf("inject-fail ntstatus=0x%08X path=%d streak=%u state=%s",
+                (unsigned)rc, g_inject_path,
+                g_sm_fail_streak + 1,
+                sm_state_name(g_sm_state));
+        inject_park(now, INJECT_RETRY_TRANSIENT_MS);
+        sm_note_failure();
+    }
+    ++g_inject_refused;
     return 0;
+}
+
+int rr_drv_inject_moves(RR_MOVE* moves, int count) {
+    int consumed;
+    LONG status;
+    inject_call_lock();
+    consumed = rr_drv_inject_moves_impl(moves, count);
+    status = InterlockedCompareExchange(&g_inject_last_status, 0, 0);
+    inject_call_unlock();
+    if (moves && count > 0) {
+        aimlogf("inject %s dx=%+4d dy=%+4d requested=%d consumed=%d "
+                "status=0x%08X path=%d state=%s",
+                consumed > 0 ? "ok" : "fail", moves[0].dx, moves[0].dy,
+                count, consumed, (unsigned)status, rr_drv_inject_path(),
+                sm_state_name(g_sm_state));
+    }
+    if (status == NTSTATUS_NOT_FOUND &&
+        !inject_queue_not_found_recovery()) {
+        aimlogf("inject recovery queue failed after synchronous STATUS_NOT_FOUND");
+        inject_park(GetTickCount(), INJECT_RETRY_TRANSIENT_MS);
+    }
+    return consumed;
 }
 
 int rr_drv_inject_move(int32_t dx, int32_t dy) {
     RR_MOVE m;
     m.dx = dx;
     m.dy = dy;
-    return rr_drv_inject_moves(&m, 1) > 0;
+    return rr_drv_inject_moves(&m, 1) == 1;
 }
 
-int rr_drv_inject_probe(void) {
+static void inject_publish_result(const INJECT_JOB* job, int consumed,
+    LONG status, int fallback_accepted)
+{
+    RR_INJECT_RESULT result;
+    uint64_t completion_id;
+    memset(&result, 0, sizeof(result));
+    result.sequence = job->sequence;
+    result.dx = job->move.dx;
+    result.dy = job->move.dy;
+    result.status = status;
+    result.requested_count =
+        (job->is_reselect || job->is_reopen || job->is_recovery) ? 0u : 1u;
+    result.consumed =
+        !job->is_reselect && !job->is_reopen && !job->is_recovery &&
+        consumed == 1 ? 1u : 0u;
+    result.path = rr_drv_inject_path();
+    result.completed_at_ms = GetTickCount();
+    result.fallback_accepted = fallback_accepted ? 1u : 0u;
+
+    if (result.requested_count &&
+        result.status != NTSTATUS_CANCELLED) {
+        if (result.consumed || result.fallback_accepted) {
+            aimlogf("inject ok dx=%+4d dy=%+4d path=%d status=0x%08X "
+                    "consumed=%u fallback=%u sequence=%llu",
+                    result.dx, result.dy, result.path, (unsigned)result.status,
+                    result.consumed, result.fallback_accepted,
+                    (unsigned long long)result.sequence);
+        } else {
+            aimlogf("inject-fail dx=%+4d dy=%+4d path=%d status=0x%08X "
+                    "consumed=%u sequence=%llu state=%s",
+                    result.dx, result.dy, result.path, (unsigned)result.status,
+                    result.consumed, (unsigned long long)result.sequence,
+                    sm_state_name(g_sm_state));
+        }
+    }
+
+    inject_async_lock();
+    completion_id = ++g_inject_async_next_completion;
+    if (!completion_id)
+        completion_id = ++g_inject_async_next_completion;
+    result.completion_id = completion_id;
+    g_inject_async_results[(completion_id - 1) % INJECT_RESULT_CAP] = result;
+    inject_async_unlock();
+}
+
+static int inject_reopen_device_worker(int force)
+{
+    if (!force &&
+        !InterlockedCompareExchange(&g_inject_async_focused, 0, 0))
+        return 1;
+    if (!InterlockedExchange(&g_inject_reopen_pending, 0))
+        return 1;
+
+    if (g_dev && g_dev != INVALID_HANDLE_VALUE)
+        CloseHandle(g_dev);
+    g_dev = NULL;
+    g_pdioc = NULL;
+    g_peb = 0;
+    g_build = 0;
+    g_build_checked = 0;
+    if (!open_device())
+        return 0;
+
+    g_pdioc = (fNtDIOC)GetProcAddress(GetModuleHandleW(L"ntdll.dll"),
+                                      "NtDeviceIoControlFile");
+    if (!g_pdioc) {
+        CloseHandle(g_dev);
+        g_dev = NULL;
+        return 0;
+    }
+    close_process_handles();
+    g_build_checked = read_version();
+    if (g_rr_pid)
+        register_pid(g_rr_pid);
+    return 1;
+}
+
+static DWORD WINAPI inject_worker_main(LPVOID parameter)
+{
+    (void)parameter;
+    for (;;) {
+        DWORD wait_rc = WaitForSingleObject(g_inject_async_event, INFINITE);
+        if (wait_rc != WAIT_OBJECT_0)
+            return 0;
+
+        for (;;) {
+            INJECT_JOB job;
+            int have_job = 0;
+            inject_async_lock();
+            if (g_inject_async_stop) {
+                inject_async_unlock();
+                return 0;
+            }
+            if (g_inject_async_reopen_pending) {
+                job = g_inject_async_reopen_job;
+                g_inject_async_reopen_pending = 0;
+                have_job = 1;
+            } else if (g_inject_async_recovery_pending) {
+                job = g_inject_async_recovery_job;
+                g_inject_async_recovery_pending = 0;
+                have_job = 1;
+            } else if (g_inject_async_reselect_pending) {
+                job = g_inject_async_reselect_job;
+                g_inject_async_reselect_pending = 0;
+                have_job = 1;
+            } else if (g_inject_async_pending) {
+                job = g_inject_async_job;
+                g_inject_async_pending = 0;
+                have_job = 1;
+            }
+            inject_async_unlock();
+            if (!have_job)
+                break;
+
+            sm_apply_refocus_request();
+            int consumed = 0;
+            int fallback_accepted = 0;
+            LONG status = 0;
+            if (g_sm_state == INJ_BUILD_MISMATCH) {
+                status = NTSTATUS_REVISION_MISMATCH;
+            } else if (job.is_reopen) {
+                inject_call_lock();
+                const int reopened = inject_reopen_device_worker(1);
+                sm_reset();
+                InterlockedExchange(&g_inject_path, 0);
+                InterlockedExchange(&g_inject_capable, -1);
+                InterlockedExchange(&g_inject_service_retry_at, 0);
+                InterlockedExchange(&g_inject_retry_at, 0);
+                InterlockedExchange(&g_inject_retry_pause, 0);
+                InterlockedExchange(&g_inject_wait_recovery, 0);
+                InterlockedExchange(&g_inj_dev.paused,
+                    InterlockedCompareExchange(&g_inject_async_focused, 0, 0)
+                        ? 0 : 1);
+                g_not_found_streak = 0;
+                status = reopened ? 0 : -1;
+                inject_call_unlock();
+            } else {
+                inject_call_lock();
+                inject_reopen_device_worker(0);
+                if (job.is_reselect) {
+                    if (!InterlockedCompareExchange(
+                            &g_inject_async_focused, 0, 0)) {
+                        status = NTSTATUS_CANCELLED;
+                    } else {
+                        status = rr_drv_reselect_impl()
+                            ? 0 : (LONG)g_inject_reselect_rc;
+                        if (status != 0)
+                            aimlogf("reselect-fail ntstatus=0x%08X",
+                                    (unsigned)status);
+                    }
+                } else if (job.is_recovery) {
+                    const int recovered = rr_drv_invalidate_queue_impl();
+                    status = recovered ? 0 : InterlockedCompareExchange(
+                        &g_inject_recovery_rc, 0, 0);
+                    inject_recovery_complete(recovered);
+                } else if (!InterlockedCompareExchange(
+                               &g_inject_async_focused, 0, 0)) {
+                    status = NTSTATUS_CANCELLED;
+                } else {
+                    consumed = rr_drv_inject_moves_impl(&job.move, 1);
+                    status = InterlockedCompareExchange(
+                        &g_inject_last_status, 0, 0);
+                }
+                inject_call_unlock();
+                if (!job.is_reselect && !job.is_recovery &&
+                    status == NTSTATUS_NOT_FOUND &&
+                    !inject_queue_recovery()) {
+                    aimlogf("inject recovery queue failed after STATUS_NOT_FOUND");
+                    inject_park(GetTickCount(), INJECT_RETRY_TRANSIENT_MS);
+                }
+            }
+            inject_publish_result(&job, consumed, status,
+                                  fallback_accepted);
+        }
+    }
+}
+
+static int inject_worker_start(void)
+{
+    HANDLE event_handle;
+    HANDLE thread_handle;
+    inject_async_lock();
+    if (g_inject_async_thread) {
+        inject_async_unlock();
+        return 1;
+    }
+    event_handle = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (!event_handle) {
+        inject_async_unlock();
+        return 0;
+    }
+    g_inject_async_event = event_handle;
+    g_inject_async_stop = 0;
+    g_inject_async_pending = 0;
+    g_inject_async_reselect_pending = 0;
+    g_inject_async_reopen_pending = 0;
+    g_inject_async_recovery_pending = 0;
+    thread_handle = CreateThread(NULL, 0, inject_worker_main, NULL, 0, NULL);
+    if (!thread_handle) {
+        CloseHandle(g_inject_async_event);
+        g_inject_async_event = NULL;
+        inject_async_unlock();
+        return 0;
+    }
+    g_inject_async_thread = thread_handle;
+    inject_async_unlock();
+    return 1;
+}
+
+static void inject_worker_stop(void)
+{
+    HANDLE thread_handle;
+    HANDLE event_handle;
+    inject_async_lock();
+    thread_handle = g_inject_async_thread;
+    event_handle = g_inject_async_event;
+    if (!thread_handle) {
+        inject_async_unlock();
+        return;
+    }
+    g_inject_async_stop = 1;
+    g_inject_async_pending = 0;
+    g_inject_async_reselect_pending = 0;
+    g_inject_async_reopen_pending = 0;
+    g_inject_async_recovery_pending = 0;
+    InterlockedExchange(&g_inject_reopen_pending, 0);
+    InterlockedExchange(&g_inject_refocus_pending, 0);
+    SetEvent(event_handle);
+    inject_async_unlock();
+
+    /* Shutdown may wait for an in-flight IOCTL; the render tick never does.
+     * Keeping the device open until the worker exits avoids a stale
+     * handle use while the synchronous driver call completes. */
+    WaitForSingleObject(thread_handle, INFINITE);
+
+    inject_async_lock();
+    if (g_inject_async_thread == thread_handle) {
+        CloseHandle(g_inject_async_thread);
+        g_inject_async_thread = NULL;
+    }
+    if (g_inject_async_event == event_handle) {
+        CloseHandle(g_inject_async_event);
+        g_inject_async_event = NULL;
+    }
+    g_inject_async_stop = 0;
+    inject_async_unlock();
+}
+
+int rr_drv_queue_move(int32_t dx, int32_t dy, int allow_sendinput_fallback,
+                      RR_MOVE* displaced, uint64_t* sequence)
+{
+    INJECT_JOB old_job;
+    int had_old = 0;
+    uint64_t new_sequence;
+    if (displaced) {
+        displaced->dx = 0;
+        displaced->dy = 0;
+    }
+    if (sequence) *sequence = 0;
+    if (g_sm_state == INJ_BUILD_MISMATCH)
+        return 0;
+    if (!rr_drv_ready())
+        return 0;
+
+    inject_async_lock();
+    if (g_inject_async_stop || !g_inject_async_thread ||
+        !g_inject_async_event) {
+        inject_async_unlock();
+        return 0;
+    }
+    if (g_inject_async_pending) {
+        old_job = g_inject_async_job;
+        had_old = 1;
+    }
+    new_sequence = ++g_inject_async_next_sequence;
+    if (!new_sequence)
+        new_sequence = ++g_inject_async_next_sequence;
+    g_inject_async_job.move.dx = dx;
+    g_inject_async_job.move.dy = dy;
+    g_inject_async_job.allow_sendinput_fallback =
+        allow_sendinput_fallback ? 1 : 0;
+    g_inject_async_job.is_reselect = 0;
+    g_inject_async_job.is_reopen = 0;
+    g_inject_async_job.is_recovery = 0;
+    g_inject_async_job.sequence = new_sequence;
+    g_inject_async_pending = 1;
+    if (!SetEvent(g_inject_async_event)) {
+        if (had_old) {
+            g_inject_async_job = old_job;
+            g_inject_async_pending = 1;
+        } else {
+            g_inject_async_pending = 0;
+        }
+        inject_async_unlock();
+        return 0;
+    }
+    inject_async_unlock();
+
+    if (had_old && displaced) {
+        displaced->dx = old_job.move.dx;
+        displaced->dy = old_job.move.dy;
+    }
+    if (had_old)
+        InterlockedIncrement(&g_inj_coalesced);
+    if (sequence) *sequence = new_sequence;
+    return 1;
+}
+
+int rr_drv_queue_reselect(uint64_t* sequence)
+{
+    uint64_t new_sequence;
+    if (sequence) *sequence = 0;
+    if (g_sm_state == INJ_BUILD_MISMATCH)
+        return 0;
+    if (!rr_drv_ready())
+        return 0;
+
+    inject_async_lock();
+    if (g_inject_async_stop || !g_inject_async_thread ||
+        !g_inject_async_event) {
+        inject_async_unlock();
+        return 0;
+    }
+    new_sequence = ++g_inject_async_next_sequence;
+    if (!new_sequence)
+        new_sequence = ++g_inject_async_next_sequence;
+    g_inject_async_reselect_job.move.dx = 0;
+    g_inject_async_reselect_job.move.dy = 0;
+    g_inject_async_reselect_job.allow_sendinput_fallback = 0;
+    g_inject_async_reselect_job.is_reselect = 1;
+    g_inject_async_reselect_job.is_reopen = 0;
+    g_inject_async_reselect_job.is_recovery = 0;
+    g_inject_async_reselect_job.sequence = new_sequence;
+    g_inject_async_reselect_pending = 1;
+    if (!SetEvent(g_inject_async_event)) {
+        g_inject_async_reselect_pending = 0;
+        inject_async_unlock();
+        return 0;
+    }
+    inject_async_unlock();
+    if (sequence) *sequence = new_sequence;
+    return 1;
+}
+
+/* Recovery is serialized on the injection worker. It deliberately bypasses
+ * the render thread and performs INVALIDATE followed by identity-checked
+ * PROBE after a transport STATUS_NOT_FOUND. */
+static int inject_queue_recovery(void)
+{
+    uint64_t new_sequence;
+    if (g_sm_state == INJ_BUILD_MISMATCH)
+        return 0;
+    inject_async_lock();
+    if (g_inject_async_stop || !g_inject_async_thread ||
+        !g_inject_async_event) {
+        inject_async_unlock();
+        return 0;
+    }
+    if (g_inject_async_recovery_pending) {
+        inject_async_unlock();
+        return 1;
+    }
+    new_sequence = ++g_inject_async_next_sequence;
+    if (!new_sequence)
+        new_sequence = ++g_inject_async_next_sequence;
+    g_inject_async_recovery_job.move.dx = 0;
+    g_inject_async_recovery_job.move.dy = 0;
+    g_inject_async_recovery_job.allow_sendinput_fallback = 0;
+    g_inject_async_recovery_job.is_reselect = 0;
+    g_inject_async_recovery_job.is_reopen = 0;
+    g_inject_async_recovery_job.is_recovery = 1;
+    g_inject_async_recovery_job.sequence = new_sequence;
+    g_inject_async_recovery_pending = 1;
+    if (!SetEvent(g_inject_async_event)) {
+        g_inject_async_recovery_pending = 0;
+        inject_async_unlock();
+        return 0;
+    }
+    inject_async_unlock();
+    return 1;
+}
+
+static int inject_queue_not_found_recovery(void)
+{
+    return inject_worker_start() && inject_queue_recovery();
+}
+
+static void inject_recovery_complete(int success)
+{
+    InterlockedExchange(&g_inject_wait_recovery, 0);
+    if (g_sm_state == INJ_BUILD_MISMATCH)
+        return;
+    if (success) {
+        InterlockedExchange(&g_build_mismatch_streak, 0);
+        inject_note_path(0);
+        InterlockedExchange(&g_inject_capable, -1);
+        InterlockedExchange(&g_inject_service_retry_at, 0);
+        InterlockedExchange(&g_inject_retry_at, 0);
+        InterlockedExchange(&g_inject_retry_pause, 0);
+        g_sm_state = INJ_REARMING;
+        g_sm_ok_streak = 0;
+        g_sm_fail_streak = 0;
+        g_sm_backoff_ms = BACKOFF_BASE_MS;
+        g_sm_dead_at = 0;
+        strcpy_s(g_sm_reason, sizeof(g_sm_reason), "not-found-recovered");
+    } else {
+        inject_park(GetTickCount(), INJECT_RETRY_TRANSIENT_MS);
+    }
+}
+
+static int inject_queue_reopen(void)
+{
+    uint64_t new_sequence;
+    if (!inject_worker_start())
+        return 0;
+
+    inject_async_lock();
+    if (g_inject_async_stop || !g_inject_async_thread ||
+        !g_inject_async_event) {
+        inject_async_unlock();
+        return 0;
+    }
+    if (g_inject_async_reopen_pending) {
+        inject_async_unlock();
+        return 1;
+    }
+    new_sequence = ++g_inject_async_next_sequence;
+    if (!new_sequence)
+        new_sequence = ++g_inject_async_next_sequence;
+    g_inject_async_reopen_job.move.dx = 0;
+    g_inject_async_reopen_job.move.dy = 0;
+    g_inject_async_reopen_job.allow_sendinput_fallback = 0;
+    g_inject_async_reopen_job.is_reselect = 0;
+    g_inject_async_reopen_job.is_reopen = 1;
+    g_inject_async_reopen_job.is_recovery = 0;
+    g_inject_async_reopen_job.sequence = new_sequence;
+    InterlockedExchange(&g_inject_reopen_pending, 1);
+    g_inject_async_reopen_pending = 1;
+    if (!SetEvent(g_inject_async_event)) {
+        g_inject_async_reopen_pending = 0;
+        InterlockedExchange(&g_inject_reopen_pending, 0);
+        inject_async_unlock();
+        return 0;
+    }
+    inject_async_unlock();
+    return 1;
+}
+
+int rr_drv_poll_inject_result(uint64_t* completion_cursor,
+                              RR_INJECT_RESULT* out)
+{
+    uint64_t latest, oldest, wanted;
+    int found = 0;
+    if (!completion_cursor || !out)
+        return 0;
+    inject_async_lock();
+    latest = g_inject_async_next_completion;
+    if (latest <= *completion_cursor) {
+        inject_async_unlock();
+        return 0;
+    }
+    oldest = latest > INJECT_RESULT_CAP
+        ? latest - INJECT_RESULT_CAP + 1 : 1;
+    wanted = *completion_cursor + 1;
+    if (wanted < oldest)
+        wanted = oldest;
+    for (; wanted <= latest; ++wanted) {
+        RR_INJECT_RESULT* slot =
+            &g_inject_async_results[(wanted - 1) % INJECT_RESULT_CAP];
+        if (slot->completion_id == wanted) {
+            *out = *slot;
+            *completion_cursor = wanted;
+            found = 1;
+            break;
+        }
+    }
+    inject_async_unlock();
+    return found;
+}
+
+int rr_drv_drain_results(uint64_t* completion_cursor,
+                         RR_INJECT_RESULT* out, int capacity)
+{
+    int count = 0;
+    if (!completion_cursor || !out || capacity <= 0)
+        return 0;
+    while (count < capacity &&
+           rr_drv_poll_inject_result(completion_cursor, &out[count]))
+        ++count;
+    return count;
+}
+
+/* Read the live ring capacity. Caller must hold inject_call_lock. */
+static int inject_query_queue_capacity(ULONG* free_cap, ULONG* total_cap) {
     RTCIO_QUEUE_CAPACITY capacity;
     IO_STATUS_BLOCK ios;
     NTSTATUS st;
-    if (!rr_drv_ready()) { g_inject_capable = 0; return 0; }
+    if (!rr_drv_ready()) return 0;
     memset(&capacity, 0, sizeof(capacity));
     memset(&ios, 0, sizeof(ios));
     st = g_pdioc(g_dev, NULL, NULL, NULL, &ios, IOCTL_RTCIO_QUEUE_CAP,
                  NULL, 0, &capacity, (ULONG)sizeof(capacity));
     g_calls++;
-    if (st < 0) g_last_error = (long)st;
-    else if (ios.Status < 0) g_last_error = (long)ios.Status;
-    else {
-        g_inject_capable = capacity.total_capacity > 0;
-        return g_inject_capable;
+    if (st < 0) { g_last_error = (long)st; return 0; }
+    if (ios.Status < 0) { g_last_error = (long)ios.Status; return 0; }
+    if (capacity.total_capacity == 0 ||
+        capacity.free_capacity > capacity.total_capacity) {
+        g_last_error = NTSTATUS_DATA_ERROR;
+        return 0;
     }
-    g_inject_capable = 0;
+    if (free_cap) *free_cap = capacity.free_capacity;
+    if (total_cap) *total_cap = capacity.total_capacity;
+    return 1;
+}
+
+static int rr_drv_inject_probe_impl(void) {
+    ULONG free_cap = 0, total_cap = 0;
+    if (!rr_drv_ready()) {
+        InterlockedExchange(&g_inject_capable, 0);
+        return 0;
+    }
+    if (inject_query_queue_capacity(&free_cap, &total_cap)) {
+        InterlockedExchange(&g_inject_capable, 1);
+        g_inj_total_cap = total_cap;
+        sm_note_pending((LONG)(total_cap - free_cap));
+        return 1;
+    }
+    InterlockedExchange(&g_inject_capable, 0);
     return 0;
+}
+
+int rr_drv_inject_probe(void) {
+    int available;
+    inject_call_lock();
+    available = rr_drv_inject_probe_impl();
+    inject_call_unlock();
+    return available;
+}
+
+static int rr_drv_invalidate_queue_impl(void)
+{
+    RTCIO_QUEUE_CAPACITY capacity;
+    IO_STATUS_BLOCK ios;
+    NTSTATUS st;
+    LONG status;
+
+    if (!rr_drv_ready()) {
+        InterlockedExchange(&g_inject_recovery_rc, -1);
+        return 0;
+    }
+
+    memset(&ios, 0, sizeof(ios));
+    st = g_pdioc(g_dev, NULL, NULL, NULL, &ios, IOCTL_RTCIO_INVALIDATE,
+                 NULL, 0, NULL, 0);
+    ++g_calls;
+    status = st < 0 ? (LONG)st : (LONG)ios.Status;
+    if (status < 0) {
+        g_last_error = status;
+        InterlockedExchange(&g_inject_recovery_rc, status);
+        aimlogf("inject-recovery INVALIDATE failed ntstatus=0x%08X",
+                (unsigned)status);
+        return 0;
+    }
+
+    /* INVALIDATE only clears the queue state; it does not refresh the cached
+     * MouClass device references. STATUS_NOT_FOUND means those references may
+     * be stale, so force the driver's full probe/reselect before validating
+     * queue capacity. */
+    if (!rr_drv_reselect_impl()) {
+        status = (LONG)g_inject_reselect_rc;
+        g_last_error = status;
+        InterlockedExchange(&g_inject_recovery_rc, status);
+        aimlogf("inject-recovery RESELECT failed ntstatus=0x%08X",
+                (unsigned)status);
+        return 0;
+    }
+
+    /* Validate the direct queue used by this overlay after device references
+     * have been re-resolved. */
+    memset(&capacity, 0, sizeof(capacity));
+    memset(&ios, 0, sizeof(ios));
+    st = g_pdioc(g_dev, NULL, NULL, NULL, &ios, IOCTL_RTCIO_QUEUE_CAP,
+                 NULL, 0, &capacity, (ULONG)sizeof(capacity));
+    ++g_calls;
+    status = st < 0 ? (LONG)st : (LONG)ios.Status;
+    if (status >= 0 &&
+        (ios.Information < sizeof(capacity) ||
+         capacity.total_capacity == 0 ||
+         capacity.free_capacity > capacity.total_capacity))
+        status = NTSTATUS_DATA_ERROR;
+
+    if (status < 0) {
+        g_last_error = status;
+        InterlockedExchange(&g_inject_recovery_rc, status);
+        aimlogf("inject-recovery QUEUE_CAP failed ntstatus=0x%08X bytes=%llu "
+                "free=%u total=%u",
+                (unsigned)status, (unsigned long long)ios.Information,
+                capacity.free_capacity, capacity.total_capacity);
+        return 0;
+    }
+
+    g_inj_total_cap = capacity.total_capacity;
+    sm_note_pending((LONG)(capacity.total_capacity - capacity.free_capacity));
+    sm_clear_build_mismatch_streak();
+    InterlockedExchange(&g_inject_recovery_rc, 0);
+    aimlogf("inject-recovery INVALIDATE+QUEUE_CAP ok free=%u total=%u",
+            capacity.free_capacity, capacity.total_capacity);
+    return 1;
 }
 
 int rr_drv_inject_path(void) {
@@ -603,17 +1832,99 @@ int rr_drv_inject_available(void) {
     return g_inject_capable;
 }
 
-int rr_drv_reselect(void) {
+static int rr_drv_reselect_impl(void) {
     IO_STATUS_BLOCK ios;
     NTSTATUS st;
-    if (!rr_drv_ready()) return 0;
+    if (g_sm_state == INJ_BUILD_MISMATCH) {
+        g_inject_reselect_rc = NTSTATUS_REVISION_MISMATCH;
+        return 0;
+    }
+    if (!rr_drv_ready()) { g_inject_reselect_rc = -1; return 0; }
     memset(&ios, 0, sizeof(ios));
     st = g_pdioc(g_dev, NULL, NULL, NULL, &ios, IOCTL_RTCIO_RESELECT,
                  NULL, 0, NULL, 0);
     g_calls++;
-    if (st < 0) { g_last_error = (long)st; return 0; }
-    if (ios.Status < 0) { g_last_error = (long)ios.Status; return 0; }
+    if (st < 0) { g_last_error = (long)st; g_inject_reselect_rc = (int)st; return 0; }
+    if (ios.Status < 0) { g_last_error = (long)ios.Status; g_inject_reselect_rc = (int)ios.Status; return 0; }
+    g_inject_reselect_rc = 0;
     return 1;
+}
+
+int rr_drv_reselect(void) {
+    int selected;
+    inject_call_lock();
+    selected = rr_drv_reselect_impl();
+    inject_call_unlock();
+    return selected;
+}
+
+void rr_drv_reset_inject_path(void) {
+    inject_call_lock();
+    InterlockedExchange(&g_inject_path, 0);
+    InterlockedExchange(&g_inject_retry_at, 0);
+    InterlockedExchange(&g_inject_retry_pause, 0);
+    InterlockedExchange(&g_inject_wait_recovery, 0);
+    InterlockedExchange(&g_inject_service_retry_at, 0);
+    inject_call_unlock();
+}
+
+void rr_drv_inject_stat(RR_INJECT_STAT* out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    out->path        = g_inject_path;
+    out->capable     = g_inject_capable;
+    out->service_rc  = g_inject_service_rc;
+    out->buffered_rc = g_inject_buffered_rc;
+    out->reselect_rc = g_inject_reselect_rc;
+    out->attempts    = g_inject_attempts;
+    out->delivered   = g_inject_moves;
+    out->refused      = g_inject_refused;
+    out->refused_busy = g_inject_refused_busy;
+    out->switches     = g_inject_switches;
+    out->inj_state   = (int)g_sm_state;
+    out->fail_streak = g_sm_fail_streak;
+    out->backoff_ms  = (int)g_sm_backoff_ms;
+    out->coalesced   = g_inj_coalesced;
+}
+
+const char* rr_drv_inject_state_name(void) {
+    switch (g_sm_state) {
+        case INJ_VERIFIED:  return "VERIFIED";
+        case INJ_DEGRADED:  return "DEGRADED";
+        case INJ_DEAD:      return "DEAD";
+        case INJ_REARMING:  return "REARMING";
+        case INJ_NO_DRIVER: return "NO_DRIVER";
+        case INJ_BUILD_MISMATCH: return "BUILD_MISMATCH";
+        default:            return "UNPROBED";
+    }
+}
+
+/* On unfocus: freeze fail streak and pause the state machine. Refocus requests
+ * rearming atomically; the worker performs any required device reopen/reselect
+ * so this call never waits behind a synchronous IOCTL. */
+void rr_drv_set_inject_focused(int focused) {
+    const LONG value = focused ? 1 : 0;
+    const LONG was_focused = InterlockedExchange(&g_sm_focused, value);
+    InterlockedExchange(&g_inject_async_focused, value);
+    if (!value && was_focused) {
+        InterlockedExchange(&g_inj_dev.paused, 1);
+        InterlockedExchange(&g_sm_fail_streak, 0);
+        InterlockedExchange(&g_inject_refocus_pending, 0);
+        InterlockedExchange(&g_inject_reopen_pending, 0);
+    } else if (value && !was_focused) {
+        InterlockedExchange(&g_inj_dev.paused, 0);
+        sm_note_pending(0);
+        if (g_sm_state == INJ_BUILD_MISMATCH)
+            return;
+        if (g_sm_state == INJ_NO_DRIVER) {
+            InterlockedExchange(&g_inject_reopen_pending, 1);
+            InterlockedExchange(&g_inject_path, 0);
+            InterlockedExchange(&g_inject_retry_at, 0);
+            InterlockedExchange(&g_inject_retry_pause, 0);
+            InterlockedExchange(&g_inject_wait_recovery, 0);
+        }
+        InterlockedExchange(&g_inject_refocus_pending, 1);
+    }
 }
 
 uint64_t rr_u64(uint64_t a) { uint64_t v = 0; g_ok = 0; rr_read(a, &v, 8); return v; }

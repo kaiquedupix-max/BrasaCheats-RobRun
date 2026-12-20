@@ -2,7 +2,7 @@
 #include "robrun_sdk_offsets.h"
 #include <stdio.h>
 #define REQUIRE(name, expected) _Static_assert((name) == (expected), #name)
-REQUIRE(RR_OFF_GAME_MODEL, 0xD8);
+REQUIRE(RR_OFF_GAME_MODEL, 0xE0);
 REQUIRE(RR_OFF_GAME_BATTLE, 0x10);
 REQUIRE(RR_OFF_CHAR_STATE, 0x1E8);
 REQUIRE(RR_OFF_CHAR_STANCE, 0x1F8);
@@ -11,7 +11,10 @@ REQUIRE(RR_OFF_CHAR_INVEH, 0x1D0);
 REQUIRE(RR_OFF_BATTLE_VOICE_ROOM, 0x630);
 REQUIRE(RR_OFF_BATTLE_PLAYER_SLOTS, 0x4D0);
 REQUIRE(RR_OFF_BATTLE_ROTATION, 0x40);
-/* 2026-12-13 dump: nickname is a raw string on the slot model; slot data holds
+REQUIRE(RR_BUILD_CINEMACHINE_BRAIN_STATE, 0x90);
+REQUIRE(RR_BUILD_CAMERA_STATE_LENS_FOV, 0x00);
+REQUIRE(RR_BUILD_CAMERA_STATE_RAW_POSITION, 0x70);
+/* 2026-12-18 dump: nickname is a raw string on the slot model; slot data holds
  * public ID 0x28, clan tag 0x30, and EOS product user ID 0x38. */
 REQUIRE(RR_OFF_SLOT_NICKNAME, 0x20);
 REQUIRE(RR_OFF_SLOT_CLAN_TAG, 0x30);
@@ -29,6 +32,6 @@ REQUIRE(RR_SF_WEAPONDESCRIPTIONS, 0);
 REQUIRE(RR_UNITY_GOM_RVA, 0x2277BB8);
 REQUIRE(RR_BUILD_BU_AIM_UPDATER, 0x1C0);
 int main(void) {
-    puts("OFFSET CONFIG TEST OK (24 compile-time checks; stale type-info RVAs disabled)");
+    puts("OFFSET CONFIG TEST OK (27 compile-time checks; static-field RVAs disabled)");
     return 0;
 }

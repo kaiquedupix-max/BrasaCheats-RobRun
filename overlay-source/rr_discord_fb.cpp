@@ -49,7 +49,7 @@ static void discord_log(const char* format, ...)
 void rr_discord_fb_disconnect(void)
 {
     if (g_header || g_mapping)
-        discord_log("[DISCORD:FB] disconnected pid=%lu frames=%llu",
+        discord_log("[DISCORD:FB] desconectado pid=%lu quadros=%llu",
             (unsigned long)g_pid, (unsigned long long)g_frames);
     if (g_header) UnmapViewOfFile(g_header);
     if (g_mapping) CloseHandle(g_mapping);
@@ -76,7 +76,7 @@ static int discord_fb_connect(uint32_t pid, DWORD now)
     if (!mapping) {
         const DWORD error = GetLastError();
         if (g_last_error_pid != pid || g_last_error != error) {
-            discord_log("[DISCORD:FB] waiting pid=%lu error=%lu",
+            discord_log("[DISCORD:FB] aguardando pid=%lu erro=%lu",
                 (unsigned long)pid, (unsigned long)error);
             g_last_error_pid = pid;
             g_last_error = error;
@@ -91,7 +91,7 @@ static int discord_fb_connect(uint32_t pid, DWORD now)
         const DWORD error = GetLastError();
         CloseHandle(mapping);
         if (g_last_error_pid != pid || g_last_error != error) {
-            discord_log("[DISCORD:FB] map failed pid=%lu error=%lu",
+            discord_log("[DISCORD:FB] falha ao mapear pid=%lu erro=%lu",
                 (unsigned long)pid, (unsigned long)error);
             g_last_error_pid = pid;
             g_last_error = error;
@@ -107,7 +107,7 @@ static int discord_fb_connect(uint32_t pid, DWORD now)
         mbi.RegionSize < offsetof(DiscordFramebufferHeader, Buffer)) {
         UnmapViewOfFile(header);
         CloseHandle(mapping);
-        discord_log("[DISCORD:FB] invalid shared header pid=%lu",
+        discord_log("[DISCORD:FB] cabecalho compartilhado invalido pid=%lu",
             (unsigned long)pid);
         g_retry_at = now + 3000;
         return 0;
@@ -121,7 +121,7 @@ static int discord_fb_connect(uint32_t pid, DWORD now)
     g_frames = 0;
     g_last_report = now;
     g_retry_at = now + 3000;
-    discord_log("[DISCORD:FB] connected pid=%lu magic=0x%08lX size=%ux%u",
+    discord_log("[DISCORD:FB] conectado pid=%lu magic=0x%08lX tamanho=%ux%u",
         (unsigned long)pid, (unsigned long)header->Magic,
         header->Width, header->Height);
     return 1;
@@ -178,7 +178,7 @@ int rr_discord_fb_publish(uint32_t pid, const void* source,
     const uint64_t bytes = (uint64_t)target_width * target_height * 4u;
     const uint64_t required = offsetof(DiscordFramebufferHeader, Buffer) + bytes;
     if (required > SIZE_MAX || !shared_buffer_capacity((size_t)required)) {
-        discord_log("[DISCORD:FB] buffer capacity invalid pid=%lu size=%ux%u",
+        discord_log("[DISCORD:FB] capacidade do buffer invalida pid=%lu tamanho=%ux%u",
             (unsigned long)g_pid, target_width, target_height);
         rr_discord_fb_disconnect();
         g_retry_at = now + 3000;
@@ -206,7 +206,7 @@ int rr_discord_fb_publish(uint32_t pid, const void* source,
     InterlockedIncrement(&g_header->FrameCount);
     ++g_frames;
     if (now - g_last_report >= 10000) {
-        discord_log("[DISCORD:FB] published pid=%lu frames=%llu size=%ux%u",
+        discord_log("[DISCORD:FB] publicado pid=%lu quadros=%llu tamanho=%ux%u",
             (unsigned long)g_pid, (unsigned long long)g_frames,
             target_width, target_height);
         g_last_report = now;

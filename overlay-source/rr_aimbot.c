@@ -1,0 +1,1558 @@
+/* rr_aimbot.c - Target-region selection, bounded mouse steering and
+ * driver-queued MouClass actuation for ROB RUN.
+ *
+ * The aimbot is driven from the render thread against published snapshots. It
+ * never writes target memory and its only output is the driver's buffered
+ * mouse queue (rr_drv_queue_move, with the fallback flag always zero).
+ */
+#include <windows.h>
+#include <mmsystem.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <limits.h>
+
+#include "rr_aimbot.h"
+#include "menu_bridge.h"
+#include "rr_mem.h"
+#include "rr_aimlog.h"
+#include "protect_ovl.h"
+#include "rr_cham_anchors.h"
+#include "rr_body_joints.h"
+#include "rr_los.h"
+
+#pragma comment(lib, "winmm.lib")
+
+#ifndef INJECT_MAX_AXIS
+#define INJECT_MAX_AXIS 127
+#endif
+
+static RR_AIM_HKLOG g_aim_hklog;
+#define AIM_HKLOG(...) do { if (g_aim_hklog) g_aim_hklog(__VA_ARGS__); } while (0)
+
+/* Shared line-of-sight predicate: only a proven CLEAR ray is visible. Stale
+ * or missing captures return UNKNOWN and therefore fail closed. */
+static int aim_clear_path(RR_V3 start, RR_V3 end) {
+    return rr_los_check(start, end) == RR_LOS_CLEAR;
+}
+
+/* Set from WM_INPUT when physical relative mouse motion is observed. */
+static volatile LONG g_aa_phys_pending = 0;
+void rr_aimbot_note_physical_input(void) {
+    InterlockedExchange(&g_aa_phys_pending, 1);
+}
+
+/* --- Joint / rig helpers (ported from the archived aim module) ----------- */
+
+enum {
+    RR_AIM_JOINT_HIPS,
+    RR_AIM_JOINT_LEFT_SHOULDER,
+    RR_AIM_JOINT_CHEST,
+    RR_AIM_JOINT_NECK,
+    RR_AIM_JOINT_HEAD,
+    RR_AIM_JOINT_SPINE,
+    RR_AIM_JOINT_LEFT_ELBOW,
+    RR_AIM_JOINT_LEFT_HAND,
+    RR_AIM_JOINT_RIGHT_ELBOW,
+    RR_AIM_JOINT_RIGHT_HAND,
+    RR_AIM_JOINT_RIGHT_SHOULDER,
+    RR_AIM_JOINT_LEFT_HIP,
+    RR_AIM_JOINT_LEFT_KNEE,
+    RR_AIM_JOINT_LEFT_ANKLE,
+    RR_AIM_JOINT_LEFT_FOOT,
+    RR_AIM_JOINT_RIGHT_HIP,
+    RR_AIM_JOINT_RIGHT_KNEE,
+    RR_AIM_JOINT_RIGHT_ANKLE,
+    RR_AIM_JOINT_RIGHT_FOOT,
+    RR_AIM_JOINT_COUNT
+};
+#define RR_AIM_JOINT_ALL_MASK ((1u << RR_AIM_JOINT_COUNT) - 1u)
+
+enum {
+    RR_AIM_HEAD, RR_AIM_NECK, RR_AIM_CHEST, RR_AIM_PELVIS,
+    RR_AIM_CLOSEST, RR_AIM_ARMS, RR_AIM_LEGS, RR_AIM_FACE,
+    RR_AIM_HANDS, RR_AIM_FEET, RR_AIM_GROUP_COUNT
+};
+
+typedef struct {
+    int rig_bone;
+    int fallback_group;
+} AIM_JOINT_INFO;
+
+static const AIM_JOINT_INFO g_aim_joint_info[RR_AIM_JOINT_COUNT] = {
+    { RR_RIG_M_SPINE_1_JNT, RR_AIM_PELVIS },
+    { RR_RIG_L_ARM_0_JNT,   -1 },
+    { RR_RIG_M_SPINE_3_JNT, RR_AIM_CHEST },
+    { RR_RIG_M_NECK_JNT,    RR_AIM_NECK },
+    { RR_RIG_M_HEAD_1_JNT,  RR_AIM_HEAD },
+    { RR_RIG_M_SPINE_2_JNT, RR_AIM_CHEST },
+    { RR_RIG_L_ARM_1_JNT,   -1 },
+    { RR_RIG_L_ARM_3_JNT,   -1 },
+    { RR_RIG_R_ARM_1_JNT,   -1 },
+    { RR_RIG_R_ARM_3_JNT,   -1 },
+    { RR_RIG_R_ARM_0_JNT,   -1 },
+    { RR_RIG_L_LEG_1_JNT,   -1 },
+    { RR_RIG_L_LEG_2_JNT,   -1 },
+    { RR_RIG_L_LEG_3_JNT,   -1 },
+    { RR_RIG_L_FOOT_1_JNT,  -1 },
+    { RR_RIG_R_LEG_1_JNT,   -1 },
+    { RR_RIG_R_LEG_2_JNT,   -1 },
+    { RR_RIG_R_LEG_3_JNT,   -1 },
+    { RR_RIG_R_FOOT_1_JNT,  -1 }
+};
+
+/* Picker layout and labels, same body map the archived menu used. */
+static const RR_AIMBOT_JOINT_UI g_aim_joint_ui[RR_AIMBOT_JOINT_COUNT] = {
+    { .5000f, .5150f, .105f, "Quadris" },
+    { .3650f, .2250f, .100f, "Ombro esquerdo" },
+    { .5000f, .2900f, .105f, "Peito" },
+    { .5000f, .1900f, .055f, "Pescoço" },
+    { .5000f, .0950f, .090f, "Cabeça" },
+    { .5000f, .4050f, .090f, "Coluna" },
+    { .2900f, .3800f, .095f, "Cotovelo esquerdo" },
+    { .2500f, .5300f, .105f, "Mão esquerda" },
+    { .7100f, .3800f, .095f, "Cotovelo direito" },
+    { .7500f, .5300f, .105f, "Mão direita" },
+    { .6350f, .2250f, .100f, "Ombro direito" },
+    { .4050f, .5150f, .100f, "Quadril esquerdo" },
+    { .3800f, .6900f, .095f, "Joelho esquerdo" },
+    { .3600f, .9100f, .085f, "Tornozelo esquerdo" },
+    { .3100f, .9650f, .105f, "Pé esquerdo" },
+    { .5950f, .5150f, .100f, "Quadril direito" },
+    { .6100f, .6900f, .095f, "Joelho direito" },
+    { .6300f, .9100f, .085f, "Tornozelo direito" },
+    { .6700f, .9600f, .105f, "Pé direito" }
+};
+
+typedef char rr_aimbot_joint_count_check[
+    (RR_AIM_JOINT_COUNT == RR_AIMBOT_JOINT_COUNT) ? 1 : -1];
+
+const RR_AIMBOT_JOINT_UI* rr_aimbot_joint_ui(int joint) {
+    if (joint < 0 || joint >= RR_AIMBOT_JOINT_COUNT) return NULL;
+    return &g_aim_joint_ui[joint];
+}
+
+uint32_t rr_aimbot_region_mask(int region) {
+    switch (region) {
+    case 0: return 1u << RR_AIM_JOINT_HEAD;
+    case 1: return 1u << RR_AIM_JOINT_NECK;
+    case 2:
+        return (1u << RR_AIM_JOINT_CHEST) | (1u << RR_AIM_JOINT_SPINE);
+    case 3: return 1u << RR_AIM_JOINT_HIPS;
+    default: return 1u << RR_AIM_JOINT_HEAD;
+    }
+}
+
+static int aim_bone_in_group(int group, int bone) {
+    if (bone < 0 || bone >= RR_CHAM_BONES) return 0;
+    switch (group) {
+    case RR_AIM_HEAD: return bone >= RR_RIG_M_HEAD_1_JNT && bone <= RR_RIG_M_TONGUE_3_JNT;
+    case RR_AIM_NECK:
+        return bone == RR_RIG_M_NECK_JNT || bone == RR_RIG_L_ARM_0_JNT ||
+               bone == RR_RIG_R_ARM_0_JNT;
+    case RR_AIM_CHEST:
+        return bone == RR_RIG_M_SPINE_2_JNT || bone == RR_RIG_M_SPINE_3_JNT;
+    case RR_AIM_PELVIS:
+        return bone == RR_RIG_M_SPINE_1_JNT || bone == RR_RIG_L_LEG_1_JNT ||
+               bone == RR_RIG_R_LEG_1_JNT;
+    case RR_AIM_ARMS:
+        return (bone >= RR_RIG_L_ARM_0_JNT && bone <= RR_RIG_L_ARM_3_JNT) ||
+               (bone >= RR_RIG_R_ARM_0_JNT && bone <= RR_RIG_R_ARM_3_JNT) ||
+               bone == RR_RIG_L_ARMTWIST_JNT || bone == RR_RIG_R_ARMTWIST_JNT;
+    case RR_AIM_LEGS:
+        return (bone >= RR_RIG_L_LEG_1_JNT && bone <= RR_RIG_L_LEG_3_JNT) ||
+               (bone >= RR_RIG_R_LEG_1_JNT && bone <= RR_RIG_R_LEG_3_JNT);
+    case RR_AIM_FACE:
+        return bone >= RR_RIG_L_EYELIDUP_JNT && bone <= RR_RIG_M_TONGUE_3_JNT;
+    case RR_AIM_HANDS:
+        return (bone >= RR_RIG_L_ARM_3_JNT && bone <= RR_RIG_L_THUMB_3_JNT) ||
+               (bone >= RR_RIG_R_ARM_3_JNT && bone <= RR_RIG_R_THUMB_3_JNT);
+    case RR_AIM_FEET:
+        return (bone >= RR_RIG_L_LEG_3_JNT && bone <= RR_RIG_L_FOOT_2_JNT) ||
+               (bone >= RR_RIG_R_LEG_3_JNT && bone <= RR_RIG_R_FOOT_2_JNT);
+    case RR_AIM_CLOSEST: return rr_rig_is_body_joint(bone);
+    default: return 0;
+    }
+}
+
+static int aim_full_rig_point(const RR_PLAYER* p, int group, const RR_CAMERA* cam,
+                              int width, int height, RR_V3* out,
+                              int (*clear)(RR_V3, RR_V3)) {
+    if (!cam || !cam->valid || width < 1 || height < 1 ||
+        p->nbones != RR_CHAM_BONES)
+        return 0;
+    int found = 0;
+    float best = 1e30f;
+    for (int bone = 0; bone < RR_CHAM_BONES; ++bone) {
+        if (!aim_bone_in_group(group, bone)) continue;
+        RR_V3 point = { p->bone[bone][0], p->bone[bone][1], p->bone[bone][2] };
+        float dx = point.x - p->pos.x;
+        float dy = point.y - p->pos.y;
+        float dz = point.z - p->pos.z;
+        float x, y;
+        if (!isfinite(dx) || !isfinite(dy) || !isfinite(dz) ||
+            dx * dx + dy * dy + dz * dz > 36.0f ||
+            !game_w2s(cam, &point, width, height, &x, &y) ||
+            !isfinite(x) || !isfinite(y))
+            continue;
+        float sx = x - width * 0.5f, sy = y - height * 0.5f;
+        float score = sx * sx + sy * sy;
+        if (score >= best || !isfinite(score) ||
+            (clear && !clear(cam->pos, point)))
+            continue;
+        *out = point;
+        best = score;
+        found = 1;
+    }
+    return found;
+}
+
+static int aim_mesh_anchor(const RR_PLAYER* p, int index, RR_V3* out) {
+    if (!p->cham_valid || index < 0 || index >= 12) return 0;
+    const RR_CHAM_ANCHOR* a = &rr_cham_anchors[index];
+    const float* m = p->cham_skin[a->bone];
+    out->x = m[0] * a->p[0] + m[1] * a->p[1] + m[2] * a->p[2] + m[3];
+    out->y = m[4] * a->p[0] + m[5] * a->p[1] + m[6] * a->p[2] + m[7];
+    out->z = m[8] * a->p[0] + m[9] * a->p[1] + m[10] * a->p[2] + m[11];
+    float dx = out->x - p->pos.x;
+    float dy = out->y - p->pos.y;
+    float dz = out->z - p->pos.z;
+    return isfinite(dx) && isfinite(dy) && isfinite(dz) &&
+           dx * dx + dy * dy + dz * dz < 36.0f;
+}
+
+static RR_V3 aim_group_point(const RR_PLAYER* p, int group) {
+    RR_V3 joint;
+    if (aim_mesh_anchor(p, group, &joint)) return joint;
+    int idx = p->bone_group[group];
+    if (p->nbones > 0 && p->nbones <= RR_MAX_BONES &&
+        idx >= 0 && idx < p->nbones) {
+        RR_V3 v = { p->bone[idx][0], p->bone[idx][1], p->bone[idx][2] };
+        return v;
+    }
+    static const float standing[4] = { 1.65f, 1.48f, 1.20f, 0.88f };
+    static const float crouched[4] = { 1.00f, 0.90f, 0.72f, 0.48f };
+    RR_V3 v = p->pos;
+    v.y += p->crouch == 1 ? crouched[group] : standing[group];
+    return v;
+}
+
+static int aim_limb_point(const RR_PLAYER* p, int group, const RR_CAMERA* cam,
+                          int width, int height, RR_V3* out,
+                          int (*clear)(RR_V3, RR_V3)) {
+    int start = group == 5 ? 4 : 8, found = 0;
+    float best = 0;
+    for (int side = 0; side < 2; ++side) {
+        RR_V3 a, b;
+        float x, y;
+        if (!aim_mesh_anchor(p, start + side * 2, &a) ||
+            !aim_mesh_anchor(p, start + side * 2 + 1, &b))
+            continue;
+        RR_V3 mid = { (a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f,
+                      (a.z + b.z) * 0.5f };
+        if (!game_w2s(cam, &mid, width, height, &x, &y)) continue;
+        float dx = x - width * 0.5f, dy = y - height * 0.5f;
+        float dist = dx * dx + dy * dy;
+        if ((!found || dist < best) && (!clear || clear(cam->pos, mid))) {
+            *out = mid;
+            best = dist;
+            found = 1;
+        }
+    }
+    return found;
+}
+
+static int aim_visible_point(const RR_PLAYER* p, int group, const RR_CAMERA* cam,
+                             int width, int height, RR_V3* out,
+                             int (*clear)(RR_V3, RR_V3)) {
+    if (!p || !out || (clear && !cam)) return 0;
+    /* Replicated standing-height estimates are wrong for vehicle occupants.
+     * A cached world-space pose can also trail the moving car. */
+    if (p->inveh && (!p->mesh_bones || p->pose_reused)) return 0;
+    if (group < 0 || group >= RR_AIM_GROUP_COUNT) group = RR_AIM_HEAD;
+    if (p->full_rig)
+        return aim_full_rig_point(p, group, cam, width, height, out, clear);
+    if (group >= RR_AIM_FACE) return 0;
+    if (group >= 5)
+        return aim_limb_point(p, group, cam, width, height, out, clear);
+    if (group != 4) {
+        if (p->inveh && !p->cham_valid &&
+            (p->bone_group[group] < 0 || p->bone_group[group] >= p->nbones))
+            return 0;
+        *out = aim_group_point(p, group);
+        return !clear || clear(cam->pos, *out);
+    }
+    int found = 0;
+    float best = 0;
+    for (int i = 0; i < 6; ++i) {
+        RR_V3 point;
+        float x, y;
+        if (i < 4) {
+            if (p->inveh && !p->cham_valid &&
+                (p->bone_group[i] < 0 || p->bone_group[i] >= p->nbones))
+                continue;
+            point = aim_group_point(p, i);
+        } else if (!aim_limb_point(p, i + 1, cam, width, height, &point, clear)) {
+            continue;
+        }
+        if (!game_w2s(cam, &point, width, height, &x, &y)) continue;
+        float dx = x - width * 0.5f, dy = y - height * 0.5f;
+        float d = dx * dx + dy * dy;
+        if ((!found || d < best) &&
+            (i >= 4 || !clear || clear(cam->pos, point))) {
+            *out = point;
+            best = d;
+            found = 1;
+        }
+    }
+    return found;
+}
+
+/* Mesh-anchor approximation of a rig joint for poses without the full palette
+ * (e.g. a reused cham pose where cham_valid is set but full_rig is not).
+ * Anchors cover head, neck, spine, shoulders, elbows, hips and knees; hands,
+ * ankles and feet are extrapolated along the limb direction. */
+static RR_V3 aim_midpoint(RR_V3 a, RR_V3 b) {
+    return (RR_V3){ (a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f,
+                    (a.z + b.z) * 0.5f };
+}
+
+static RR_V3 aim_extend(RR_V3 a, RR_V3 b, float t) {
+    return (RR_V3){ b.x + (b.x - a.x) * t, b.y + (b.y - a.y) * t,
+                    b.z + (b.z - a.z) * t };
+}
+
+static int aim_anchor_joint_point(const RR_PLAYER* p, int joint, RR_V3* out) {
+    RR_V3 a, b, c;
+    int ok = 0;
+    switch (joint) {
+    case RR_AIM_JOINT_HIPS:
+        ok = aim_mesh_anchor(p, 3, &c); break;
+    case RR_AIM_JOINT_LEFT_SHOULDER:
+        ok = aim_mesh_anchor(p, 2, &a) && aim_mesh_anchor(p, 4, &b);
+        c = aim_midpoint(a, b); break;
+    case RR_AIM_JOINT_CHEST:
+        ok = aim_mesh_anchor(p, 2, &c); break;
+    case RR_AIM_JOINT_NECK:
+        ok = aim_mesh_anchor(p, 1, &c); break;
+    case RR_AIM_JOINT_HEAD:
+        ok = aim_mesh_anchor(p, 0, &c); break;
+    case RR_AIM_JOINT_SPINE:
+        ok = aim_mesh_anchor(p, 2, &a) && aim_mesh_anchor(p, 3, &b);
+        c = aim_midpoint(a, b); break;
+    case RR_AIM_JOINT_LEFT_ELBOW:
+        ok = aim_mesh_anchor(p, 4, &c); break;
+    case RR_AIM_JOINT_LEFT_HAND:
+        ok = aim_mesh_anchor(p, 4, &a) && aim_mesh_anchor(p, 5, &b);
+        c = aim_extend(a, b, 0.55f); break;
+    case RR_AIM_JOINT_RIGHT_ELBOW:
+        ok = aim_mesh_anchor(p, 6, &c); break;
+    case RR_AIM_JOINT_RIGHT_HAND:
+        ok = aim_mesh_anchor(p, 6, &a) && aim_mesh_anchor(p, 7, &b);
+        c = aim_extend(a, b, 0.55f); break;
+    case RR_AIM_JOINT_RIGHT_SHOULDER:
+        ok = aim_mesh_anchor(p, 2, &a) && aim_mesh_anchor(p, 6, &b);
+        c = aim_midpoint(a, b); break;
+    case RR_AIM_JOINT_LEFT_HIP:
+        ok = aim_mesh_anchor(p, 8, &c); break;
+    case RR_AIM_JOINT_LEFT_KNEE:
+        ok = aim_mesh_anchor(p, 9, &c); break;
+    case RR_AIM_JOINT_LEFT_ANKLE:
+        ok = aim_mesh_anchor(p, 8, &a) && aim_mesh_anchor(p, 9, &b);
+        c = aim_extend(a, b, 1.0f); break;
+    case RR_AIM_JOINT_LEFT_FOOT:
+        ok = aim_mesh_anchor(p, 8, &a) && aim_mesh_anchor(p, 9, &b);
+        c = aim_extend(a, b, 1.15f); break;
+    case RR_AIM_JOINT_RIGHT_HIP:
+        ok = aim_mesh_anchor(p, 10, &c); break;
+    case RR_AIM_JOINT_RIGHT_KNEE:
+        ok = aim_mesh_anchor(p, 11, &c); break;
+    case RR_AIM_JOINT_RIGHT_ANKLE:
+        ok = aim_mesh_anchor(p, 10, &a) && aim_mesh_anchor(p, 11, &b);
+        c = aim_extend(a, b, 1.0f); break;
+    case RR_AIM_JOINT_RIGHT_FOOT:
+        ok = aim_mesh_anchor(p, 10, &a) && aim_mesh_anchor(p, 11, &b);
+        c = aim_extend(a, b, 1.15f); break;
+    default:
+        return 0;
+    }
+    if (!ok) return 0;
+    const float dx = c.x - p->pos.x, dy = c.y - p->pos.y, dz = c.z - p->pos.z;
+    if (!isfinite(c.x) || !isfinite(c.y) || !isfinite(c.z) ||
+        !isfinite(dx) || !isfinite(dy) || !isfinite(dz) ||
+        dx * dx + dy * dy + dz * dz > 36.0f)
+        return 0;
+    *out = c;
+    return 1;
+}
+
+/* Nearest measured body region for a limb joint when neither the palette
+ * joint nor the mesh anchors exist (partial rig with only head/neck/chest/
+ * pelvis). Keeps limb-only hitbox selections usable instead of dropping every
+ * partial-rig target. */
+static int aim_joint_region_fallback(int joint) {
+    switch (joint) {
+    case RR_AIM_JOINT_LEFT_SHOULDER:
+    case RR_AIM_JOINT_LEFT_ELBOW:
+    case RR_AIM_JOINT_LEFT_HAND:
+    case RR_AIM_JOINT_RIGHT_SHOULDER:
+    case RR_AIM_JOINT_RIGHT_ELBOW:
+    case RR_AIM_JOINT_RIGHT_HAND:
+        return RR_AIM_CHEST;
+    default:
+        return RR_AIM_PELVIS;
+    }
+}
+
+static int aim_joint_point(const RR_PLAYER* p, int joint, const RR_CAMERA* cam,
+                           int width, int height, RR_V3* out) {
+    if (joint < 0 || joint >= RR_AIM_JOINT_COUNT || !p || !out ||
+        !cam || !cam->valid || width < 1 || height < 1 ||
+        (p->inveh && p->pose_reused))
+        return 0;
+    const AIM_JOINT_INFO* info = &g_aim_joint_info[joint];
+    if (p->full_rig && p->nbones == RR_CHAM_BONES) {
+        const int bone = info->rig_bone;
+        const RR_V3 point = {
+            p->bone[bone][0], p->bone[bone][1], p->bone[bone][2]
+        };
+        const float dx = point.x - p->pos.x;
+        const float dy = point.y - p->pos.y;
+        const float dz = point.z - p->pos.z;
+        if (isfinite(point.x) && isfinite(point.y) && isfinite(point.z) &&
+            isfinite(dx) && isfinite(dy) && isfinite(dz) &&
+            dx * dx + dy * dy + dz * dz <= 36.0f) {
+            *out = point;
+            return 1;
+        }
+        /* A missing palette joint must not erase the selected hitbox; fall
+         * through to the region/anchor approximation below. */
+    }
+    if (info->fallback_group >= 0 &&
+        aim_visible_point(p, info->fallback_group, cam, width, height,
+                          out, NULL))
+        return 1;
+    if (aim_anchor_joint_point(p, joint, out))
+        return 1;
+    const int region = info->fallback_group >= 0
+        ? info->fallback_group : aim_joint_region_fallback(joint);
+    if (aim_visible_point(p, region, cam, width, height, out, NULL))
+        return 1;
+    if (region != RR_AIM_CHEST)
+        return aim_visible_point(p, RR_AIM_CHEST, cam, width, height, out, NULL);
+    return 0;
+}
+
+/* --- Target selection ---------------------------------------------------- */
+
+static struct {
+    int players, lock_skip, invalid_skip, dead_skip, party_skip, knocked_skip;
+    int civilian_skip, friend_skip, relation_skip, range_skip, candidates;
+    int joints, no_projection, outside_fov, blocked_los;
+} g_aim_stats;
+
+/* Compute angular distance in degrees from the camera forward vector to a
+ * world point. Returns 180 when camera forward is degenerate (< 0.1 mag). */
+static float aim_angle_from_fwd(const RR_CAMERA* cam, RR_V3 world_pt) {
+    float fx = cam->fwd.x, fy = cam->fwd.y, fz = cam->fwd.z;
+    float fl = sqrtf(fx * fx + fy * fy + fz * fz);
+    if (fl < 0.1f) return 180.0f;
+    float wx = world_pt.x - cam->pos.x;
+    float wy = world_pt.y - cam->pos.y;
+    float wz = world_pt.z - cam->pos.z;
+    float wl = sqrtf(wx * wx + wy * wy + wz * wz);
+    if (wl < 1e-6f) return 0.0f;
+    float dot = (wx * fx + wy * fy + wz * fz) / (wl * fl);
+    if (dot > 1.0f) dot = 1.0f;
+    if (dot < -1.0f) dot = -1.0f;
+    return acosf(dot) * (180.0f / 3.14159265f);
+}
+
+/* Remembered point per target. It stays fixed while the bind is held (same
+ * locked target) and is re-rolled on a new acquisition or after release. */
+static uint64_t g_pick_rand_addr;
+static int g_pick_rand_joint = -1;
+
+static uint32_t aim_region_mask(const BR_Config* config) {
+    /* The mannequin selection is authoritative. Never substitute a region
+     * preset if the mask is empty or corrupt. */
+    uint32_t mask = (uint32_t)config->aa_joints & RR_AIM_JOINT_ALL_MASK;
+    return mask;
+}
+
+static int aim_pick_point_for_player(const RR_PLAYER* p, uint32_t mask,
+                                     const RR_CAMERA* camera, int width, int height,
+                                     float cx, float cy, float limit,
+                                     int can_angle, float ang_limit, int locked,
+                                     const BR_Config* config, int prefer_joint,
+                                     int (*clear)(RR_V3, RR_V3),
+                                     int* out_joint, RR_V3* out_point,
+                                     float* out_sx, float* out_sy) {
+    RR_V3 points[RR_AIM_JOINT_COUNT];
+    float pxs[RR_AIM_JOINT_COUNT], pys[RR_AIM_JOINT_COUNT];
+    int joints[RR_AIM_JOINT_COUNT];
+    int n = 0;
+    for (int joint = 0; joint < RR_AIM_JOINT_COUNT; ++joint) {
+        if (!(mask & (1u << joint))) continue;
+        RR_V3 gp;
+        float gx, gy;
+        if (!aim_joint_point(p, joint, camera, width, height, &gp) ||
+            !game_w2s(camera, &gp, width, height, &gx, &gy) ||
+            !isfinite(gx) || !isfinite(gy)) {
+            ++g_aim_stats.no_projection;
+            continue;
+        }
+        float gdx = gx - cx, gdy = gy - cy, gd2 = gdx * gdx + gdy * gdy;
+        if (!isfinite(gd2)) continue;
+
+        /* Acquisition is limited to the visible pixel circle. An existing
+         * lock gets a bounded leash so normal drift at the circle edge does
+         * not freeze tracking; it still drops out-of-cone targets instead of
+         * dragging the crosshair across the screen. */
+        int pixel_ok = (gd2 <= limit);
+        if (locked && !pixel_ok) pixel_ok = (gd2 <= limit * 4.0f);
+        (void)can_angle;
+        (void)ang_limit;
+        if (!pixel_ok) { ++g_aim_stats.outside_fov; continue; }
+        if (clear && !clear(camera->pos, gp)) {
+            ++g_aim_stats.blocked_los;
+            continue;
+        }
+
+        points[n] = gp;
+        pxs[n] = gx;
+        pys[n] = gy;
+        joints[n] = joint;
+        ++n;
+    }
+    if (!n) return 0;
+    int pick = -1;
+    if (prefer_joint >= 0) {
+        for (int k = 0; k < n; ++k) {
+            if (joints[k] == prefer_joint) { pick = k; break; }
+        }
+    }
+    if (pick < 0 && config->aa_bone_random && n > 1)
+        pick = rand() % n;
+    if (pick < 0 && (config->aa_closest_bone || n > 1)) {
+        float best_d2 = 1e30f;
+        for (int k = 0; k < n; ++k) {
+            float dx = pxs[k] - cx, dy = pys[k] - cy;
+            float d2 = dx * dx + dy * dy;
+            if (d2 < best_d2) { best_d2 = d2; pick = k; }
+        }
+    }
+    if (pick < 0) pick = 0;
+    *out_joint = joints[pick];
+    *out_point = points[pick];
+    *out_sx = pxs[pick];
+    *out_sy = pys[pick];
+    return 1;
+}
+
+RR_AIM_PICK rr_aimbot_pick(const RR_PLAYER* players, int count,
+                           const RR_CAMERA* camera, int width, int height,
+                           const struct BR_Config* config,
+                           uint64_t locked_addr, int32_t locked_id,
+                           int (*clear)(RR_V3, RR_V3)) {
+    RR_AIM_PICK best = {0};
+    memset(&g_aim_stats, 0, sizeof(g_aim_stats));
+    if (!players || count <= 0 || !camera || !config || width < 1 || height < 1)
+        return best;
+    const uint32_t mask = aim_region_mask(config);
+    if (!mask) return best;
+    for (int joint = 0; joint < RR_AIM_JOINT_COUNT; ++joint)
+        if (mask & (1u << joint)) ++g_aim_stats.joints;
+
+    float best_priority = 1e30f, best_d2 = 1e30f;
+    float cx = width * 0.5f, cy = height * 0.5f;
+    if (locked_addr == 0) {
+        g_pick_rand_addr = 0;
+        g_pick_rand_joint = -1;
+    }
+    uint64_t best_rand_addr = 0;
+    int best_rand_joint = -1;
+
+    /* Pixel-radius limit for new-target acquisition. */
+    float radius = (float)(config->aa_fov_px > 0 ? config->aa_fov_px : 80);
+    float limit = radius * radius;
+
+    float fl = sqrtf(camera->fwd.x * camera->fwd.x +
+                     camera->fwd.y * camera->fwd.y +
+                     camera->fwd.z * camera->fwd.z);
+    int can_angle = (fl > 0.1f);
+    const float cone_deg = 32.0f;
+
+    for (int i = 0; i < count; ++i) {
+        const RR_PLAYER* p = &players[i];
+        ++g_aim_stats.players;
+        if (locked_addr && (p->addr != locked_addr || p->id != locked_id)) {
+            ++g_aim_stats.lock_skip;
+            continue;
+        }
+        if (!p->addr || !p->valid || p->is_vehicle || p->is_loot ||
+            p->local || p->hidden_in_object) {
+            ++g_aim_stats.invalid_skip;
+            continue;
+        }
+        if (p->dead || p->health == 0) {
+            ++g_aim_stats.dead_skip;
+            continue;
+        }
+        if (config->aa_ignore_party && p->same_party) {
+            ++g_aim_stats.party_skip;
+            continue;
+        }
+        if (config->aa_ignore_knocked && p->down) {
+            ++g_aim_stats.knocked_skip;
+            continue;
+        }
+        if (config->aa_ignore_civilian &&
+            (!strcmp(p->role, "hubber") || !strcmp(p->role, "civilian") ||
+             !strcmp(p->role, "citizen"))) {
+            ++g_aim_stats.civilian_skip;
+            continue;
+        }
+        if (!config->aa_target_police && !strcmp(p->role, "cop")) {
+            ++g_aim_stats.civilian_skip;
+            continue;
+        }
+        if (br_friend_excluded(config, p->id, p->addr)) {
+            ++g_aim_stats.friend_skip;
+            continue;
+        }
+        if (!rr_relationship_allowed(p->relationships, config->aa_target_clan,
+                                     config->aa_target_police)) {
+            ++g_aim_stats.relation_skip;
+            continue;
+        }
+        if (!isfinite(p->dist) ||
+            (config->aa_dist > 0 && p->dist > (float)config->aa_dist / 100.0f)) {
+            ++g_aim_stats.range_skip;
+            continue;
+        }
+        ++g_aim_stats.candidates;
+
+        RR_V3 point = {0};
+        float sx = cx, sy = cy;
+        int chosen_joint = -1;
+        int prefer_joint = (p->addr == g_pick_rand_addr && g_pick_rand_joint >= 0)
+            ? g_pick_rand_joint : -1;
+        int found_pt = aim_pick_point_for_player(
+            p, mask, camera, width, height, cx, cy, limit,
+            can_angle, cone_deg, locked_addr != 0, config,
+            prefer_joint, clear, &chosen_joint, &point, &sx, &sy);
+        if (!found_pt) continue;
+
+        float dx = sx - cx, dy = sy - cy, d2 = dx * dx + dy * dy;
+        if (!isfinite(d2)) continue;
+        float priority = config->aa_closest_first ? p->dist : d2;
+        if (priority < best_priority ||
+            (priority == best_priority && d2 < best_d2)) {
+            best.player = p;
+            best.point = point;
+            best.dx = dx;
+            best.dy = dy;
+            best_priority = priority;
+            best_d2 = d2;
+            best_rand_addr = p->addr;
+            best_rand_joint = chosen_joint;
+        }
+        if (locked_addr) break;
+    }
+    if (best.player) {
+        g_pick_rand_addr = best_rand_addr;
+        g_pick_rand_joint = best_rand_joint;
+    }
+    return best;
+}
+
+/* --- Servo --------------------------------------------------------------- */
+
+static float aim_response_ms(int smooth) {
+    /* Zero is direct correction; positive values span 4..44 ms. */
+    if (smooth <= 0) return 0.0f;
+    return 4.0f + 0.4f * fminf(100.0f, (float)smooth);
+}
+
+int rr_aimbot_motion_point(RR_V3 point, RR_V3 position, RR_V3 previous,
+                           unsigned sample_ms, unsigned age_ms, int smooth,
+                           float dist_m, unsigned lead_ms, RR_V3* out) {
+    (void)dist_m;
+    if (!out || sample_ms < 4u || sample_ms > 80u || age_ms > 50u) return 0;
+    float vx = (position.x - previous.x) * 1000.0f / (float)sample_ms;
+    float vz = (position.z - previous.z) * 1000.0f / (float)sample_ms;
+    float speed = hypotf(vx, vz);
+    if (!(speed >= 0.35f && speed <= 12.0f)) return 0;
+
+    /* Lead through the smoothing delay and snapshot age, capped so a change
+     * of direction cannot fling the correction away from the target. */
+    const unsigned configured_ms = lead_ms > 200u ? 200u : lead_ms;
+    float seconds = fminf((float)configured_ms * 0.001f,
+                          (aim_response_ms(smooth) + (float)age_ms) * 0.001f);
+    seconds = fminf(seconds, 0.55f / speed);
+    out->x = point.x + vx * seconds;
+    out->y = point.y;
+    out->z = point.z + vz * seconds;
+    return 1;
+}
+
+static int aim_axis(float error, float gain, float limit, float* carry) {
+    const int min_counts = 1;
+    if (error * *carry < 0.0f) *carry = 0.0f;
+    if (fabsf(error) < 0.75f) {
+        /* Accumulate sub-count work instead of forcing a pixel-sized hop. */
+        *carry += error * gain;
+        if (fabsf(*carry) >= (float)min_counts) {
+            int counts = (int)*carry;
+            if (abs(counts) < min_counts)
+                counts = *carry > 0.0f ? min_counts : -min_counts;
+            *carry -= (float)counts;
+            return counts;
+        }
+        return 0;
+    }
+    float step = fmaxf(-limit, fminf(limit, error * gain + *carry));
+    if (fabsf(step) < (float)min_counts) {
+        *carry = step;
+        return 0;
+    }
+    int counts = (int)step;
+    if (abs(counts) < min_counts)
+        counts = error > 0.0f ? min_counts : -min_counts;
+    *carry = step - (float)counts;
+    return counts;
+}
+
+#define PIXEL_ASPECT 1.0f
+
+static float aim_fov_average(RR_AIM_STEER* state, float fov) {
+    const unsigned window = (unsigned)(sizeof(state->fov_samples) /
+                                       sizeof(state->fov_samples[0]));
+    if (state->fov_count < window) {
+        state->fov_samples[state->fov_next] = fov;
+        state->fov_sum += fov;
+        ++state->fov_count;
+    } else {
+        state->fov_sum -= state->fov_samples[state->fov_next];
+        state->fov_samples[state->fov_next] = fov;
+        state->fov_sum += fov;
+    }
+    state->fov_next = (state->fov_next + 1u) % window;
+    return state->fov_count > 0
+        ? state->fov_sum / (float)state->fov_count
+        : fov;
+}
+
+void rr_aimbot_step(RR_AIM_STEER* state, float dx, float dy, float fov,
+                    int width, int height, int smooth, int cal,
+                    unsigned elapsed_ms, int firing, int* mx, int* my) {
+    *mx = *my = 0;
+    if (!state) return;
+    if (!isfinite(dx) || !isfinite(dy)) {
+        *state = (RR_AIM_STEER){0};
+        return;
+    }
+    if (width <= 0) width = 1440;
+    if (!(fov > 10.0f && fov < 170.0f) || height < 16 || width <= 0) {
+        *state = (RR_AIM_STEER){0};
+        return;
+    }
+    if (elapsed_ms == 0) return;
+    if (cal < 1 || cal > 3000) return;
+
+    const float filtered_fov = aim_fov_average(state, fov);
+    const float scale_y = (1080.0f / (float)height) *
+        (tanf(filtered_fov * 3.14159265f / 360.0f) / 0.57735027f);
+    const float scale_x = scale_y * PIXEL_ASPECT;
+    float calib = (float)cal / 500.0f;
+    const float raw_calibrated_x = scale_x * calib;
+    const float raw_calibrated_y = scale_y * calib;
+    const float calibrated_x =
+        isfinite(raw_calibrated_x) && raw_calibrated_x > 0.0f
+            ? raw_calibrated_x : 0.0f;
+    const float calibrated_y =
+        isfinite(raw_calibrated_y) && raw_calibrated_y > 0.0f
+            ? raw_calibrated_y : 0.0f;
+
+    float limit = fmaxf(8.0f, (smooth <= 0 ? 512.0f : 128.0f) * calib);
+    if (limit > 900.0f) limit = 900.0f;
+
+    float dt = (float)(elapsed_ms > 24 ? 24 : elapsed_ms);
+    float response = aim_response_ms(smooth);
+    float gain = response == 0.0f ? 1.0f : 1.0f - expf(-dt / response);
+    float vertical_gain = firing && response > 0.0f
+        ? 1.0f - expf(-dt / (response * 0.8f)) : gain;
+    *mx = aim_axis(dx * calibrated_x, gain, limit, &state->carry_x);
+    *my = aim_axis(dy * calibrated_y, vertical_gain, limit, &state->carry_y);
+}
+
+/* --- Transport ----------------------------------------------------------- */
+
+/* Last measured cpr (counts/degree) from adapt-cal. */
+static float g_aa_cpr = 0.0f;
+static DWORD g_aa_last_cal_write_ms;
+static inline int carry_max(void) {
+    int m = g_aa_cpr > 10.0f ? (int)(g_aa_cpr * 2.0f + 0.5f) : 0;
+    return m > (INJECT_MAX_AXIS * 2) ? m : (INJECT_MAX_AXIS * 2);
+}
+
+static void carry_add(int32_t* cx, int32_t* cy, int rx, int ry) {
+    int cap = carry_max();
+    int32_t nx = *cx + rx, ny = *cy + ry;
+    if (nx > cap) { aimlogf("carry-trunc x %d->%d", nx, cap); nx = cap; }
+    if (nx < -cap) { aimlogf("carry-trunc x %d->%d", nx, -cap); nx = -cap; }
+    if (ny > cap) { aimlogf("carry-trunc y %d->%d", ny, cap); ny = cap; }
+    if (ny < -cap) { aimlogf("carry-trunc y %d->%d", ny, -cap); ny = -cap; }
+    *cx = nx;
+    *cy = ny;
+}
+
+typedef struct {
+    unsigned attempted;
+    unsigned consumed;
+    int path;
+} AIM_MOVE_COUNTS;
+
+/* The aim tick only queues work. The worker completion is the only source of
+ * confirmed driver-consumption telemetry; the synchronous IOCTL never runs
+ * here. */
+static int aimbot_move_mouse(int dx, int dy, AIM_MOVE_COUNTS* counts) {
+    static long total_consumed, total_failed;
+    static DWORD last_fail_log;
+    static int32_t carry_dx = 0, carry_dy = 0;
+    static int carry_age = 0;
+    static uint64_t completion_cursor = 0;
+    unsigned completed_attempts = 0, completed_consumed = 0;
+    int consumed_x = 0;
+    int consumed_path = 0;
+    RR_INJECT_RESULT completions[32];
+    int completion_count;
+
+    if (counts) *counts = (AIM_MOVE_COUNTS){0};
+
+    do {
+        completion_count = rr_drv_drain_results(
+            &completion_cursor, completions, (int)_countof(completions));
+        for (int i = 0; i < completion_count; ++i) {
+            const RR_INJECT_RESULT* completion = &completions[i];
+            if (completion->requested_count == 0) /* asynchronous control job */
+                continue;
+            if (completion->status == (int32_t)(uint32_t)0xC0000120u) /* STATUS_CANCELLED */
+                continue;
+
+            /* A completion drained more than one frame late is stale for
+             * steering and for the 3-frame calibration window. Counting it as
+             * attempted-but-not-consumed falsely resets calibration after a
+             * brief LOS stall or focus change, so stale results are dropped
+             * from both sides of the window. */
+            const int fresh =
+                (DWORD)(GetTickCount() - completion->completed_at_ms) <= 50u;
+            if (completion->requested_count == 1 && completion->consumed == 1) {
+                ++total_consumed;
+                if (fresh) {
+                    completed_attempts += completion->requested_count;
+                    ++completed_consumed;
+                    consumed_x += completion->dx;
+                    consumed_path = completion->path;
+                }
+            } else {
+                ++total_failed;
+                /* A failed asynchronous move is stale by the time its result
+                 * arrives. Drop it instead of replaying old steering after a
+                 * close-range target shift or transport recovery. */
+                carry_dx = 0;
+                carry_dy = 0;
+                carry_age = 3;
+                if (fresh)
+                    completed_attempts += completion->requested_count;
+            }
+        }
+    } while (completion_count == (int)_countof(completions));
+    if (counts) {
+        counts->attempted = completed_attempts;
+        counts->consumed = completed_consumed;
+        counts->path = consumed_path;
+    }
+
+    /* Apply carry from the previous frame (capped at 3 frames). */
+    if (carry_age < 3) { dx += carry_dx; dy += carry_dy; }
+    carry_dx = 0;
+    carry_dy = 0;
+    carry_age = 0;
+
+    if (!dx && !dy) return consumed_x;
+
+    /* Proportional packet: uniform scale preserves the diagonal ratio. One
+     * packet is submitted per tick; residual counts remain in carry. */
+    int adx = dx < 0 ? -dx : dx, ady = dy < 0 ? -dy : dy;
+    int maxd = adx > ady ? adx : ady;
+    int p1x, p1y, r1x, r1y;
+    if (maxd <= INJECT_MAX_AXIS) {
+        p1x = dx; p1y = dy; r1x = 0; r1y = 0;
+    } else {
+        float s = (float)INJECT_MAX_AXIS / (float)maxd;
+        p1x = (int)(dx * s);
+        p1y = (int)(dy * s);
+        r1x = dx - p1x;
+        r1y = dy - p1y;
+    }
+
+    RR_MOVE displaced = {0, 0};
+    uint64_t sequence = 0;
+    if (rr_drv_queue_move(p1x, p1y, 0, &displaced, &sequence)) {
+        if (r1x || r1y) {
+            carry_add(&carry_dx, &carry_dy, r1x, r1y);
+            carry_age = 0;
+        }
+        if (displaced.dx || displaced.dy) {
+            carry_add(&carry_dx, &carry_dy, displaced.dx, displaced.dy);
+            ++carry_age;
+            aimlogf("inject latest-wins displaced dx=%+4d dy=%+4d queued=%llu",
+                    displaced.dx, displaced.dy,
+                    (unsigned long long)sequence);
+        }
+        return consumed_x;
+    }
+
+    ++total_failed;
+    /* Queue rejection means the current target correction will be recomputed
+     * next frame. Do not accumulate/replay rejected movement. */
+    carry_dx = 0;
+    carry_dy = 0;
+    carry_age = 3;
+    if (strcmp(rr_drv_inject_state_name(), "BUILD_MISMATCH") == 0) {
+        aimlogf("inject-fail dx=%+4d dy=%+4d path=%d status=0xC0000059 "
+                "consumed=0 fallback=0 state=BUILD_MISMATCH",
+                dx, dy, rr_drv_inject_path());
+    } else {
+        aimlogf("inject-fail dx=%+4d dy=%+4d path=%d status=queue-rejected "
+                "consumed=0 fallback=0 state=%s",
+                dx, dy, rr_drv_inject_path(), rr_drv_inject_state_name());
+    }
+    DWORD now = GetTickCount();
+    if ((DWORD)(now - last_fail_log) >= 500u) {
+        last_fail_log = now;
+        RR_INJECT_STAT ist;
+        rr_drv_inject_stat(&ist);
+        AIM_HKLOG("aim: inject-queue-fail dx=%d dy=%d path=%d state=%s "
+                  "total_fail=%ld coalesced=%ld",
+                  dx, dy, ist.path, rr_drv_inject_state_name(),
+                  total_failed, ist.coalesced);
+        aimlogf("inject-queue-fail dx=%+4d dy=%+4d path=%d total_fail=%ld",
+                dx, dy, ist.path, total_failed);
+    }
+    return consumed_x;
+}
+
+/* --- Adaptive calibration ------------------------------------------------ */
+
+static void aimbot_adapt_cal(int consumed_mx, int consumed_path,
+                             const RR_CAMERA* camera,
+                             int vw, int vh, float fov_deg,
+                             unsigned frame_attempted, unsigned frame_consumed) {
+    static RR_V3 fwd_buf[3];
+    static int consumed_mx_buf[3];
+    static int path_buf[3];
+    static unsigned attempts_buf[3];
+    static unsigned consumed_buf[3];
+    static DWORD time_buf[3];
+    static int head = 0;
+    static int valid = 0;
+    static float cpr = 0.0f;
+    static int logged_enter;
+    static int logged_invalid_window;
+    static float cpr_reject_buf[7];
+    static int cpr_reject_count;
+    static DWORD cpr_reseed_at;
+
+    /* Frame-time median ring for outlier rejection (8 slots). */
+    static DWORD ft_ring[8];
+    static int ft_head = 0;
+    static int ft_valid = 0;
+
+    if (!logged_enter) {
+        logged_enter = 1;
+        aimlogf("adapt-cal-enter");
+    }
+
+    if (vw < 16 || vh < 16 || !(fov_deg > 10.0f && fov_deg < 170.0f) ||
+        !camera) {
+        valid = 0;
+        ft_valid = 0;
+        ft_head = 0;
+        InterlockedExchange(&g_aa_phys_pending, 0);
+        return;
+    }
+
+    /* A calibration window is valid only when every completed request in the
+     * window was confirmed consumed by the driver. */
+    if (frame_consumed < frame_attempted || frame_attempted > 1) {
+        if (!logged_invalid_window) {
+            aimlogf("adapt-cal-window-reset attempted=%u consumed=%u "
+                    "reason=partial-or-ambiguous-consumption",
+                    frame_attempted, frame_consumed);
+            logged_invalid_window = 1;
+        }
+        valid = 0;
+        head = 0;
+        ft_valid = 0;
+        ft_head = 0;
+        return;
+    }
+    logged_invalid_window = 0;
+
+    /* Physical input since last frame? Flush and restart. */
+    if (InterlockedCompareExchange(&g_aa_phys_pending, 0, 1)) {
+        valid = 0;
+        head = 0;
+        ft_valid = 0;
+        ft_head = 0;
+        return;
+    }
+
+    DWORD now = timeGetTime();
+
+    /* Record frame time for median filter. */
+    if (valid > 0) {
+        DWORD ft = now - time_buf[head];
+        if (ft > 0 && ft < 1000) {
+            ft_ring[ft_head] = ft;
+            ft_head = (ft_head + 1) % 8;
+            if (ft_valid < 8) ft_valid++;
+        }
+    }
+
+    /* Advance head, store this frame. */
+    head = (head + 1) % 3;
+    fwd_buf[head] = camera->fwd;
+    consumed_mx_buf[head] = consumed_mx;
+    path_buf[head] = consumed_path;
+    attempts_buf[head] = frame_attempted;
+    consumed_buf[head] = frame_consumed;
+    time_buf[head] = now;
+    if (valid < 3) { ++valid; return; }
+
+    int old = (head + 1) % 3;   /* 2 frames ago */
+    int mid = (head + 2) % 3;   /* 1 frame ago  */
+    int mx_2ago = consumed_mx_buf[old];
+    unsigned window_attempted = 0, window_consumed = 0;
+    for (int i = 0; i < 3; ++i) {
+        window_attempted += attempts_buf[i];
+        window_consumed += consumed_buf[i];
+    }
+    if (window_consumed < window_attempted) {
+        valid = 0;
+        head = 0;
+        ft_valid = 0;
+        ft_head = 0;
+        aimlogf("adapt-cal-window-reset attempted=%u consumed=%u "
+                "reason=lag-window",
+                window_attempted, window_consumed);
+        return;
+    }
+
+    if (mx_2ago == 0) return;
+
+    /* Discard if path was not BUFFERED - SERVICE has different lag. */
+    if (path_buf[old] != 2 /* INJECT_BUFFERED */) return;
+
+    /* Discard on frame-time outlier. */
+    if (ft_valid >= 4) {
+        DWORD sorted[8];
+        int n = ft_valid < 8 ? ft_valid : 8;
+        for (int i = 0; i < n; i++) sorted[i] = ft_ring[i];
+        for (int i = 1; i < n; i++) {
+            DWORD key = sorted[i];
+            int j = i - 1;
+            while (j >= 0 && sorted[j] > key) {
+                sorted[j + 1] = sorted[j];
+                j--;
+            }
+            sorted[j + 1] = key;
+        }
+        DWORD median = sorted[n / 2];
+        DWORD ft1 = time_buf[mid] - time_buf[old];
+        DWORD ft2 = time_buf[head] - time_buf[mid];
+        if (median > 0 && (ft1 > median * 3 || ft2 > median * 3)) return;
+    }
+
+    /* d_yaw: sum of per-frame deltas, each individually wrapped. */
+    float yaw_now = atan2f(fwd_buf[head].x, fwd_buf[head].z);
+    float yaw_mid = atan2f(fwd_buf[mid].x, fwd_buf[mid].z);
+    float yaw_2ago = atan2f(fwd_buf[old].x, fwd_buf[old].z);
+    float d1 = yaw_mid - yaw_2ago;
+    if (d1 > 3.14159265f) d1 -= 6.28318530f;
+    if (d1 < -3.14159265f) d1 += 6.28318530f;
+    float d2 = yaw_now - yaw_mid;
+    if (d2 > 3.14159265f) d2 -= 6.28318530f;
+    if (d2 < -3.14159265f) d2 += 6.28318530f;
+    float d_yaw = d1 + d2;
+
+    /* Reject samples where the camera rotated >5 deg in 2 frames - this only
+     * happens during aimbot runaway and would corrupt the cpr EMA downward. */
+    if (fabsf(d_yaw) > 0.087f) return;
+
+    /* Small yaw deltas are dominated by camera-vector quantization/noise. */
+    if (abs(mx_2ago) >= 8 && fabsf(d_yaw) >= 0.008f &&
+        ((d_yaw > 0.0f) == (mx_2ago > 0))) {
+        float sample = (float)abs(mx_2ago) / fabsf(d_yaw);
+        const int sample_in_range = sample > 50.0f && sample < 500000.0f;
+        const int sample_in_band = cpr <= 0.0f ||
+            (sample >= cpr * 0.80f && sample <= cpr * 1.25f);
+        if (sample_in_range && sample_in_band) {
+            cpr_reject_count = 0;
+            cpr = (cpr <= 0.0f) ? sample : cpr * 0.95f + sample * 0.05f;
+            g_aa_cpr = cpr;
+
+            float fov_rad = fov_deg * 3.14159265f / 180.0f;
+            float hfov_rad = 2.0f * atanf(tanf(fov_rad * 0.5f) *
+                                          (float)vw / (float)vh);
+            float base_scale = (1080.0f / (float)vh) *
+                               (tanf(fov_rad * 0.5f) / 0.57735027f);
+            float cal_f = 500.0f * cpr * tanf(hfov_rad * 0.5f) * 2.0f /
+                          ((float)vw * base_scale);
+            int new_cal = (int)(cal_f + 0.5f);
+            if (new_cal < 10) new_cal = 10;
+            if (new_cal > 3000) new_cal = 3000;
+
+            /* Focus/transport recovery can yield a burst of calibration
+             * samples. Limit writes to one 1% correction per 500 ms. */
+            if (!g_aa_last_cal_write_ms ||
+                (DWORD)(now - g_aa_last_cal_write_ms) >= 500u) {
+                BR_Config* b = br_get();
+                int cur = b->aa_aim_cal > 0 ? b->aa_aim_cal : 500;
+                int max_change = cur / 100;
+                if (max_change < 1) max_change = 1;
+                int delta = new_cal - cur;
+                if (delta > max_change) delta = max_change;
+                if (delta < -max_change) delta = -max_change;
+                int blended = cur + delta;
+                if (blended < 10) blended = 10;
+                if (blended > 3000) blended = 3000;
+                if (blended != cur) {
+                    b->aa_aim_cal = blended;
+                    g_aa_last_cal_write_ms = now;
+                    aimlogf("adapt-cal cpr=%.0f meas=%d cal=%d d_yaw=%.4f lag=2",
+                            cpr, new_cal, blended, d_yaw);
+                }
+            }
+        } else if (sample_in_range) {
+            /* A bad first sample (or an in-game sensitivity change) can put
+             * cpr outside the +/-25% acceptance band forever. A single noisy
+             * measurement also lands there routinely, so re-seed only from
+             * the median of 7 consecutive out-of-band samples and rate-limit
+             * re-seeds to avoid cpr thrashing between noisy frames. */
+            if (cpr_reseed_at &&
+                (DWORD)(now - cpr_reseed_at) < 1500u) {
+                /* Cooldown after a re-seed: ignore isolated outliers. */
+            } else {
+                cpr_reject_buf[cpr_reject_count++] = sample;
+                if (cpr_reject_count >= 7) {
+                    float sorted[7];
+                    memcpy(sorted, cpr_reject_buf, sizeof(sorted));
+                    for (int i = 1; i < 7; ++i) {
+                        float key = sorted[i];
+                        int j = i - 1;
+                        while (j >= 0 && sorted[j] > key) {
+                            sorted[j + 1] = sorted[j];
+                            --j;
+                        }
+                        sorted[j + 1] = key;
+                    }
+                    const float median = sorted[3];
+                    const int median_in_band = cpr <= 0.0f ||
+                        (median >= cpr * 0.80f && median <= cpr * 1.25f);
+                    cpr_reject_count = 0;
+                    if (!median_in_band) {
+                        cpr = median;
+                        g_aa_cpr = cpr;
+                        cpr_reseed_at = now;
+                        aimlogf("adapt-cal-reseed sample=%.0f", median);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/* --- Per-snapshot aim tick ----------------------------------------------- */
+
+void rr_aimbot_tick(unsigned snapshot_seq, DWORD snapshot_at,
+                    const RR_PLAYER* players, int count,
+                    const RR_CAMERA* camera,
+                    int fallback_w, int fallback_h, HWND hwnd,
+                    int focused, RR_AIM_HKLOG hklog) {
+    static unsigned last_snapshot;
+    static DWORD last_update;
+    static uint64_t locked_addr;
+    static int32_t locked_id;
+    static int last_group;
+    static uint64_t hitroll_target;
+    static int hitroll_pass = 1;
+    static int lock_miss_frames;
+    static RR_V3 last_position;
+    static DWORD last_position_at;
+    static RR_AIM_STEER steer;
+    static DWORD last_diag;
+    static int was_focused;
+    static int prev_held;
+    static DWORD locked_seen_at;
+    static uint64_t logged_target;
+    static int runaway_frames;
+
+    g_aim_hklog = hklog;
+
+    BR_Config* b = br_get();
+    DWORD now = timeGetTime();
+    int held = b && b->aa_on && (GetAsyncKeyState(b->aa_key) & 0x8000);
+    int held_rising = held && !prev_held;
+    prev_held = held;
+    if (!held) {
+        locked_addr = 0;
+        locked_id = 0;
+        locked_seen_at = 0;
+        runaway_frames = 0;
+        lock_miss_frames = 0;
+        /* The hit roll is per aim session: releasing the button lets the next
+         * press roll again instead of staying silently suppressed forever. */
+        hitroll_target = 0;
+        hitroll_pass = 1;
+    }
+
+    /* Track focus transitions: on focus gain, reselect and resume failure
+     * counting; on focus loss, freeze the fail streak so an idle game does not
+     * trip DEAD. */
+    {
+        if (focused && !was_focused) {
+            rr_drv_set_inject_focused(1);
+            int path = rr_drv_inject_path();
+            uint64_t reselect_sequence = 0;
+            int queued = rr_drv_queue_reselect(&reselect_sequence);
+            rr_drv_reset_inject_path();
+            last_snapshot = 0;
+            aimlogf("reselect path=%d queued=%d sequence=%llu reason=focus-gain",
+                    path, queued, (unsigned long long)reselect_sequence);
+            AIM_HKLOG("aim: reselect path=%d queued=%d reason=focus-gain",
+                      path, queued);
+        } else if (!focused && was_focused) {
+            rr_drv_set_inject_focused(0);
+            aimlogf("inject-suspend reason=focus-loss state=%s",
+                    rr_drv_inject_state_name());
+        }
+        was_focused = focused;
+    }
+
+    /* Button re-press while driver SM is unhealthy: force REARMING so the
+     * first inject of the new aim session is not silently refused by the
+     * DEAD backoff timer. */
+    if (held_rising && focused) {
+        const char* st = rr_drv_inject_state_name();
+        if (st[0] != 'V') {
+            rr_drv_set_inject_focused(0);
+            rr_drv_set_inject_focused(1);
+            aimlogf("force-rearm reason=button-press state-was=%s", st);
+            AIM_HKLOG("aim: force-rearm reason=button-press state-was=%s", st);
+        }
+    }
+
+    /* Gate diagnostic: log every 500 ms so the log always shows current state. */
+    if (b && b->aa_on && (DWORD)(now - last_diag) > 500) {
+        last_diag = now;
+        int cam_ok = camera && camera->valid;
+        AIM_HKLOG("aim: held=%d key=0x%02X menu=%d focused=%d cam=%d n=%d age=%lu "
+                  "path=%d state=%s",
+                  held, b->aa_key, b->menu_open, focused,
+                  cam_ok, count, (unsigned long)(now - snapshot_at),
+                  rr_drv_inject_path(), rr_drv_inject_state_name());
+        aimlogf("gate held=%d key=0x%02X menu=%d focused=%d cam=%d n=%d "
+                "age=%lu path=%d state=%s locked=%llu fov_px=%d cal=%d smooth=%d",
+                held, b->aa_key, b->menu_open, focused,
+                cam_ok, count, (unsigned long)(now - snapshot_at),
+                rr_drv_inject_path(), rr_drv_inject_state_name(),
+                (unsigned long long)locked_addr,
+                b->aa_fov_px, b->aa_aim_cal, b->aa_smooth);
+    }
+
+    if (!held || !b || b->menu_open || !focused || !camera || !camera->valid ||
+        !players || count <= 0 || (DWORD)(now - snapshot_at) > 50u) {
+        steer = (RR_AIM_STEER){0};
+        last_position_at = 0;
+        return;
+    }
+
+    /* Tamper gate, throttled to ~once a second. If a debugger or a code patch
+     * degraded the health token, the aimbot silently stops injecting. */
+    {
+        static DWORD last_prot_ms = 0;
+        if (now - last_prot_ms > 1000) {
+            last_prot_ms = now;
+            prot_ovl_tick();
+        }
+        if (!prot_ovl_ok()) {
+            steer = (RR_AIM_STEER){0};
+            return;
+        }
+    }
+
+    /* One correction per new snapshot; elapsed measures actual frame time for
+     * rr_aimbot_step smoothing. */
+    DWORD elapsed = now - last_update;
+    if (snapshot_seq == last_snapshot || elapsed < 8u) return;
+    /* A focus/background pause is not a giant servo timestep. Start the
+     * reacquired aim session with one normal-sized step, not a stale delta. */
+    if (elapsed > 80u) {
+        aimlogf("aim-time-reset stale_elapsed=%lu use=8ms",
+                (unsigned long)elapsed);
+        elapsed = 8u;
+        steer.carry_x = steer.carry_y = 0.0f;
+    }
+    last_snapshot = snapshot_seq;
+    last_update = now;
+
+    int group = b->aa_bone;
+    int vw = fallback_w, vh = fallback_h;
+    RECT rc;
+    if (hwnd && GetClientRect(hwnd, &rc)) {
+        vw = rc.right - rc.left;
+        vh = rc.bottom - rc.top;
+    }
+    float cx = vw * 0.5f, cy = vh * 0.5f;
+
+    RR_AIM_PICK pick = rr_aimbot_pick(players, count, camera, vw, vh, b,
+                                      locked_addr, locked_id,
+                                      b->aa_los_on ? aim_clear_path : NULL);
+    if (!pick.player && locked_addr) {
+        /* The locked target produced no usable aim point this snapshot: it may
+         * have been filtered out, died, left range/FOV, lost its pose or
+         * disappeared from the roster. Never freeze on the old lock. Preserve
+         * its identity only while no alternate candidate exists; otherwise
+         * switch to the best valid target immediately. */
+        const char* reason = "missing";
+        if (g_aim_stats.range_skip > 0)
+            reason = "range";
+        else if (g_aim_stats.invalid_skip > 0 || g_aim_stats.dead_skip > 0 ||
+                 g_aim_stats.party_skip > 0 || g_aim_stats.knocked_skip > 0 ||
+                 g_aim_stats.civilian_skip > 0 ||
+                 g_aim_stats.friend_skip > 0 || g_aim_stats.relation_skip > 0)
+            reason = "filtered";
+        else if (g_aim_stats.outside_fov > 0)
+            reason = "fov";
+        else if (g_aim_stats.blocked_los > 0)
+            reason = "los";
+        else if (g_aim_stats.no_projection > 0)
+            reason = "projection";
+
+        /* Preserve the locked target's remembered joint unless the probe
+         * actually selects a replacement. */
+        uint64_t saved_rand_addr = g_pick_rand_addr;
+        int saved_rand_joint = g_pick_rand_joint;
+        RR_AIM_PICK alt = rr_aimbot_pick(players, count, camera, vw, vh, b,
+                                         0, 0,
+                                         b->aa_los_on ? aim_clear_path : NULL);
+        if (alt.player) {
+            DWORD gap = locked_seen_at ? (DWORD)(now - locked_seen_at) : 0u;
+            aimlogf("aim-lock-drop id=%d reason=%s gap=%lums",
+                    locked_id, reason, (unsigned long)gap);
+            locked_addr = 0;
+            locked_id = 0;
+            locked_seen_at = 0;
+            last_position_at = 0;
+            steer = (RR_AIM_STEER){0};
+            lock_miss_frames = 0;
+            hitroll_target = 0;
+            hitroll_pass = 1;
+            pick = alt;
+        } else {
+            g_pick_rand_addr = saved_rand_addr;
+            g_pick_rand_joint = saved_rand_joint;
+            steer = (RR_AIM_STEER){0};
+            ++lock_miss_frames;
+            if (lock_miss_frames == 1 || (lock_miss_frames % 10) == 0) {
+                DWORD gap = locked_seen_at ? (DWORD)(now - locked_seen_at) : 0u;
+                aimlogf("aim-lock-stall id=%d reason=%s frames=%d gap=%lums",
+                        locked_id, reason, lock_miss_frames,
+                        (unsigned long)gap);
+            }
+            /* Never hold an unusable lock indefinitely: after ~20 snapshots
+             * drop it so the next snapshot starts clean and can re-acquire. */
+            if (lock_miss_frames >= 20) {
+                aimlogf("aim-lock-drop id=%d reason=stall-%s frames=%d",
+                        locked_id, reason, lock_miss_frames);
+                locked_addr = 0;
+                locked_id = 0;
+                locked_seen_at = 0;
+                lock_miss_frames = 0;
+                hitroll_target = 0;
+                hitroll_pass = 1;
+            }
+            return;
+        }
+    }
+    if (!pick.player) {
+        static DWORD last_none_log;
+        if ((DWORD)(now - last_none_log) >= 500u) {
+            last_none_log = now;
+            AIM_HKLOG("aim: no-target n=%d fov_px=%d group=%d locked=%llu",
+                      count, b->aa_fov_px, group,
+                      (unsigned long long)locked_addr);
+            aimlogf("pick=none n=%d fov_px=%d group=%d dist_max=%d "
+                    "clan=%d police=%d locked=%llu cand=%d inv=%d dead=%d "
+                    "party=%d knocked=%d civ=%d friend=%d rel=%d range=%d "
+                    "proj=%d fov=%d los=%d",
+                    count, b->aa_fov_px, group, b->aa_dist,
+                    b->aa_target_clan, b->aa_target_police,
+                    (unsigned long long)locked_addr,
+                    g_aim_stats.candidates, g_aim_stats.invalid_skip,
+                    g_aim_stats.dead_skip, g_aim_stats.party_skip,
+                    g_aim_stats.knocked_skip, g_aim_stats.civilian_skip,
+                    g_aim_stats.friend_skip, g_aim_stats.relation_skip,
+                    g_aim_stats.range_skip, g_aim_stats.no_projection,
+                    g_aim_stats.outside_fov, g_aim_stats.blocked_los);
+        }
+        steer = (RR_AIM_STEER){0};
+        last_position_at = 0;
+        lock_miss_frames = 0;
+        hitroll_target = 0;
+        hitroll_pass = 1;
+        return;
+    }
+
+    const RR_PLAYER* p = pick.player;
+    if (hitroll_target != p->addr) {
+        int chance = b->aa_hit_chance;
+        if (chance < 0) chance = 0;
+        if (chance > 100) chance = 100;
+        hitroll_target = p->addr;
+        hitroll_pass = chance >= 100 || (chance > 0 && rand() % 100 < chance);
+        if (!hitroll_pass) {
+            aimlogf("hitroll-miss id=%d chance=%d suppressed-until-release", p->id,
+                    chance);
+        }
+    }
+    if (!locked_addr || last_group != group) {
+        steer = (RR_AIM_STEER){0};
+    } else {
+        /* Motion prediction: lead the target by the smoothing lag + snapshot
+         * age. */
+        RR_V3 predicted;
+        float sx, sy;
+        unsigned sample_ms = last_position_at
+            ? (unsigned)(snapshot_at - last_position_at) : 0;
+        unsigned age_ms = (unsigned)(now - snapshot_at);
+        if (last_position_at && p->addr == locked_addr && !p->inveh &&
+            b->aa_lead &&
+            rr_aimbot_motion_point(pick.point, p->pos, last_position,
+                                   sample_ms, age_ms, b->aa_smooth, p->dist,
+                                   (unsigned)(b->aa_lead_ms < 0 ? 0 : b->aa_lead_ms),
+                                   &predicted) &&
+            game_w2s(camera, &predicted, vw, vh, &sx, &sy)) {
+            float pdx = sx - cx, pdy = sy - cy;
+            if (isfinite(pdx) && isfinite(pdy) &&
+                (!b->aa_los_on || aim_clear_path(camera->pos, predicted)) &&
+                pdx * pdx + pdy * pdy <=
+                    (float)b->aa_fov_px * (float)b->aa_fov_px) {
+                pick.dx = pdx;
+                pick.dy = pdy;
+            }
+        }
+    }
+    locked_addr = p->addr;
+    locked_id = p->id;
+    locked_seen_at = now;
+    lock_miss_frames = 0;
+    last_group = group;
+    last_position = p->pos;
+    last_position_at = snapshot_at;
+
+    /* Keep the selected target/point stable for the hold; a failed hit roll
+     * suppresses steering until a different target is acquired. */
+    if (!hitroll_pass) {
+        steer = (RR_AIM_STEER){0};
+        return;
+    }
+
+    if (logged_target != p->addr) {
+        logged_target = p->addr;
+        AIM_HKLOG("aim: target-new id=%d name=%.20s dist=%.1f "
+                  "err=(%.1f,%.1f) full_rig=%d",
+                  p->id, p->name, p->dist, pick.dx, pick.dy, p->full_rig);
+        aimlogf("target-new id=%d name=%.20s dist=%.1f "
+                "err=(%.1f,%.1f) group=%d full_rig=%d bone=%d "
+                "dead=%d hidden=%d rel=0x%X",
+                p->id, p->name, p->dist, pick.dx, pick.dy,
+                group, p->full_rig, b->aa_bone,
+                p->dead, p->hidden_in_object, p->relationships);
+    }
+
+    /* Runaway guard - if pixel error exceeds 400 px for 3 consecutive frames
+     * the target is almost certainly invalid. A single high-error frame only
+     * suspends injection so the lock is not dropped on a live player. */
+    if (fabsf(pick.dx) > 400.0f || fabsf(pick.dy) > 400.0f) {
+        ++runaway_frames;
+        aimlogf("runaway-guard err=(%.0f,%.0f) dist=%.1f id=%d name=%.16s streak=%d",
+                pick.dx, pick.dy, p->dist, p->id, p->name, runaway_frames);
+        if (runaway_frames >= 3) {
+            AIM_HKLOG("aim: runaway-abort err=(%.0f,%.0f) dist=%.1f streak=%d",
+                      pick.dx, pick.dy, p->dist, runaway_frames);
+            steer = (RR_AIM_STEER){0};
+            locked_addr = 0;
+            locked_id = 0;
+            locked_seen_at = 0;
+            runaway_frames = 0;
+        }
+        return;
+    }
+    runaway_frames = 0;
+
+    int mx, my;
+    int firing = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+    rr_aimbot_step(&steer, pick.dx, pick.dy, camera->fov, vw, vh,
+                   b->aa_smooth, b->aa_aim_cal, elapsed, firing, &mx, &my);
+
+    /* At point-blank range a small world-space change can swing the projected
+     * joint by many pixels. Limit each report to avoid flooding the queue. */
+    if (p->dist < 1.0f) {
+        const int close_limit = 40;
+        if (mx > close_limit) mx = close_limit;
+        if (mx < -close_limit) mx = -close_limit;
+        if (my > close_limit) my = close_limit;
+        if (my < -close_limit) my = -close_limit;
+    }
+
+    if (mx || my) {
+        AIM_HKLOG("aim: move mx=%+4d my=%+4d dist=%.1f err=(%.1f,%.1f) path=%d",
+                  mx, my, p->dist, pick.dx, pick.dy, rr_drv_inject_path());
+        aimlogf("move id=%d name=%.16s mx=%+4d my=%+4d "
+                "err=(%.1f,%.1f) dist=%.1f fov=%.1f "
+                "cal=%d smooth=%d el=%lums path=%d firing=%d",
+                p->id, p->name, mx, my, pick.dx, pick.dy,
+                p->dist, camera->fov, b->aa_aim_cal, b->aa_smooth,
+                (unsigned long)elapsed, rr_drv_inject_path(), firing);
+    }
+
+    /* Suspend injection on physical mouse frames. N-frame limit prevents a
+     * jittery mouse from suppressing the aimbot forever. */
+#define PHYS_CONSEC_MAX 2
+    static int phys_consec = 0;
+    if (g_aa_phys_pending) {
+        if (++phys_consec > PHYS_CONSEC_MAX) {
+            InterlockedExchange(&g_aa_phys_pending, 0);
+            phys_consec = 0;
+        }
+    } else {
+        phys_consec = 0;
+    }
+    int consumed_mx = 0;
+    AIM_MOVE_COUNTS frame_move_counts = {0};
+    if (!g_aa_phys_pending &&
+        !br_friend_excluded(b, p->id, p->addr) &&
+        !(b->aa_ignore_party && p->same_party))
+        consumed_mx = aimbot_move_mouse(mx, my, &frame_move_counts);
+    if (b->aa_auto_calibrate)
+        aimbot_adapt_cal(consumed_mx, frame_move_counts.path, camera,
+                         vw, vh, camera->fov,
+                         frame_move_counts.attempted,
+                         frame_move_counts.consumed);
+}

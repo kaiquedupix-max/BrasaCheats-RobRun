@@ -1,0 +1,145 @@
+--- a/rtcio/rtcio.c
++++ b/rtcio/rtcio.c
+@@ DEVICE EXTENSION (add before g_mc_device globals) @@
+
++/* Pending async IRP support (item 11).
++ * When a future async IOCTL path queues a user-mode IRP as pending, it stores it
++ * here. A DPC-backed 8ms timer completes it with STATUS_TIMEOUT if the caller
++ * does not cancel it first.  g_pending_irp_lock serialises cancel-vs-timeout. */
++static volatile PIRP              g_pending_irp = NULL;
++static KSPIN_LOCK                 g_pending_irp_lock;
++static KTIMER                     g_irp_timeout_timer;
++static KDPC                       g_irp_timeout_dpc;
++#define IRP_TIMEOUT_MS            8LL
++
+ static PDEVICE_OBJECT             g_mc_device   = NULL;
+
+@@ DriverEntry / RealInit (after IoCreateDevice, before MajorFunction assignments) @@
+
++    KeInitializeSpinLock(&g_pending_irp_lock);
++    KeInitializeTimerEx(&g_irp_timeout_timer, SynchronizationTimer);
++    KeInitializeDpc(&g_irp_timeout_dpc, RtcioIrpTimeoutDpc, NULL);
++
+     DriverObject->MajorFunction[IRP_MJ_CREATE]         = DriverDispatch;
+
+@@ CANCEL ROUTINE (new function, add before RtcioIrpTimeoutDpc) @@
+
++/* Cancel routine for the pending user-mode IRP.
++ * Called by the I/O manager at IRQL == DISPATCH_LEVEL with the cancel spinlock
++ * held; we release it immediately (IoReleaseCancelSpinLock) then try to claim
++ * the IRP via our own g_pending_irp_lock. */
++static VOID RtcioIrpCancelRoutine(PDEVICE_OBJECT DeviceObject, PIRP Irp)
++{
++    UNREFERENCED_PARAMETER(DeviceObject);
++    IoReleaseCancelSpinLock(Irp->CancelIrql);
++
++    KIRQL irql;
++    KeAcquireSpinLock(&g_pending_irp_lock, &irql);
++    if (InterlockedCompareExchangePointer((PVOID *)&g_pending_irp, NULL, Irp) == Irp) {
++        KeCancelTimer(&g_irp_timeout_timer);
++        KeReleaseSpinLock(&g_pending_irp_lock, irql);
++        Irp->IoStatus.Status      = STATUS_CANCELLED;
++        Irp->IoStatus.Information = 0;
++        IoCompleteRequest(Irp, IO_NO_INCREMENT);
++    } else {
++        /* Timeout DPC already claimed it; just release. */
++        KeReleaseSpinLock(&g_pending_irp_lock, irql);
++    }
++}
++
++/* Timer DPC — fires 8ms after the IRP was queued if the caller did not cancel.
++ * Completes the IRP with STATUS_TIMEOUT. */
++static VOID RtcioIrpTimeoutDpc(PKDPC Dpc, PVOID Context,
++                                PVOID Arg1, PVOID Arg2)
++{
++    UNREFERENCED_PARAMETER(Dpc); UNREFERENCED_PARAMETER(Context);
++    UNREFERENCED_PARAMETER(Arg1); UNREFERENCED_PARAMETER(Arg2);
++
++    KIRQL irql;
++    KeAcquireSpinLock(&g_pending_irp_lock, &irql);
++    PIRP irp = (PIRP)InterlockedExchangePointer((PVOID *)&g_pending_irp, NULL);
++    KeReleaseSpinLock(&g_pending_irp_lock, irql);
++
++    if (!irp) return;
++
++    /* Clear the cancel routine; if it already fired we lose the race (NULL back
++     * means the cancel routine owns the IRP — do not complete it twice). */
++    if (IoSetCancelRoutine(irp, NULL) == NULL) return;
++
++    irp->IoStatus.Status      = STATUS_TIMEOUT;
++    irp->IoStatus.Information = 0;
++    IoCompleteRequest(irp, IO_NO_INCREMENT);
++}
++
+@@ RtcioQueuePendingIrp (new helper, used by any future async IOCTL path) @@
+
++/* Queue Irp as pending with an 8ms timeout.  Call after IoMarkIrpPending.
++ * Returns FALSE if another IRP is already pending (caller completes with
++ * STATUS_DEVICE_BUSY) or if the timer could not be armed. */
++static BOOLEAN RtcioQueuePendingIrp(PIRP Irp)
++{
++    /* Reject if a previous async IRP is still outstanding. */
++    if (InterlockedCompareExchangePointer(
++            (PVOID *)&g_pending_irp, Irp, NULL) != NULL) {
++        return FALSE;
++    }
++
++    /* Arm cancel routine before arming the timer: cancel can fire at any point
++     * after IoSetCancelRoutine returns, so the timer reference must be live. */
++    IoSetCancelRoutine(Irp, RtcioIrpCancelRoutine);
++
++    /* Check Irp->Cancel *after* setting the cancel routine: if the I/O manager
++     * already set Cancel before our IoSetCancelRoutine, it will not call our
++     * routine, so we must cancel manually. */
++    if (Irp->Cancel) {
++        if (IoSetCancelRoutine(Irp, NULL) != NULL) {
++            /* We cleared it; we own the cancellation. */
++            InterlockedCompareExchangePointer(
++                (PVOID *)&g_pending_irp, NULL, Irp);
++            return FALSE;
++        }
++        /* Cancel routine already fired; it will complete the IRP. */
++        return TRUE;  /* IRP is live; cancel routine handles it */
++    }
++
++    /* Arm timer: relative, 8ms, in 100ns ticks. */
++    LARGE_INTEGER dueTime;
++    dueTime.QuadPart = -(IRP_TIMEOUT_MS * 10000LL);
++    KeSetTimerEx(&g_irp_timeout_timer, dueTime, 0, &g_irp_timeout_dpc);
++    return TRUE;
++}
++
+@@ DriverUnload (add before or after existing cleanup) @@
+
++    /* Cancel any outstanding pending IRP and disarm the timer on driver unload. */
++    KeCancelTimer(&g_irp_timeout_timer);
++    KeFlushQueuedDpcs();   /* ensure the DPC is not running when we return */
++    {
++        KIRQL irql;
++        KeAcquireSpinLock(&g_pending_irp_lock, &irql);
++        PIRP irp = (PIRP)InterlockedExchangePointer((PVOID *)&g_pending_irp, NULL);
++        KeReleaseSpinLock(&g_pending_irp_lock, irql);
++        if (irp) {
++            if (IoSetCancelRoutine(irp, NULL) != NULL) {
++                irp->IoStatus.Status      = STATUS_DRIVER_INTERNAL_ERROR;
++                irp->IoStatus.Information = 0;
++                IoCompleteRequest(irp, IO_NO_INCREMENT);
++            }
++        }
++    }
++
+
+NOTES
+=====
+This diff is NOT applied to the current synchronous IOCTL implementation.  All
+current IOCTLs (IOCTL_RTCIO_INJECT, IOCTL_RTCIO_INJECT_BUFFERED, etc.) use
+METHOD_BUFFERED and complete synchronously in DriverDispatch; they never call
+IoMarkIrpPending, so no pending IRP can outlive the DeviceIoControl call.
+
+Apply this diff if/when any IOCTL path is changed to METHOD_NEITHER + pending
+completion (e.g., a future async readback or a notification queue).  The
+RtcioQueuePendingIrp() helper replaces the bare IoMarkIrpPending call and wires
+the 8ms timeout + cancel routine atomically.
+
+Signing note: this changes rtcio.c only.  Rebuild nvvhci.sys, re-sign with EV
+cert, re-submit for WHQL attestation before deploying.

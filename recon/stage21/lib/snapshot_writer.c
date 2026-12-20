@@ -98,15 +98,14 @@ static BOOL WINAPI writer_counted_device_io_control(HANDLE h, DWORD code,
 /* Defect: offsets must be refused when the running GameAssembly differs from the retained dump build. */
 #define WRITER_IOCTL_MODULES 0x22210Cu
 #define WRITER_MAX_MODULES 53u
-#define WRITER_OFFSETS_VERSION "20261210"
+#define WRITER_OFFSETS_VERSION "20261218"
 #define WRITER_EXPECTED_GAMEASSEMBLY_SHA256 \
-    "427b01059ac7b2e2570e2aae7396d514d01e783c33953080f55fd9a88953ab4"
+    "4d66edc6f5ac561e3ed59f345a90b6daacd34bc3715090a60bbec31b1525f910"
 #define WRITER_EXPECTED_METADATA_SHA256 \
-    "bb1bccd89cae1343471d6c260d0af025863065a3c7c0b722424ac207ae70518b"
-#define WRITER_DUMP_REPOSITORY "dotgeris/robrun@main"
-#define WRITER_DUMPED_AT "2026-12-10 07:41"
-#define WRITER_ROBRUN_JSON_BLOB "797d948cbc31effdeb90dc42e817a35a4078b59e"
-#define WRITER_ROBRUN2_JSON_BLOB "6a7346549203973235b8bca7f943088539fbd63d"
+    "d4ef898ce686d9fe9175cc2a225812d5284cdcdb2ed28abe1b6a1070700ffbd1"
+#define WRITER_DUMP_REPOSITORY "local/installed-build"
+#define WRITER_DUMPED_AT "2026-12-18 11:30"
+#define WRITER_DUMP_TOOL "Il2CppDumper-net8.0"
 #pragma pack(push,1)
 typedef struct { ULONGLONG base; ULONG size; CHAR name[64]; } WriterModuleEntry;
 typedef struct {
@@ -714,7 +713,7 @@ static int writer_runtime_module_fingerprint(LiveGameState *section)
     log_line("[OFFSETS] module GameAssembly.dll base=0x%llX image=0x%X timestamp=0x%08lX text_rva=0x%X text_size=0x%X text_sha256=%s.",
         game_assembly->base,game.image_size,game.timestamp,game.text_rva,
         game.text_size,game.text_sha256);
-    log_line("[CAM:DIAG:BUILD] GameAssembly timestamp=0x%08lX SizeOfImage=0x%X battle_model_ti_in_use=0x8260668 newest_dump=0x82618B8 cmcore_ti_in_use=0x81EAEE0 newest_dump=0x81EC138.",
+    log_line("[CAM:DIAG:BUILD] GameAssembly timestamp=0x%08lX SizeOfImage=0x%X battle_model_ti=0x745E278 cmcore_ti=0x74EBFF0.",
         game.timestamp,game.image_size);
     log_line("[OFFSETS] module UnityPlayer.dll base=0x%llX image=0x%X timestamp=0x%08lX text_rva=0x%X text_size=0x%X text_sha256=%s.",
         unity_player->base,unity.image_size,unity.timestamp,unity.text_rva,
@@ -770,9 +769,8 @@ static int writer_runtime_module_fingerprint(LiveGameState *section)
     writer_unity_player_image_size=unity.image_size;
     writer_unity_player_text_rva=unity.text_rva;
     writer_unity_player_text_size=unity.text_size;
-    log_line("[DUMP:SRC] repository=%s dumped_at=%s robrun.json_blob=%s robrun2.json_blob=%s GameAssembly_sha256=%s metadata_sha256=pending.",
-        WRITER_DUMP_REPOSITORY,WRITER_DUMPED_AT,WRITER_ROBRUN_JSON_BLOB,
-        WRITER_ROBRUN2_JSON_BLOB,game_file_sha256);
+    log_line("[DUMP:SRC] repository=%s dumped_at=%s tool=%s GameAssembly_sha256=%s metadata_sha256=pending.",
+        WRITER_DUMP_REPOSITORY,WRITER_DUMPED_AT,WRITER_DUMP_TOOL,game_file_sha256);
     /* TypeInfo globals load on-demand when their class first executes; during
        the main menu BattleModel etc. are null. Run the check advisory-only so
        it populates writer_dump_typeinfo_classes[] without blocking the chain. */
@@ -841,13 +839,13 @@ typedef struct {
    live image. Patterns are from the installed GameAssembly; raycast patterns
    are long enough to disambiguate the repeated 32-byte PhysicsScene prefix. */
 static const WriterAcceptedSignature writer_accepted_signatures[]={
-    {0xC3B920,"SetRotation","40534883EC40F30F1025CA37B805488D542420F30F1005A937B805488BD9F30F1151144533C0F30F114910F30F115918488D4C2430F30F59D4F30F59CCF30F59"},
-    {0xDD7E90,"ProcessActiveCamera","488BC448897010488978184C89702055488DA898FCFFFF4881EC60040000803D044D8B0700488BF90F2970E80F28F17567488D0DA06E3B07E8F39D90FF488D0D"},
-    {0xDD84C0,"PushStateToUnityCamera","48895C2418554881EC50010000803DEB468B0700488BDA488BE97543488D0D85683B07E8D89790FF488D0DF1294107E8CC9790FF488D0DCD6D3D07E8C09790FF"},
-    {0xDDA150,"OutputCamera","48895C2408574883EC20803D402A8B0700488BD9752B488D0D43B44507E84E7B90FF488D0DE71A4707E8427B90FF488D0D43224507E8367B90FFC605102A8B07"},
-    {0x633ED80,"Transform.get_position","48895C2410574883EC20803D8425370200488BFA488BD97513488D0D503EF101E81B2F3AFAC605692537020133C04889038943084885FF74484889742430488B"},
-    {0x45DE890,"PhysicsRaycaster.Raycast","4C8BDC49895B0849896B10498973185741544155415641574881EC80000000488BBC24F8000000498BF10F29742470498BE8488BDA4C8BF14885FF0F846C0100"},
-    {0x49316A0,"PhysicsSceneModel.Raycast","48895C240848896C24104889742418574883EC60803DCDD9D60300498BF9498BF0488BEA488BD97513488D0D48DA9003E8EB05DBFBC605ACD9D603014C8B4328"}
+    {0xBA10B0,"SetRotation","40534883EC40F30F10251E301B05488D542420F30F1005F92F1B05488BD9F30F1151144533C0F30F114910F30F115918488D4C2430F30F59D4F30F59CCF30F59"},
+    {0x5031E70,"ProcessActiveCamera","48897C241055488DAC2400FCFFFF4881EC00050000803DA86E8B0200488BF90F29B424F00400000F28F1752B488D0D15434602E888AD60FB488D0D41A14B02E8"},
+    {0x50322B0,"PushStateToUnityCamera","48895C24184889742420574881EC70010000803D6C6A8B0200488BDA488BF1752B488D0D189D4B02E853A960FB488D0D8C694B02E847A960FB488D0DD8774102"},
+    {0x50333B0,"OutputCamera","48895C2408574883EC20803D69598B0200488BD9752B488D0D3B6A4002E85E9860FB488D0D37084502E8529860FB488D0D8B584B02E8469860FBC60539598B02"},
+    {0x58B7800,"Transform.get_position","48895C2410574883EC20803D7F9E030200488BFA488BD97513488D0D6886C501E80B54D8FAC605649E03020133C04889038943084885FF74524889742430488B"},
+    {0x407D210,"PhysicsRaycaster.Raycast","4C8BDC49895B0849896B10498973185741544155415641574881EC80000000488BBC24F8000000498BF10F29742470498BE8488BDA4C8BF14885FF0F846C0100"},
+    {0x41A5720,"PhysicsSceneModel.Raycast","48895C240848896C24104889742418574883EC60803DEEB1730300498BF9498BF0488BEA488BD97513488D0DB8993603E8DB7449FCC605CDB17303014C8B4328"}
 };
 
 static int writer_match_hex_signature(ULONGLONG address,const char *hex)
@@ -1192,10 +1190,10 @@ static int writer_validate_current_dump_typeinfo(char failed_hop[96])
 {
     typedef struct { ULONG rva; const char *name; } DumpTypeInfo;
     static const DumpTypeInfo entries[]={
-        {0x8260668U,"BattleModel"},
-        {0x825CD90U,"BattleEntitiesUpdater"},
-        {0x8258470U,"BattleCharacterSlotModel"},
-        {0x81EAEE0U,"CinemachineCore"}
+        {0x745E278U,"BattleModel"},
+        {0x745AFA0U,"BattleEntitiesUpdater"},
+        {0x7456DA8U,"BattleCharacterSlotModel"},
+        {0x74EBFF0U,"CinemachineCore"}
     };
     if(failed_hop) failed_hop[0]=0;
     writer_dump_typeinfo_valid=0;
@@ -1204,25 +1202,6 @@ static int writer_validate_current_dump_typeinfo(char failed_hop[96])
     if(!writer_game_assembly_base) {
         if(failed_hop) strcpy_s(failed_hop,96,"GameAssembly base for dump TypeInfo");
         return 0;
-    }
-    static ULONGLONG last_diag_base;
-    if(last_diag_base!=writer_game_assembly_base&&!quiet_log) {
-        const ULONG current_battle_rva=0x82618B8U;
-        const ULONG current_core_rva=0x81EC138U;
-        ULONGLONG current_battle=0,current_core=0;
-        char battle_name[128]="?",core_name[128]="?";
-        int battle_ok=read_u64(writer_game_assembly_base+current_battle_rva,
-            &current_battle)&&canonical(current_battle)&&
-            class_name(current_battle,battle_name,sizeof(battle_name))&&
-            strcmp(battle_name,"BattleModel")==0;
-        int core_ok=read_u64(writer_game_assembly_base+current_core_rva,
-            &current_core)&&canonical(current_core)&&
-            class_name(current_core,core_name,sizeof(core_name))&&
-            strcmp(core_name,"CinemachineCore")==0;
-        log_line("[CAM:DIAG:TI] newest_dump battle_model_ti=0x%X class=0x%llX name=%s ok=%d cmcore_ti=0x%X class=0x%llX name=%s ok=%d embedded battle_model_ti=0x8260668 cmcore_ti=0x81EAEE0.",
-            current_battle_rva,current_battle,battle_name,battle_ok?1:0,
-            current_core_rva,current_core,core_name,core_ok?1:0);
-        last_diag_base=writer_game_assembly_base;
     }
     for(size_t i=0;i<_countof(entries);i++) {
         ULONGLONG klass=0;
@@ -12719,7 +12698,7 @@ static void writer_log_active_brains(void)
     static ULONG last_count;
     ULONGLONG now=GetTickCount64();
     if(last_log_ms&&now-last_log_ms<250) return;
-    const ULONG core_rva=0x81EAEE0U;
+    const ULONG core_rva=0x74EBFF0U;
     ULONGLONG core=writer_dump_typeinfo_classes[3];
     /* Lazy fallback: TypeInfo might be unloaded at startup; use runtime class lookup */
     if(!core) {
@@ -12839,7 +12818,7 @@ static void writer_log_phase0_identity(void)
     static ULONGLONG last_base;
     if(!writer_game_assembly_base||
         last_base==writer_game_assembly_base) return;
-    const ULONG battle_rva=0x82618B8U,core_rva=0x81EC138U;
+    const ULONG battle_rva=0x745E278U,core_rva=0x74EBFF0U;
     ULONGLONG current_battle=0,current_core=0;
     char current_battle_name[96]="?",current_core_name[96]="?";
     int battle_ok=read_u64(writer_game_assembly_base+battle_rva,
@@ -12851,21 +12830,12 @@ static void writer_log_phase0_identity(void)
         canonical(current_core)&&class_name(current_core,current_core_name,
             sizeof(current_core_name))&&
         strcmp(current_core_name,"CinemachineCore")==0;
-    char embedded_battle_name[96]="?",embedded_core_name[96]="?";
-    if(writer_dump_typeinfo_classes[0])
-        class_name(writer_dump_typeinfo_classes[0],embedded_battle_name,
-            sizeof(embedded_battle_name));
-    if(writer_dump_typeinfo_classes[3])
-        class_name(writer_dump_typeinfo_classes[3],embedded_core_name,
-            sizeof(embedded_core_name));
     log_line("[CAM:DIAG:BUILD] GameAssembly timestamp=0x%08lX SizeOfImage=0x%X base=0x%llX.",
         writer_game_assembly_timestamp,writer_game_assembly_image_size,
         writer_game_assembly_base);
-    log_line("[CAM:DIAG:TI] in_use battle_rva=0x8260668 class=0x%llX name=%s newest_rva=0x%X class=0x%llX name=%s ok=%d cmcore_rva=0x81EAEE0 class=0x%llX name=%s newest_rva=0x%X class=0x%llX name=%s ok=%d.",
-        writer_dump_typeinfo_classes[0],embedded_battle_name,battle_rva,
-        current_battle,current_battle_name,battle_ok,
-        writer_dump_typeinfo_classes[3],embedded_core_name,core_rva,
-        current_core,current_core_name,core_ok);
+    log_line("[CAM:DIAG:TI] fresh_dump battle_model_ti=0x%X class=0x%llX name=%s ok=%d cmcore_ti=0x%X class=0x%llX name=%s ok=%d.",
+        battle_rva,current_battle,current_battle_name,battle_ok?1:0,
+        core_rva,current_core,current_core_name,core_ok?1:0);
     last_base=writer_game_assembly_base;
 }
 

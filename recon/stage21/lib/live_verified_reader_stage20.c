@@ -26,17 +26,18 @@ typedef char cmd_reserved_offset_check[(offsetof(CMD, reserved) == 0x38) ? 1 : -
 #define IOCTL_READ 0x222104
 #define IOCTL_REGISTER_PID 0x222110
 #define MAX_READ 0x0FC0
-/* Regenerated for ROB RUN build 27263209 (GameAssembly 2026-12-10,
-   metadata 0x1E92234). The header is a list of (offset,size,count) triples
-   after sanity+version; the string table is triple #2. */
-#define META_SIZE 0x1E92234ULL
+/* Regenerated for the installed ROB RUN build (2026-12-18) and its matching
+   GameAssembly.dll + global-metadata.dat (metadata 0x1CC5DF0, 30,170,608
+   bytes). The header is a list of (offset,size,count) triples after
+   sanity+version; the string table is triple #2. */
+#define META_SIZE 0x1CC5DF0ULL
 /* Historical metadata layout only. Stage20 offset resolution must not read
    this guessed TypeDef table or infer a stride from it. */
 #define TYPEDEF_OFFSET 0x2F0930U
 #define TYPEDEF_STRIDE 664U
 #define TYPEDEF_COUNT 37592U
-#define STRING_OFFSET 0x127A4CU
-#define STRING_SIZE 0x558D7AU
+#define STRING_OFFSET 0x11475CU
+#define STRING_SIZE 0x51F7C2U
 #define MAX_FIELDS 512
 #define MAX_ENTITIES 8192
 #define MAX_DUMPS 64
@@ -1010,8 +1011,8 @@ static int scan_named_classes(void)
         class_candidate_caps[i] = 0;
     }
 
-    const ULONGLONG name_begin = META_BASE + 0x125DC8ULL;
-    const ULONGLONG name_end = META_BASE + 0x680925ULL;
+    const ULONGLONG name_begin = META_BASE + STRING_OFFSET;
+    const ULONGLONG name_end = name_begin + STRING_SIZE;
     const ULONGLONG ceiling = 0x00007FFFFFFF0000ULL;
     ULONGLONG address = 0x10000;
     MEMORY_BASIC_INFORMATION mbi;
@@ -1194,8 +1195,8 @@ static int verify_candidate(ClassCandidate *candidate, const char *expected,
     ULONGLONG image = 0, name_ptr = 0, ns_ptr = 0;
     UCHAR raw_name[40];
     char namespaze[128];
-    ULONGLONG string_begin = META_BASE + 0x125DC8ULL;
-    ULONGLONG string_end = META_BASE + 0x680925ULL;
+    ULONGLONG string_begin = META_BASE + STRING_OFFSET;
+    ULONGLONG string_end = string_begin + STRING_SIZE;
     int ok = !(candidate->address & 7) &&
         read_u64(candidate->address, &image) && canonical(image) &&
         read_u64(candidate->address + 0x10, &name_ptr) &&
@@ -1798,8 +1799,8 @@ static int scan_entity_class_candidates(void)
     if (!process) process = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, pid);
     if (!process) return 0;
     ULONGLONG address = 0x10000, ceiling = 0x00007FFFFFFF0000ULL;
-    const ULONGLONG name_begin = META_BASE + 0x125DC8ULL;
-    const ULONGLONG name_end = META_BASE + 0x680925ULL;
+    const ULONGLONG name_begin = META_BASE + STRING_OFFSET;
+    const ULONGLONG name_end = name_begin + STRING_SIZE;
     MEMORY_BASIC_INFORMATION mbi;
     log_line("[2] Runtime entity-class scan: committed PAGE_READWRITE regions, V aligned, exact metadata name and namespace pair.");
     while (address < ceiling) {

@@ -1,12 +1,14 @@
-﻿param([string]$LoaderCpp)
-$content = Get-Content $LoaderCpp -Raw
-if ($content -match '#define LOADER_VERSION\s+"(\d+)\.(\d+)\.(\d+)"') {
+﻿param(
+    [string]$VersionH   # path to overlay-source/version.h (single source of truth)
+)
+$content = Get-Content $VersionH -Raw
+if ($content -match '#define RR_VERSION\s+"(\d+)\.(\d+)\.(\d+)"') {
     $maj = $Matches[1]; $min = $Matches[2]; $patch = [int]$Matches[3] + 1
     $newVer = "$maj.$min.$patch"
-    $content = $content -replace '#define LOADER_VERSION\s+"[\d.]+"', "#define LOADER_VERSION    `"$newVer`""
-    Set-Content $LoaderCpp $content -Encoding UTF8
+    $content = $content -replace '#define RR_VERSION\s+"[\d.]+"', "#define RR_VERSION `"$newVer`""
+    Set-Content $VersionH $content -Encoding UTF8
     Write-Output $newVer
 } else {
-    Write-Error "LOADER_VERSION not found in $LoaderCpp"
+    Write-Error "RR_VERSION not found in $VersionH"
     exit 1
 }

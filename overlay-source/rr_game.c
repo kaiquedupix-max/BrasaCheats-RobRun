@@ -127,6 +127,7 @@ typedef struct {
     int64_t  public_id;
     int      armor, crouch, local;
     int      public_id_known, same_party;
+    int      party_health;
     int      inveh, vehicle_id;
     float    dist;
     char     role[20];
@@ -628,6 +629,7 @@ static void fill_entry(ENT_CACHE* c, uint64_t p) {
     c->obj = p;
     c->armor = -1;
     c->crouch = -1;
+    c->party_health = -1;
     c->vehicle_id = -1;
     c->local = PL(rr_u64(p + RR_OFF_CHAR_PBM));
 
@@ -1350,10 +1352,15 @@ static int party_id_wrapper(uint64_t wrapper,int32_t* out) {
  * teammates. Public ids stay as a secondary link and are never guessed. */
 static void cache_party_relationships(ENT_CACHE* stage,int count) {
     unsigned char matched[RR_MAX_PLAYERS]={0};
+    int32_t health_values[RR_MAX_PLAYERS];
     uint64_t battle=g_battle,global=0,party=0,members=0,entries=0;
     int local_index=-1,local_found=0,member_count=0;
 
-    for(int i=0;i<count;++i)stage[i].same_party=0;
+    for(int i=0;i<RR_MAX_PLAYERS;++i)health_values[i]=-1;
+    for(int i=0;i<count;++i) {
+        stage[i].same_party=0;
+        stage[i].party_health=-1;
+    }
     for(int i=0;i<count;++i) {
         if(!stage[i].local)continue;
         if(local_index>=0)return;
@@ -1378,7 +1385,7 @@ static void cache_party_relationships(ENT_CACHE* stage,int count) {
     const uint64_t local_obj=stage[local_index].obj;
     for(int i=0;i<member_count;++i) {
         unsigned char row[0x18];
-        int32_t hash=0,entity_id=-1;
+        int32_t hash=0,entity_id=-1,entity_health=-1;
         int64_t key=0;
         uint64_t value=0,character=0;
         if(!rr_read(entries+(uint64_t)i*0x18,row,sizeof(row)))return;
@@ -1394,16 +1401,27 @@ static void cache_party_relationships(ENT_CACHE* stage,int count) {
             if(u_is(candidate,"BattleCharacterModel"))character=candidate;
         } else if(u_is(info,"PartyMemberBattleDataModel")) {
             const uint64_t data=rr_u64(info+0x10);
-            if(u_is(data,"BattlePartyMemberData"))
+            if(u_is(data,"BattlePartyMemberData")) {
                 party_id_wrapper(rr_u64(data+0x40),&entity_id);
+                const uint64_t health_data=rr_u64(data+RR_OFF_PARTY_MEMBER_HEALTH);
+                if(u_is(health_data,"IntData")) {
+                    int32_t value=-1;
+                    if(rr_read(health_data+RR_OFF_PRIM_VALUE,&value,sizeof(value))&&
+                       value>=0&&value<=10000)
+                        entity_health=value;
+                }
+            }
         }
         if(character&&character==local_obj)local_found=1;
         if(entity_id>=0&&entity_id==stage[local_index].id)local_found=1;
         for(int j=0;j<count;++j) {
+            const int id_match=entity_id>=0&&stage[j].id==entity_id;
             if((character&&stage[j].obj==character)||
-               (entity_id>=0&&stage[j].id==entity_id)||
+               id_match||
                (stage[j].public_id_known&&key>0&&stage[j].public_id==key))
                 matched[j]=1;
+            if(id_match&&entity_health>=0)
+                health_values[j]=entity_health;
         }
     }
     if(!local_found||g_battle!=battle||
@@ -1414,6 +1432,7 @@ static void cache_party_relationships(ENT_CACHE* stage,int count) {
 
     for(int i=0;i<count;++i) {
         if(matched[i])stage[i].same_party=1;
+        if(health_values[i]>=0)stage[i].party_health=health_values[i];
         for(int j=0;j<i;++j) {
             if(stage[i].public_id_known&&stage[j].public_id_known&&
                stage[i].public_id==stage[j].public_id) {
@@ -1702,7 +1721,7 @@ static void cache_mesh_views(ENT_CACHE* stage, int count) {
             stage[j].mesh_h = hierarchy; memcpy(stage[j].mesh_idx, indices, sizeof(indices));
             memcpy(stage[j].mesh_native,natives,sizeof(natives));
             stage[j].mesh_view_at = GetTickCount();
-            if ((br_get()->show_skeleton || br_get()->cham_on || br_get()->aa_on) && (!stage[j].local || br_get()->show_self)) {
+            if ((br_get()->show_skeleton || br_get()->cham_on) && (!stage[j].local || br_get()->show_self)) {
                 const ENT_CACHE* old=NULL;
                 for (int q=0;q<previous_count;++q)
                     if (previous[q].obj==stage[j].obj && previous[q].mesh_h==hierarchy && previous[q].cham_ready) { old=&previous[q]; break; }
@@ -3804,7 +3823,7 @@ static void filter_arm_branches(const ENT_CACHE* e,MOTION* motion,MESH_TRS* trs,
 static int build_mesh_bones(const ENT_CACHE* e, RR_PLAYER* p, DWORD now) {
     static int mesh_batch_state;
     if (!PL(e->mesh_h)) return 0;
-    int use_cache=(br_get()->show_skeleton || br_get()->cham_on || br_get()->aa_on) && !p->local;
+    int use_cache=(br_get()->show_skeleton || br_get()->cham_on) && !p->local;
     MOTION* motion=use_cache ? motion_slot(e->obj) : NULL;
     RR_V3 origin=p->pos;
     if (!p->inveh && motion && motion->mesh_valid && motion->mesh_h==e->mesh_h &&
@@ -4051,20 +4070,20 @@ static int read_camera(RR_CAMERA* cam) {
             memcpy(&cam->right, buf + (RR_OFF_CAM_RIGHT - RR_OFF_CAM_POS), sizeof(RR_V3));
             memcpy(&cam->up, buf + (RR_OFF_CAM_UP - RR_OFF_CAM_POS), sizeof(RR_V3));
             cam->fov = g_fov;
-            /* CinemachineBrain.CurrentCameraState.Lens.FieldOfView is the
-             * blended vertical FOV, including aiming and camera transitions. */
+            /* In the 2026-12-18 v39 dump, m_CameraState is inline at +0x90
+             * and Lens.FieldOfView is at state offset 0. Read the current
+             * blended lens directly; RawPosition is a different pose stage
+             * and must not gate FOV updates during camera corrections. */
             uint64_t aim = g_aim_updater;
             if (PL(aim) && PL(g_battle) && rr_u64(g_battle+RR_OFF_BATTLE_WORLD)==g_world &&
                 rr_u64(aim+RR_OFF_AIM_BATTLE)==g_battle && class_named(rr_u64(aim),"BattleAimTargetUpdater")) {
                 uint64_t brain = rr_u64(aim+RR_OFF_AIM_BRAIN);
-                float fov = 0; RR_V3 raw;
+                float fov = 0;
                 if (PL(brain) && class_named(rr_u64(brain),"CinemachineBrain") &&
-                    rr_read(brain+0xB0,&fov,sizeof(fov)) && rr_read(brain+0xFC,&raw,sizeof(raw)) &&
-                    isfinite(fov) && fov>10.0f && fov<170.0f &&
-                    isfinite(raw.x) && isfinite(raw.y) && isfinite(raw.z)) {
-                    float dx=raw.x-cam->pos.x, dy=raw.y-cam->pos.y, dz=raw.z-cam->pos.z;
-                    if (dx*dx+dy*dy+dz*dz < 25.0f) cam->fov=fov;
-                }
+                    rr_read(brain + RR_BUILD_CINEMACHINE_BRAIN_STATE +
+                            RR_BUILD_CAMERA_STATE_LENS_FOV, &fov, sizeof(fov)) &&
+                    isfinite(fov) && fov > 10.0f && fov < 170.0f)
+                    cam->fov = fov;
             }
             cam->valid = 1;
             cam->model_source = g_cam_obj;
@@ -4385,6 +4404,47 @@ static int apply_hide_signals(RR_PLAYER* out,int count,int max,uint64_t world,
     return count;
 }
 
+/* CharacterOverlayModel.<Status> is the state the game's own HUD draws:
+ * 3 = Knockout, 4 = Revive (both downed), 5 = Death; other values are alive.
+ * The legacy verified build used this same OverlayModel dictionary keyed by
+ * entity id, so it gives a clock-independent route for "Ignorar derrubados"
+ * when the common-data timestamps are absent or in another clock domain. */
+#define RR_MAX_OVERLAY_STATUS 256
+typedef struct { int32_t id, status; } OVERLAY_STATUS_ENTRY;
+static int overlay_status_read(OVERLAY_STATUS_ENTRY* out, int max) {
+    if (!out || max <= 0 || !u_is(g_battle_model, "BattleModel")) return 0;
+    uint64_t model = rr_u64(g_battle_model + RR_BUILD_BATTLE_OVERLAY_MODEL);
+    if (!u_is(model, "OverlayModel")) return 0;
+    uint64_t dict = rr_u64(model + RR_BUILD_OVERLAY_DICT);
+    int n = 0; uint64_t entries = 0;
+    if (!rr_hide_dictionary(dict, &n, &entries) || n <= 0) return 0;
+    int count = 0;
+    for (int i = 0; i < n && count < max; ++i) {
+        uint8_t row[0x18]; int32_t hash, id = -1;
+        uint64_t slot = 0, record = 0;
+        if (!rr_read(entries + (uint64_t)i * 0x18, row, sizeof(row))) return count;
+        memcpy(&hash, row, 4);
+        if (hash < 0) continue;
+        memcpy(&slot, row + 8, 8);
+        memcpy(&record, row + 0x10, 8);
+        if (!PL(slot) || !PL(record) ||
+            !u_is(slot, "BattleCharacterSlotModel") ||
+            !u_is(record, "CharacterOverlayModel")) continue;
+        uint64_t data = rr_u64(slot + RR_OFF_SLOT_DATA);
+        if (!u_is(data, "BattleCharacterSlotData")) continue;
+        uint64_t value = rr_u64(data + RR_OFF_SLOT_ENTITY_ID);
+        if ((!u_is(value, "BattleEntityIdData") && !u_is(value, "IntData")) ||
+            !rr_read(value + 0x18, &id, sizeof(id)) || id < 0) continue;
+        int32_t status = -1;
+        if (!rr_read(record + RR_BUILD_OVERLAY_STATUS, &status, sizeof(status)) ||
+            status < 0 || status > 9) continue;
+        out[count].id = id;
+        out[count].status = status;
+        ++count;
+    }
+    return count;
+}
+
 static int snapshot_read(RR_PLAYER* out, int max, RR_CAMERA* cam) {
     if (!out || max <= 0) return 0;
     BR_Config* cfg = br_get();
@@ -4442,7 +4502,18 @@ static int snapshot_read(RR_PLAYER* out, int max, RR_CAMERA* cam) {
     wall_ticks.HighPart = wall_time.dwHighDateTime;
     int64_t unix_ms = wall_ticks.QuadPart >= 116444736000000000ULL ?
         (int64_t)((wall_ticks.QuadPart - 116444736000000000ULL) / 10000ULL) : 0;
-    static const RR_TARGET_STATE_IO state_io = { rr_u64, u_is, rr_read, u_string };
+    static const RR_TARGET_STATE_IO state_io = { rr_u64, u_is, rr_read };
+    static OVERLAY_STATUS_ENTRY overlay_status[RR_MAX_OVERLAY_STATUS];
+    static int noverlay_status = 0;
+    static DWORD overlay_status_stamp = 0;
+    static uint64_t overlay_status_world = 0;
+    if (overlay_status_world != g_world || !overlay_status_stamp ||
+        tnow - overlay_status_stamp >= 250) {
+        overlay_status_world = g_world;
+        overlay_status_stamp = tnow;
+        noverlay_status = overlay_status_read(overlay_status,
+            RR_MAX_OVERLAY_STATUS);
+    }
 
     const ENT_CACHE* local = NULL;
     for (int i = 0; i < n; ++i) {
@@ -4472,14 +4543,60 @@ static int snapshot_read(RR_PLAYER* out, int max, RR_CAMERA* cam) {
         p->id = snap[i].id;
         if (snap[i].cham_ready) p->cham_rig = snap[i].cham_native[0];
         p->health = -1;
+        p->health_max = 0;
         /* Aim eligibility needs health even when its label is hidden. */
         {
+            if (cfg->show_health) {
+                uint64_t config = rr_u64(snap[i].obj + RR_OFF_CHAR_CONFIG);
+                int32_t maximum = 0;
+                if (u_is(config, "BattleCharacterConfig") &&
+                    rr_read(config + RR_OFF_CONFIG_MAX_HEALTH, &maximum, sizeof(maximum)) &&
+                    maximum >= 1 && maximum <= 10000)
+                    p->health_max = maximum;
+            }
+
+            int health_found = 0;
+            uint64_t private_model = rr_u64(snap[i].obj + RR_OFF_CHAR_PRIVATE);
+            if (u_is(private_model, "BattleCharacterPrivateModel")) {
+                uint64_t health_model =
+                    rr_u64(private_model + RR_OFF_PRIVATE_HEALTH_MODEL);
+                if (u_is(health_model, "HealthModel")) {
+                    uint64_t health_data = rr_u64(health_model + RR_OFF_HEALTH_VALUE);
+                    int32_t value = -1;
+                    if (u_is(health_data, "IntData") &&
+                        rr_read(health_data + RR_OFF_PRIM_VALUE, &value, sizeof(value)) &&
+                        value >= 0 && value <= 10000) {
+                        p->health = value;
+                        health_found = 1;
+                    }
+                    if (cfg->show_health) {
+                        int32_t maximum = 0;
+                        if (rr_read(health_model + RR_OFF_HEALTH_MAX,
+                                    &maximum, sizeof(maximum)) &&
+                            maximum >= 1 && maximum <= 10000)
+                            p->health_max = maximum;
+                    }
+                }
+            }
+
             uint64_t data = rr_u64(snap[i].obj + RR_OFF_CHAR_DATA);
             uint64_t private_data = PL(data) ? rr_u64(data + RR_OFF_DATA_PRIVATE) : 0;
-            if (u_is(private_data, "BattleCharacterPrivateData")) {
+            if (!health_found && u_is(private_data, "BattleCharacterPrivateData")) {
                 uint64_t health = rr_u64(private_data + RR_OFF_PRIVATE_HEALTH); int32_t value = -1;
                 if (u_is(health, "IntData") && rr_read(health + RR_OFF_PRIM_VALUE, &value, sizeof value) &&
-                    value >= 0 && value <= 10000) p->health = value;
+                    value >= 0 && value <= 10000) {
+                    p->health = value;
+                    health_found = 1;
+                }
+            }
+            if (!health_found && snap[i].party_health >= 0) {
+                p->health = snap[i].party_health;
+                health_found = 1;
+            }
+            if (p->health >= 0) {
+                if (p->health_max < 1)
+                    p->health_max = p->health <= 100 ? 100 : p->health;
+                if (p->health_max < p->health) p->health_max = p->health;
             }
         }
         /* The generated IsDead field is a managed bool payload, not a byte
@@ -4494,7 +4611,28 @@ static int snapshot_read(RR_PLAYER* out, int max, RR_CAMERA* cam) {
         }
         RR_TARGET_STATE target_state = rr_target_state(p->addr, unix_ms, &state_io);
         if (target_state.dead_known) p->dead = target_state.dead;
-        if (target_state.down_known) p->down = target_state.down;
+        p->down_known = target_state.down_known;
+        p->down_diag = target_state.diag;
+        if (target_state.down_known) {
+            p->down = target_state.down;
+            p->down_sources = target_state.down_sources;
+            p->down_end_source = target_state.end_ts_source;
+            p->down_end_ts = target_state.end_ts;
+        }
+        if (noverlay_status > 0) {
+            for (int s = 0; s < noverlay_status; ++s) {
+                if (overlay_status[s].id != p->id) continue;
+                const int st = overlay_status[s].status;
+                p->down_known = 1;
+                p->down_diag |= RR_DOWN_DIAG_OVERLAY_STATUS;
+                p->down_sources |= RR_DOWN_SOURCE_OVERLAY_STATUS;
+                p->down_end_source = RR_DOWN_SOURCE_OVERLAY_STATUS;
+                if (st == 3 || st == 4) p->down = 1;
+                else if (st == 5) { p->dead = 1; p->down = 0; }
+                else p->down = 0;
+                break;
+            }
+        }
         p->armor = snap[i].armor;
         p->crouch = snap[i].crouch;
         p->local = snap[i].local;
@@ -4579,14 +4717,14 @@ static int snapshot_read(RR_PLAYER* out, int max, RR_CAMERA* cam) {
             }
         }
 
-        if (!p->hidden_in_object && (cfg->show_skeleton || cfg->aa_on) && snap[i].skel) {
+        if (!p->hidden_in_object && cfg->show_skeleton && snap[i].skel) {
             int nb = build_bones(snap[i].skel, f[4], p->pos.x, p->pos.y, p->pos.z, p->bone);
             p->nbones = (nb > 0 && nb <= RR_MAX_BONES) ? nb : 0;
             if (p->nbones) memcpy(p->bone_group, g_skelcfg.group, sizeof(p->bone_group));
         }
         int mesh_ok=0;
-        if (!p->hidden_in_object && (cfg->enabled || cfg->aa_on) && snap[i].mesh_h &&
-            (!p->inveh || cfg->show_skeleton || cfg->cham_on || cfg->aa_on)) {
+        if (!p->hidden_in_object && cfg->enabled && snap[i].mesh_h &&
+            (!p->inveh || cfg->show_skeleton || cfg->cham_on)) {
             /* A malformed or recycled rig must not suppress every ESP marker. */
             if (g_pose_diag_enabled && !p->local) ++g_pose_diag.attempts;
             __try { mesh_ok=build_mesh_bones(&snap[i],p,pose_now); }
@@ -4595,7 +4733,7 @@ static int snapshot_read(RR_PLAYER* out, int max, RR_CAMERA* cam) {
         }
         else if (g_pose_diag_enabled && !p->local && !p->hidden_in_object && !snap[i].mesh_h) ++g_pose_diag.missing_rig;
         if (!mesh_ok && !p->hidden_in_object && !p->local &&
-            (cfg->show_skeleton || cfg->cham_on || cfg->aa_on)) {
+            (cfg->show_skeleton || cfg->cham_on)) {
             mesh_ok = reuse_mesh_pose(&snap[i], m, p, sampled_pos, pose_now);
             if (g_pose_diag_enabled && mesh_ok) ++g_pose_diag.reused_mesh;
         }
@@ -4608,7 +4746,7 @@ static int snapshot_read(RR_PLAYER* out, int max, RR_CAMERA* cam) {
             p->head.x=p->bone[6][0]; p->head.y=p->bone[6][1]; p->head.z=p->bone[6][2];
         }
         /* Retain the last rendered pose through a brief read gap. */
-        if (!p->hidden_in_object && (cfg->cham_on || cfg->aa_on) && !p->local && !p->cham_valid) {
+        if (!p->hidden_in_object && cfg->cham_on && !p->local && !p->cham_valid) {
             reuse_cham_pose(&snap[i], m, p, sampled_pos, pose_now);
             if (g_pose_diag_enabled && p->cham_valid) ++g_pose_diag.reused_cham;
         }

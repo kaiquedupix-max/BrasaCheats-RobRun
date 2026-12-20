@@ -3,7 +3,7 @@
 #include "rr_build_offsets.h"
 #include <stdint.h>
 /* Core Game -> GameModel -> BattleModel links are verified against the
- * 2026-12-13 metadata-v39 dump. Accept only class-checked, ownership-checked,
+ * 2026-12-18 metadata-v39 dump. Accept only class-checked, ownership-checked,
  * stable read-only chains. */
 typedef uint64_t (*RR_LINK_READ)(uint64_t);
 typedef int (*RR_LINK_TYPE)(uint64_t, const char*);

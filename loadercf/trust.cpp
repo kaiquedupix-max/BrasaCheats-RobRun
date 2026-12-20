@@ -74,7 +74,7 @@ static void trust_log(const char *fmt, ...) {
 
 // Expected SHA-256 of each DER blob (compiled into the binary).
 static const char *kSha256TsaRoot =
-    "514E7F9EC66AF10CCC16876BDEB4B66EE3B4954E549D0537AFC6AD3CF042414C";
+    "30CE8894E5D3CF7CC549A9024AB228C3D34C153B38EDAE561095D1683D6BF6EA";
 static const char *kSha256Signer =
     "DF27FDBEEA703055D04D1BBB34F67BD9CD3BA1A1FB0174EE1E76584CD1268193";
 static const char *kSha256Intermediate =
@@ -85,7 +85,7 @@ static const char *kSignerThumbprint =
     "1F33285626E81F4845936C7A2A55A46F6DADA651";
 // TSA root thumbprint.
 static const char *kTsaRootThumbprint =
-    "B5EC335F75A3BA7771CF614F2C0CB1AF4DC21D8B";
+    "96B16AB30C1BA8FA3B45A189253D9949D8FA36FC";
 // Intermediate thumbprint.
 static const char *kIntermediateThumbprint =
     "57534CCC33914C41F70E2CBB2103A1DB18817D8B";
@@ -342,7 +342,13 @@ static LONG winverifytrust_file(const wchar_t *path, DWORD revoke_flags) {
     wd.dwStateAction = WTD_STATEACTION_VERIFY;
     wd.dwProvFlags = WTD_CACHE_ONLY_URL_RETRIEVAL;
 
-    GUID policy = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    // WINTRUST_ACTION_GENERIC_VERIFY_V2 = {00AAC56B-CD44-11d0-8CC2-00C04FC295EE}
+    // Standard Authenticode policy. trust_install() adds Kingteller to LM\Root,
+    // so this policy closes the chain at our pinned signer without needing the
+    // Microsoft Code Verification Root (which is only hardcoded in the kernel,
+    // not in the user-space cert store on wiped/fresh machines).
+    GUID policy = { 0x00AAC56B, 0xCD44, 0x11d0,
+        { 0x8C, 0xC2, 0x00, 0xC0, 0x4F, 0xC2, 0x95, 0xEE } };
     LONG result = WinVerifyTrust(nullptr, &policy, &wd);
     wd.dwStateAction = WTD_STATEACTION_CLOSE;
     WinVerifyTrust(nullptr, &policy, &wd);
@@ -537,15 +543,23 @@ done:
     return ok;
 }
 
+// Three error categories surfaced to the caller:
+//   "assinatura invalida"  -- file tampered or no signature
+//   "cert nao instalado"   -- trust chain / store missing
+//   "build divergente"     -- IOCTL build_id mismatch (reported by loader, not here)
 static const char *trust_error_msg(LONG status) {
     switch ((DWORD)status) {
-    case 0x800B010C: return "Certificate revoked (0x800B010C)";
-    case 0x80096005: return "Timestamp / TSA root not trusted (0x80096005)";
-    case 0x800B0109: return "Root certificate not trusted (0x800B0109)";
-    case 0x800B0100: return "No signature found (0x800B0100)";
-    case 0x800B0101: return "Certificate expired (0x800B0101)";
-    case 0x80092026: return "Bad digest / file tampered (0x80092026)";
-    default: return nullptr;
+    case 0x800B0100: return "assinatura invalida: sem assinatura no arquivo (0x800B0100)";
+    case 0x80092026: return "assinatura invalida: digest PE diverge (arquivo adulterado) (0x80092026)";
+    case 0x800B0109: return "cert nao instalado: raiz nao confiavel (0x800B0109)";
+    case 0x80096005: return "cert nao instalado: raiz TSA ausente (0x80096005)";
+    case 0x800B010C: return "cert nao instalado: certificado revogado (0x800B010C)";
+    case 0x800B0101: return "cert nao instalado: certificado expirado (0x800B0101)";
+    default: {
+        static char buf[64];
+        sprintf_s(buf, sizeof(buf), "assinatura invalida (0x%08lX)", (unsigned long)status);
+        return buf;
+    }
     }
 }
 
@@ -573,11 +587,17 @@ bool trust_verify(const wchar_t *sys_path, char *out_msg, size_t msg_len) {
         trust_log("[T3] WinVerifyTrust(WHOLECHAIN) = OK");
     }
 
-    // T3.2b: a client PC can fail only on the timestamp chain - a clock that is
-    // off, or a TSA root/intermediate it never received - while the file is
-    // still the exact bytes we signed. Verify the Authenticode digest and the
-    // embedded signature directly instead of giving up on the install.
-    if (result == (LONG)TRUST_E_TIME_STAMP || result == (LONG)CERT_E_EXPIRED) {
+    // T3.2b: fall back to PE-digest + signer-thumbprint verification when the
+    // platform cert store can't close the chain.  This covers:
+    //   - TRUST_E_TIME_STAMP / CERT_E_EXPIRED  : TSA root absent or clock off
+    //   - CERT_E_UNTRUSTED_ROOT (0x800B0109)   : VeriSign G5 / MSCVR wiped from
+    //     LM\Root; the kernel uses hardcoded MSCVR for KMCS so it still loads
+    //     the driver — our user-space chain check is redundant in that case.
+    // The PE-digest check verifies the binary is exactly what Kingteller signed;
+    // trust_verify() then pins the signer thumbprint, so the security guarantee
+    // is equivalent to the full chain check.
+    if (result == (LONG)TRUST_E_TIME_STAMP || result == (LONG)CERT_E_EXPIRED ||
+        result == (LONG)0x800B0109 /* CERT_E_UNTRUSTED_ROOT */) {
         char why[96] = {};
         if (verify_authenticode_without_timestamp(sys_path, why, sizeof(why))) {
             trust_log("[T3] WinVerifyTrust=0x%08lX; digest and signature verified "

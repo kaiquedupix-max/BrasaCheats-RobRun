@@ -1,8 +1,7 @@
-/* robrun_offsets.h - instance field offsets for the 2026-12-13 build.
- * Re-verified against a fresh IL2CPP dump (metadata 39) on 2026-12-13; every
- * entry below matched the installed GameAssembly except where noted in
- * robrun_sdk_offsets.h. rr_build_offsets.h still supplies the static-field
- * RVAs, which a dump does not expose.
+/* robrun_offsets.h - instance field offsets for the 2026-12-18 build.
+ * Re-verified against a fresh IL2CPP dump (metadata 39) on 2026-12-18; every
+ * entry below matched the installed GameAssembly. Static-field RVAs remain
+ * disabled in rr_build_offsets.h until re-derived for this exact binary.
  */
 #ifndef ROBRUN_OFFSETS_H
 #define ROBRUN_OFFSETS_H
@@ -18,6 +17,7 @@
 #define RR_OFF_CHAR_REPL_TRANSFORM  0x60u   /* BattleCharacterModel.ReplicatedTransform */
 #define RR_OFF_CHAR_ISDEAD          0xF0u   /* BattleCharacterModel.IsDead */
 #define RR_OFF_CHAR_PRIVATE         0x10u   /* BattleCharacterModel.PrivateModel */
+#define RR_OFF_PRIVATE_HEALTH_MODEL 0x1B0u  /* BattleCharacterPrivateModel.Health */
 #define RR_OFF_CTM_X                0x10u   /* CharacterTransformModel.X */
 #define RR_OFF_CTM_Y                0x14u   /* CharacterTransformModel.Y */
 #define RR_OFF_CTM_Z                0x18u   /* CharacterTransformModel.Z */
@@ -57,6 +57,8 @@
 #define RR_OFF_HEALTH_VALUE         0x10u   /* HealthModel._health */
 #define RR_OFF_HEALTH_DEAD          0x18u   /* HealthModel._isDead */
 #define RR_OFF_HEALTH_MAX           0x20u   /* HealthModel._maxAmount */
+#define RR_OFF_CONFIG_MAX_HEALTH    0x28u   /* BattleCharacterConfig.MaxHealth */
+#define RR_OFF_PARTY_MEMBER_HEALTH  0x50u   /* BattlePartyMemberData.Health */
 
 /* Static-field globals (module RVA of a class-info slot). Old-build candidates
  * are deliberately disabled until they are re-derived for this exact binary. */

@@ -1,12 +1,19 @@
 # ROB RUN Stage 21 source and function map
 
-This follows the current build graph. It names public entry points and important reader/writer stages; tiny bounds, formatting, logging, and cache helpers are grouped by purpose.
+> **Scope note (2026-12-14):** this map describes the parallel
+> `recon/stage21/overlay.cpp` + `recon/stage21/lib/` implementation. The root
+> `build_loader.bat` currently builds `overlay-source/` via
+> `overlay-source/build_port.bat`; the similarly named Stage 21 output path is
+> only the output filename. See `AI_PROJECT_GUIDE.md` for the active root build
+> graph and the distinction between these source trees.
+
+This follows the parallel Stage 21 build graph in `recon/stage21/build.bat`. It names public entry points and important reader/writer stages; tiny bounds, formatting, logging, and cache helpers are grouped by purpose.
 
 ## Data flow
 
 ```text
 loader/loader.cpp
-  -> trust.cpp + SCM driver install/start/version check (RtcIo build 4089)
+  -> trust.cpp + SCM driver install/start/version check (RtcIo build 4091)
   -> wait for game and launch resource-104 overlay
        snapshot_writer.c (includes live_verified_reader_stage20.c)
          -> validate local metadata and live metadata base

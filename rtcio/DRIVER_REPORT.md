@@ -3,9 +3,9 @@
 ## Scope and method
 
 This report describes the code in `rtcio.c` and the shared interface in
-`rtcio_abi.h`. It is a static source review; I did not load the driver, execute
-it, or verify the hard-coded MouClass layouts against a particular Windows
-build. Line references below refer to the checked-in source as inspected.
+`rtcio_abi.h`. The 2026-12-14 crash finding below is based on the matching
+build-4091 PDB and minidump. The source mitigation is an offline change; the
+driver has not been loaded or runtime-tested.
 
 ## Executive summary
 
@@ -14,14 +14,14 @@ alias `\\.\RtcIo`. Its IOCTL interface provides:
 
 1. Process inspection: query a process image base and loaded modules, read a
    bounded range of process memory, and hash a PE image's `.text` section.
-2. Mouse input injection: either call a discovered MouClass service callback
-   or write input into an undocumented MouClass queue.
+2. Mouse-input IOCTLs remain in the ABI, but build 4092 source rejects all of
+   them with `STATUS_NOT_SUPPORTED` before either legacy MouClass path runs.
 3. A trace operation: queue a user-mode APC to a target process thread. The
    APC stub calls a caller-supplied function pointer with a prepared
    intersection query, then returns the function's Boolean result and a hit
    point.
-4. Diagnostics: report driver build/hash information, queue capacity, and a
-   64 KiB in-memory ring log.
+4. Diagnostics: report driver build/hash information and a 64 KiB in-memory
+   ring log. Queue-capacity inspection is disabled with input injection.
 
 The device ACL grants generic access to `SYSTEM` and built-in Administrators.
 All IOCTLs are nevertheless declared `FILE_ANY_ACCESS`; the ACL is therefore
@@ -34,6 +34,79 @@ extensions, PEB loader-list layouts, and APC-related declarations. The code
 contains pointer and exception checks, but these do not make those layouts
 stable across Windows versions.
 
+## 2026-12-14 crash finding and source mitigation
+
+The `121426-5375-01.dmp` triage dump reports bugcheck `0x50` in the loaded
+`nvvhci.sys` image at offset `+0x3204`. The image timestamp matches build 4091,
+and the matching private PDB resolves the fault to
+`RtcioFindService+0x274`, `rtcio.c:720`:
+
+```c
+isClass = (candidate->DriverObject == mouDrv) && ...
+```
+
+`candidate` came from scanning pointer-sized values across a port driver's
+device extension (`rtcio.c:703-708`). The faulting register held
+`ffffd180`d9e3f000, and the attempted read was at `candidate + 8`. This
+confirms that the scan treated an arbitrary extension value as a live
+`DEVICE_OBJECT`; the surrounding `__try` did not contain this occurrence.
+Adding an address-validity probe would not establish object type, mapping
+stability, or lifetime, so the source fix does not add another pointer check.
+
+Build 4092 source returns `STATUS_NOT_SUPPORTED` for `INJECT`,
+`QUEUE_CAPACITY`, `INJECT_BUFFERED`, `INJECT_EX`, and `RESELECT` before any
+MouClass discovery or queue access. The old callback scanner and direct-queue
+implementation are therefore unreachable through the device IOCTL interface.
+The supported architectural replacement would be a filter driver that
+captures `CONNECT_DATA` while handling `IOCTL_INTERNAL_MOUSE_CONNECT` and
+maintains valid references through teardown; this patch does not implement
+that filter.
+
+This is consistent with Microsoft's documented MouClass contract:
+[`IOCTL_INTERNAL_MOUSE_CONNECT`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/kbdmou/ni-kbdmou-ioctl_internal_mouse_connect)
+is the connect request where a filter saves the supplied `CONNECT_DATA` and
+substitutes its own connection, while
+[`MouseClassServiceCallback`](https://learn.microsoft.com/en-us/previous-versions/ff542394(v=vs.85))
+is called by the port driver's ISR completion path. Neither document describes
+scanning arbitrary device-extension memory or invoking the discovered callback
+from a general user-request dispatch routine.
+
+The earlier `121426-5421-01.dmp` is a `0xE1`
+(`WORKER_THREAD_RETURNED_AT_BAD_IRQL`) report. Its work item has a non-null
+unload context, and the `nt!IopLoadUnloadDriver` disassembly takes the branch
+that calls `DriverObject->DriverUnload`. The saved IRQL is 1 (APC_LEVEL), and
+the loaded `nvvhci.sys` timestamp/checksum match the signed build-4090 image.
+
+The build-4090 image's `DriverUnloadDummy` disassembly shows it acquiring
+`g_mc_direct_mtx` and then `g_mc_init_mtx`, but releasing direct before init.
+Microsoft documents that fast-mutex release restores the IRQL saved by that
+mutex and that fast mutexes should be released in reverse acquisition order.
+If both try-acquires succeeded, the old sequence leaves IRQL at APC_LEVEL,
+which exactly matches this bugcheck. The minidump did not retain the try-acquire
+results or the target `DRIVER_OBJECT` page, so the conditional execution and
+callback target cannot be independently confirmed from the dump.
+
+Build 4092 source now releases init before direct. This fixes the identified
+IRQL leak in the source, but remains offline/unverified on a running system.
+See Microsoft's
+[`ExReleaseFastMutex`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exreleasefastmutex)
+contract.
+
+The 2026-12-15 minidumps (`121526-5515-01.dmp`, `121526-5468-01.dmp`, and
+`121526-5500-01.dmp`) report the same `0xE1` / `nt!IopLoadUnloadDriver` failure
+with `IRQL=1` and the signed build-4090 image timestamp/checksum during game
+close. The loader's old runtime/cleanup paths requested `SERVICE_CONTROL_STOP`,
+which is the direct trigger for that unload. Loader v1.0.108 now refuses
+`SERVICE_CONTROL_STOP` everywhere (`stop_service_once()` is a logging no-op),
+removes the reboot-prompt states, and on game/loader exit finalizes only the
+overlay child and its device handle; the demand-start service stays loaded
+until Windows reboots. This is a loader-side mitigation and remains offline
+only; it does not repair the signed image.
+
+This is a source-level mitigation only. The signed build-4090 image embedded
+in the loader and installed on the machine remains unchanged; it must not be
+treated as fixed or safe to run.
+
 ## Driver lifecycle and data flow
 
 1. `DriverEntry` accepts the normal Windows driver-entry path, or two
@@ -45,9 +118,8 @@ stable across Windows versions.
 3. `DriverDispatch` completes create/close requests and routes device-control
    requests to `HandleIoctl`. Read/write IRPs and other major functions are not
    implemented.
-4. Mouse callback discovery is lazy: `IOCTL_RTCIO_INJECT` calls
-   `RtcioEnsureInit`, which retries `RtcioFindService` until discovery
-   succeeds. The direct-queue injection path resolves its device separately.
+4. Build 4092 source rejects the legacy mouse-input IOCTLs before callback
+   discovery or direct-queue resolution can run.
 5. `DriverUnloadDummy` unregisters notifications, releases cached object
    references and registered process references, removes the alias if it still
    points to this device, and deletes the device object.
@@ -56,7 +128,8 @@ stable across Windows versions.
 
 `rtcio_abi.h` defines the IOCTL numbers with `METHOD_BUFFERED` and
 `FILE_ANY_ACCESS`. `RTCIO_CMD` is a packed, 4096-byte common request/response
-structure. `RTCIO_INJECT` carries up to 64 relative mouse moves. The trace
+structure. The legacy `RTCIO_INJECT` ABI carries up to 64 relative mouse moves,
+but its IOCTL is disabled in build 4092 source. The trace
 packet is 100 bytes; its `info` field is used for the first three output
 coordinates. Compile-time assertions check the structure sizes and IOCTL
 values.
@@ -81,18 +154,20 @@ still returns `STATUS_SUCCESS`.
 | `BASE` | Returns the process section/image base. |
 | `MODULES` | Walks the target process's PEB loader list and returns module base, size, and truncated name entries. |
 | `REGISTER_PID` | Adds or refreshes a PID in the 16-entry read allowlist. |
-| `GET_VERSION` | Returns build ID `4089` and the driver's `.text` SHA-256. |
+| `GET_VERSION` | Returns build ID `4092` and the driver's `.text` SHA-256. |
 | `HASH_MODULE_TEXT` | Copies a caller-selected target-process image range and hashes its `.text` section. |
-| `INJECT` | Sends relative mouse moves through the discovered MouClass service callback. |
+| `INJECT` | `STATUS_NOT_SUPPORTED` in build 4092 source; legacy path disabled. |
 | `RING_DUMP` | Returns as much as fits of the 64 KiB diagnostic ring. |
 | `TRACE` | Queues a user-mode APC that calls the supplied target-process function pointer with an intersection query. |
-| `QUEUE_CAPACITY` | Reports free and total usable entries in the selected direct MouClass queue. |
-| `INJECT_BUFFERED` | Writes relative mouse moves through the direct class-queue path. |
-| `RESELECT` | `0x84D`. Drops the cached MouClass class-device/service pair without a service restart; no input buffer. The driver raises the same reset by itself when a written queue entry is never consumed (150 ms), with exponential backoff and a reset on the first consumed entry. |
+| `QUEUE_CAPACITY` | `STATUS_NOT_SUPPORTED` in build 4092 source; direct queue inspection disabled. |
+| `INJECT_BUFFERED` | `STATUS_NOT_SUPPORTED` in build 4092 source; direct queue writes disabled. |
+| `INJECT_EX` | `STATUS_NOT_SUPPORTED` in build 4092 source; diagnostic injection disabled. |
+| `RESELECT` | `STATUS_NOT_SUPPORTED` in build 4092 source; cache re-selection disabled with input injection. |
 
 `RTCIO_CMD.op` and `RTCIO_CMD.dst` are not used by the implemented handlers.
-The mouse injection requests set `UnitId` to zero, use `MOUSE_MOVE_RELATIVE`,
-and do not set button flags.
+The retained legacy mouse-injection code sets `UnitId` to zero, uses
+`MOUSE_MOVE_RELATIVE`, and does not set button flags; those paths are
+unreachable in build 4092 source.
 
 ## Function-by-function explanation
 
@@ -215,7 +290,11 @@ The entry write occurs after releasing the lock, and `RING_DUMP` does not
 take that lock, so a concurrent dump can observe a partially written or
 changing entry.
 
-### MouClass callback discovery and legacy injection setup
+### MouClass callback discovery and legacy injection setup (unreachable)
+
+Build 4092 source rejects every mouse-input IOCTL before it can call the
+helpers in this section. The following describes retained legacy code for
+forensic context; it is not an enabled or supported input path.
 
 #### `RtcioFindService` — `rtcio.c:633`
 
@@ -239,7 +318,12 @@ immediately once `g_mc_init_done` is set; otherwise it takes
 Failure is intentionally not cached, so a later injection can retry after
 device arrival or stack changes.
 
-### Direct MouClass queue path
+### Direct MouClass queue path (unreachable)
+
+Build 4092 source rejects every mouse-input IOCTL before it can call the
+helpers in this section. The following documents the retained legacy
+implementation only; its hard-coded offsets are unsupported and must not be
+used as a compatibility guarantee.
 
 The following routines use hard-coded x64 offsets for fields in a MouClass
 device extension (`0x54` through `0x98`). They inspect the queue and, for
@@ -279,9 +363,11 @@ extension has the expected MouClass semantics.
 #### `RtcioResolveDirectLocked` — `rtcio.c:918`
 
 Requires the direct-path mutex. It references `\Driver\MouClass`, then probes
-`\Device\PointerClass00` through `PointerClass15` with
+`\Device\PointerClass00` through a bounded index of 255 with
 `IoGetDeviceObjectPointer`. For each stack it walks downward to find a device
-owned by MouClass whose extension passes `RtcioValidateExtension`.
+owned by MouClass whose extension passes `RtcioValidateExtension`. The wider
+scan accommodates PointerClass indices that grow after mouse-device
+re-enumeration; exhausted scans now also record the final status and bound.
 
 It snapshots the queue, waits 10 ms, and snapshots again; candidates whose
 read pointer did not move are rejected as inactive. A successful candidate's
@@ -401,28 +487,24 @@ any, is used in a particular deployment.
 
 ### IOCTL handling and dispatch
 
-#### `HandleIoctl` — `rtcio.c:1422`
+#### `HandleIoctl` — `rtcio.c:1781`
 
 Implements all device-control operations using the buffered I/O system
-buffer. It handles special layouts first (`QUEUE_CAPACITY`, `GET_VERSION`,
-`RING_DUMP`, `TRACE`, and the two injection requests), then requires the
-common 4096-byte `RTCIO_CMD` for the remaining operations. `GET_VERSION`
-requires both input and output lengths even though it overwrites the buffer
-with its response.
+buffer. Its first check rejects `INJECT`, `QUEUE_CAPACITY`, `INJECT_BUFFERED`,
+`INJECT_EX`, and `RESELECT` with `STATUS_NOT_SUPPORTED` and zero output
+information. This happens before any legacy MouClass helper can run. It then
+handles the remaining special layouts (`GET_VERSION`, `RING_DUMP`, and
+`TRACE`) and requires the common 4096-byte `RTCIO_CMD` for other operations.
+`GET_VERSION` requires both input and output lengths even though it overwrites
+the buffer with its response.
 
-- **`QUEUE_CAPACITY`:** gets a referenced direct device, snapshots its queue,
-  returns free and total usable entries, and releases references.
+- **Mouse-input IOCTLs:** all five legacy operations fail closed as described
+  above.
 - **`GET_VERSION`:** returns structure size, build ID, and cached driver text
   hash.
 - **`RING_DUMP`:** returns the ring's valid byte count and copies the portion
   that fits in the output buffer.
 - **`TRACE`:** validates packet lengths and delegates to `RtcioHandleTrace`.
-- **`INJECT`:** validates 1–64 moves, lazily discovers the service callback,
-  references the cached class device, calls the callback once per relative
-  move, logs consumed moves, and stops at the first unconsumed entry.
-- **`INJECT_BUFFERED`:** validates 1–64 moves, converts them to
-  `MOUSE_INPUT_DATA`, obtains direct-path references, calls
-  `RtcioInjectDirectBatch`, logs consumed moves, and releases references.
 - **`PING`:** returns driver image base and size.
 - **`READ`:** requires a nonzero PID in the allowlist, a nonzero size no
   larger than `cmd.reserved`, and a plausible user address. It looks up the
@@ -444,7 +526,7 @@ them on the ordinary success/error paths. The PEB walk is performed while
 attached to the process and protected against access exceptions, but it does
 not lock the target loader list.
 
-#### `DriverDispatch` — `rtcio.c:1750`
+#### `DriverDispatch` — `rtcio.c:2173`
 
 Logs pool usage, obtains the current IRP stack location, and switches on the
 major function. Create and close complete successfully; device-control
@@ -453,7 +535,7 @@ rejected. It writes the returned status and information length into the IRP,
 completes the request, and returns the status. The `DeviceObject` parameter
 is unused.
 
-#### `DriverUnloadDummy` — `rtcio.c:1773`
+#### `DriverUnloadDummy` — `rtcio.c:2196`
 
 Performs unload cleanup only when the supplied driver object equals the
 globally stored driver object. It unregisters PnP notifications, clears the
@@ -462,6 +544,11 @@ references, then removes all allowlist entries and dereferences their process
 objects. Finally, it deletes the DOS alias only if it still targets this
 device, deletes the device object, and clears driver metadata and the cached
 hash.
+
+It acquires `g_mc_direct_mtx` before `g_mc_init_mtx` and now releases them in
+reverse order (`g_mc_init_mtx`, then `g_mc_direct_mtx`). Releasing fast mutexes
+in the opposite order can restore IRQL incorrectly when both acquisitions
+succeed.
 
 The APC page allocated in a target process is not freed here. This routine
 also does not explicitly drain/cancel queued APCs before clearing driver
@@ -519,9 +606,9 @@ complete or version-independent public ABI.
 ## Build script notes
 
 `build.bat` locates a Visual Studio environment and a Windows Kit/WDK include
-and library directory, compiles `rtcio.c` for AMD64, and links
-`x64\Release\rtcio.sys` plus a PDB. It uses `/GS-`, `/DRIVER`,
-`/SUBSYSTEM:NATIVE`, `/NODEFAULTLIB`, and `/INTEGRITYCHECK`. The script does
-not show a signing step. I did not run the build, so this report makes no
-claim that the current sources compile or that the existing `.sys` and `.pdb`
-were produced from exactly these source files.
+and library directory, compiles `rtcio.c` for AMD64, and links an unsigned SYS
+plus PDB. It uses `/GS-`, `/DRIVER`, `/SUBSYSTEM:NATIVE`, `/NODEFAULTLIB`, and
+`/INTEGRITYCHECK`; it has no signing step. The 2026-12-17 handoff build passed
+with the installed VS x64 toolchain and WDK NuGet package. Validated outputs
+are listed in the root `build/stamp.txt`; older `x64\Release` files were
+preserved and are not the handoff build.

@@ -1,6 +1,6 @@
 /* rr_mem.h - Driver transport and target-memory access for ROB RUN.
  *
- * The client opens \\.\RtcIo (signed nvvhci.sys, RTCIO build 4089) and
+ * The client opens \\.\NvvHci using the RTCIO build-4101 source ABI and
  * exchanges METHOD_BUFFERED IOCTLs using the packed 4096-byte RTCIO_CMD.
  * Target reads require the PID to be registered first and are chunked to the
  * driver's 4040-byte reply budget. Modules come from the driver's loader-list
@@ -8,7 +8,7 @@
  * fallback are layout assumptions for the supported x64 build; verify them
  * when changing Windows versions.
  *
- * RTCIO 4089 has no write, region-query, remote-alloc, thread-context or
+ * RTCIO 4096 has no write, region-query, remote-alloc, thread-context or
  * process-hide operation. Those entry points stay declared so callers keep
  * compiling; they report failure. rr_write_available() is the feature flag the
  * menu uses to mark write-dependent options as unavailable.
@@ -29,10 +29,11 @@ void rr_drv_close(void);
 int  rr_drv_live(void);          /* 1 = a successful read happened           */
 int  rr_drv_ready(void);         /* 1 = device open                          */
 unsigned rr_drv_build(void);     /* build reported by GET_VERSION, 0 = none  */
+unsigned rr_drv_expected_build(void);
 long     rr_drv_last_error(void);/* last negative NTSTATUS from the driver    */
 
 /* Request process hiding (hide != 0) or restoration (hide == 0).
- * RTCIO 4089 does not implement this operation: it always returns 0.
+ * RTCIO 4096 does not implement this operation: it always returns 0.
  * Callers must treat 0 as "not hidden" and keep their own styling.
  */
 int  rr_drv_hide_process(uint32_t pid, int hide);
@@ -56,16 +57,15 @@ int  rr_read_batch(RR_RD_REQ* items, int n);
 extern long g_batch_status, g_batch_info, g_batch_expected;
 
 /* 1 when a write path exists, 0 when the backend is read-only.
- * RTCIO 4089 is read-only, so this reports 0 unless RR_WRITE_FALLBACK is
+ * RTCIO 4096 is read-only, so this reports 0 unless RR_WRITE_FALLBACK is
  * compiled in; write-dependent features are gated on it.
  */
 int  rr_write_available(void);
 int  rr_write(uint64_t addr, const void* in, size_t n);
 
-/* Relative mouse movement through the driver's MouClass injection path
- * (IOCTL_RTCIO_INJECT, with IOCTL_RTCIO_INJECT_BUFFERED as the fallback when
- * the class service callback is not attached). This is not a memory write and
- * works with the signed image: the moves reach the mouse class driver as
+/* Relative mouse movement through the driver's direct MouClass queue path
+ * (IOCTL_RTCIO_INJECT_BUFFERED). This is not a memory write and
+ * works with the matching driver image: the moves reach the mouse class driver as
  * hardware-shaped MOUSE_INPUT_DATA reports, bypassing the user-mode input queue.
  *
  * dx/dy are relative counts in mouse-movement units.
@@ -76,7 +76,32 @@ typedef struct RR_MOVE {
     int32_t dx, dy;
 } RR_MOVE;
 int  rr_drv_inject_moves(RR_MOVE* moves, int count);
-int  rr_drv_inject_move(int32_t dx, int32_t dy);   /* 1 = delivered          */
+int  rr_drv_inject_move(int32_t dx, int32_t dy);   /* 1 only when consumed == 1 */
+/* Tick-safe path: queues one logical move for the dedicated injection worker.
+ * It never waits for an IOCTL. If an unstarted request is displaced by the
+ * latest move, it is returned so the caller can preserve it as carry. */
+int  rr_drv_queue_move(int32_t dx, int32_t dy, int allow_sendinput_fallback,
+                       RR_MOVE* displaced, uint64_t* sequence);
+int  rr_drv_queue_reselect(uint64_t* sequence);
+typedef struct RR_INJECT_RESULT {
+    uint64_t sequence;          /* request sequence assigned at enqueue      */
+    uint64_t completion_id;     /* monotonically increasing completion ID    */
+    int32_t  dx, dy;
+    int32_t  status;            /* NTSTATUS-style transport result           */
+    uint32_t requested_count;
+    uint32_t consumed;           /* confirmed driver consumption              */
+    int32_t  path;
+    uint32_t completed_at_ms;
+    uint8_t  fallback_accepted;  /* reserved; MouClass-only path always reports 0 */
+    uint8_t  reserved[3];
+} RR_INJECT_RESULT;
+/* Drain completed worker results without waiting. Cursor starts at zero. */
+int  rr_drv_poll_inject_result(uint64_t* completion_cursor,
+                               RR_INJECT_RESULT* out);
+/* Drain up to capacity completed worker results without waiting. Returns the
+ * number written; call again while the return equals capacity. */
+int  rr_drv_drain_results(uint64_t* completion_cursor,
+                          RR_INJECT_RESULT* out, int capacity);
 int  rr_drv_inject_probe(void);                    /* 1 = buffered queue available */
 int  rr_drv_inject_path(void);                     /* -1 failed, 0 unresolved, 1/2 path */
 int  rr_drv_inject_available(void);                /* -1 unknown, 0 queue absent, 1 ready */
@@ -84,9 +109,45 @@ int  rr_drv_inject_available(void);                /* -1 unknown, 0 queue absent
  * injection re-resolves them. The driver also does this by itself after 150 ms
  * of an unconsumed write; this is the client-side trigger. 1 = accepted. */
 int  rr_drv_reselect(void);
+void rr_drv_reset_inject_path(void); /* force path=0 and clear retry timer */
 long rr_stat_injected(void);                       /* moves delivered this session  */
+/* Transport snapshot for the aim log: last status per path, attempt and
+ * delivery counters, and how often the transport switched paths. */
+typedef struct RR_INJECT_STAT {
+    int  path;            /* rr_drv_inject_path()                    */
+    int  capable;         /* rr_drv_inject_available(): -1/0/1       */
+    int  service_rc;      /* last service-callback result            */
+    int  buffered_rc;     /* last ring-queue result                  */
+    int  reselect_rc;     /* last RESELECT result                    */
+    long attempts;        /* inject calls made                       */
+    long delivered;       /* moves the driver accepted               */
+    long refused;         /* calls that delivered nothing            */
+    long refused_busy;    /* subset of refused: NTSTATUS_DEVICE_BUSY */
+    unsigned switches;    /* transport path changes                  */
+    /* Reliability state machine fields (added for DEAD/REARMING support) */
+    int  inj_state;       /* 0=unprobed 1=verified 2=degraded 3=dead 4=rearming */
+    int  fail_streak;     /* consecutive focused failures            */
+    int  backoff_ms;      /* current re-arm backoff in ms            */
+    long coalesced;       /* frames skipped due to backpressure      */
+} RR_INJECT_STAT;
+void rr_drv_inject_stat(RR_INJECT_STAT* out);
 
-/* One memory-region descriptor for a target address. RTCIO 4089 has no region
+/* Reliability state name: "UNPROBED" / "VERIFIED" / "DEGRADED" / "DEAD" / "REARMING" */
+const char* rr_drv_inject_state_name(void);
+
+/* Inform the transport whether the game window is focused.
+ * Unfocused: failure counters are frozen; DEAD backoff keeps running (re-arm is not blocked).
+ * Focused: normal penalty counting resumes. */
+void rr_drv_set_inject_focused(int focused);
+/* Request a worker-side device reopen to reconnect to MouClass. Resets the
+ * state machine to UNPROBED and clears the NOT_FOUND counter. */
+void rr_drv_reopen(void);
+/* Called from WM_INPUT when physical mouse motion is detected.
+ * Tells the transport that an IOCTL error in the next 100 ms is likely a
+ * transient collision with the physical device, not a driver health event. */
+void rr_drv_note_physical_input(void);
+
+/* One memory-region descriptor for a target address. RTCIO 4096 has no region
  * operation: the client uses VirtualQueryEx on the target and falls back to a
  * page-granular readability probe when the handle is refused.
  */
@@ -96,12 +157,12 @@ typedef struct RR_REGION {
 } RR_REGION;
 int  rr_query_region(uint64_t addr, RR_REGION* out);
 
-/* RTCIO 4089 does not implement remote allocation.
+/* RTCIO 4096 does not implement remote allocation.
  * Always returns 0 and stores 0 in *out.
  */
 int  rr_drv_alloc_remote(uint32_t pid, size_t size, uint32_t protect, uint64_t* out);
 
-/* Read a thread's user-mode context. RTCIO 4089 does not implement this;
+/* Read a thread's user-mode context. RTCIO 4096 does not implement this;
  * rr_drv_get_context() returns -1 and zeroes *out.
  */
 typedef struct RR_THREAD_CTX {

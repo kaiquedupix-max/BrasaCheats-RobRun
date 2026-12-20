@@ -19,10 +19,21 @@ $match = [regex]::Match(
     '(?m)^\s*#define\s+LOADER_VERSION\s+"([0-9]+\.[0-9]+\.[0-9]+)"\s*$'
 )
 if (-not $match.Success) {
-    throw 'Could not read a numeric LOADER_VERSION from loader.cpp.'
+    # LOADER_VERSION is a macro alias for RR_VERSION in version.h (single-source build).
+    # Read the version directly from version.h sitting next to loader.cpp.
+    $versionH = Join-Path (Split-Path $SourcePath) '..\overlay-source\version.h'
+    if (-not (Test-Path -LiteralPath $versionH)) {
+        throw 'Could not read a numeric LOADER_VERSION from loader.cpp or version.h.'
+    }
+    $vhContent = Get-Content -LiteralPath $versionH -Raw
+    $vhMatch = [regex]::Match($vhContent, '(?m)^\s*#define\s+RR_VERSION\s+"([0-9]+\.[0-9]+\.[0-9]+)"')
+    if (-not $vhMatch.Success) {
+        throw 'Could not read RR_VERSION from version.h.'
+    }
+    $version = $vhMatch.Groups[1].Value
+} else {
+    $version = $match.Groups[1].Value
 }
-
-$version = $match.Groups[1].Value
 $bytes = [System.IO.File]::ReadAllBytes($LoaderPath)
 $ascii = [System.Text.Encoding]::ASCII.GetString($bytes)
 $expectedMarker = "BRASA_LOADER_VERSION=$version" + [char]0

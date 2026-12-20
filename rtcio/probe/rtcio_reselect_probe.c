@@ -85,7 +85,7 @@ static RING_ENTRY *dump_ring(HANDLE h, ULONG *count)
 
 int main(void)
 {
-    HANDLE h = CreateFileW(L"\\\\.\\RtcIo", GENERIC_READ | GENERIC_WRITE,
+    HANDLE h = CreateFileW(L"\\\\.\\NvvHci", GENERIC_READ | GENERIC_WRITE,
                            FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
                            OPEN_EXISTING, 0, NULL);
     if (h == INVALID_HANDLE_VALUE) {
@@ -139,6 +139,22 @@ int main(void)
     printf("buffered inject move=1,0 ok=%d consumed=%lu free=%lu win32=%lu\n",
            injected ? 1 : 0, inj.consumed, inj.free_capacity,
            injected ? 0ul : GetLastError());
+
+    /* The service-callback path needs no queue layout at all, only the
+     * ClassDeviceObject/ClassService pair found in the port driver extension.
+     * It is the path that survives a mouse re-enumeration, so it is checked
+     * independently of the ring above. */
+    RTCIO_INJECT svc;
+    memset(&svc, 0, sizeof(svc));
+    svc.requested_count = 1;
+    svc.moves[0].dx = 2;
+    svc.moves[0].dy = 0;
+    ret = 0;
+    BOOL serviceOk = DeviceIoControl(h, IOCTL_RTCIO_INJECT, &svc, sizeof(svc),
+                                     &svc, sizeof(svc), &ret, NULL);
+    printf("service inject move=2,0 ok=%d consumed=%lu free=%lu win32=%lu\n",
+           serviceOk ? 1 : 0, svc.consumed, svc.free_capacity,
+           serviceOk ? 0ul : GetLastError());
 
     ULONG after = 0;
     RING_ENTRY *entries = dump_ring(h, &after);

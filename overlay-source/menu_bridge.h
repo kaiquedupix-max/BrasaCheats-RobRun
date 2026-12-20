@@ -9,7 +9,7 @@ extern "C" {
 #endif
 
 #define BR_MAGIC 0x57444D31u
-#define BR_VERSION 23u
+#define BR_VERSION 28u
 #define BR_COLOR_COUNT 15
 #define BR_MAX_FRIENDS 320
 
@@ -18,6 +18,7 @@ extern "C" {
 #define BR_SETTINGS(X) \
     X(enabled, 1, 0, 1) \
     X(streamer_mode, 0, 0, 1) \
+    X(ui_sounds, 1, 0, 1) \
     X(show_box, 1, 0, 1) \
     X(show_skeleton, 1, 0, 1) \
     X(show_name, 1, 0, 1) \
@@ -35,26 +36,6 @@ extern "C" {
     X(line_w, 1, 1, 4) \
     X(radar_on, 1, 0, 1) \
     X(radar_range, 150, 25, 500) \
-    X(aa_on, 0, 0, 1) \
-    X(aa_show_fov, 1, 0, 1) \
-    X(aa_fov_px, 150, 30, 600) \
-    X(aa_key, 0x12, 1, 254) \
-    X(aa_smooth, 0, 0, 10) \
-    X(aa_aim_cal, 45, 10, 2000) \
-    X(aa_dist, 0, 0, 1000) \
-    X(aa_target_clan, 0, 0, 1) \
-    X(aa_target_police, 0, 0, 1) \
-    X(aa_ignore_party, 1, 0, 1) \
-    X(aa_ignore_knocked, 1, 0, 1) \
-    X(aa_ignore_civilian, 0, 0, 1) \
-    X(aa_bone, 0, 0, 9) \
-    X(aa_hitboxes, 16, 0, 524287) \
-    X(aa_los_on, 0, 0, 1) \
-    X(aa_closest_first, 0, 0, 1) \
-    X(sa_on, 0, 0, 1) \
-    X(sa_key, 0x06, 1, 254) \
-    X(sa_fov_px, 300, 30, 900) \
-    X(sa_mode, 0, 0, 2) \
     X(no_recoil, 0, 0, 1) \
     X(no_spread, 0, 0, 1) \
     X(show_loot, 0, 0, 1) \
@@ -82,7 +63,30 @@ extern "C" {
     X(esp_badge_size, 11, 6, 24) \
     X(esp_info_size, 10, 6, 24) \
     X(esp_weapon_icon_size, 18, 8, 48) \
-    X(menu_font_scale, 100, 75, 150)
+    X(menu_font_scale, 100, 75, 150) \
+    X(aa_on, 0, 0, 1) \
+    X(aa_show_fov, 1, 0, 1) \
+    X(aa_fov_px, 340, 10, 600) \
+    X(aa_key, 0x02, 1, 254) \
+    X(aa_bone, 0, 0, 3) \
+    X(aa_joints, 16, 1, 524287) \
+    X(aa_smooth, 25, 0, 250) \
+    X(aa_dist, 100000, 0, 100000) \
+    X(aa_lead, 0, 0, 1) \
+    X(aa_lead_ms, 55, 0, 200) \
+    X(aa_auto_calibrate, 1, 0, 1) \
+    X(aa_hit_chance, 100, 0, 100) \
+    X(aa_closest_bone, 0, 0, 1) \
+    X(aa_bone_random, 0, 0, 1) \
+    X(aa_aim_cal, 500, 10, 3000) \
+    X(aa_dpi, 800, 100, 3200) \
+    X(aa_ignore_party, 1, 0, 1) \
+    X(aa_ignore_knocked, 1, 0, 1) \
+    X(aa_ignore_civilian, 0, 0, 1) \
+    X(aa_target_police, 1, 0, 1) \
+    X(aa_target_clan, 0, 0, 1) \
+    X(aa_closest_first, 0, 0, 1) \
+    X(aa_los_on, 0, 0, 1)
 
 typedef struct BR_Config {
     unsigned int magic, version;

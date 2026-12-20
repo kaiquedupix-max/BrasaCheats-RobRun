@@ -1,4 +1,4 @@
-﻿// Brasa Cheats Ã¢â‚¬â€ RobRun Loader
+﻿// Brasa Cheats ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â RobRun Loader
 // Installs and starts the embedded signed nvvhci service, then embeds the
 // Discord-first overlay. No mapper, no pre-installed driver requirement.
 // Borderless ImGui window (WS_POPUP), draggable via header area.
@@ -32,6 +32,7 @@
 #include "backends/imgui_impl_dx11.h"
 #include "../shared/kdrv_shared.h"
 #include "../loadercf/trust.h"
+#include "protect.h"
 
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
@@ -53,41 +54,60 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM,
 #define DEVICE_NAME      L"\\\\.\\Kdrv4Mc"
 #define DRIVER_SERVICE   L"nvvhci"
 #define LOAD_TIMEOUT_MS  10000u
-#define REBOOT_SECS      10
+// How long the loading screen will hold for a worker that is still inside a
+// legitimate wait (service pending, install, recovery) before it gives up.
+#define DRIVER_WORK_TIMEOUT_MS 45000u
 
-// ---- RtcIo ABI mirror -----------------------------------------------------
-// The nvvhci image embedded in resource 110 is the RtcIo build: it exposes
-// \\.\RtcIo and the RTCIO_IOCTL set, not the old Kdrv4Mc one. rtcio/rtcio_abi.h
+// ---- NvvHci ABI mirror -----------------------------------------------------
+// The nvvhci image embedded in resource 110 is the NvvHci build: it exposes
+// \\.\NvvHci and the RTCIO_IOCTL set, not the old Kdrv4Mc one. rtcio/rtcio_abi.h
 // is kernel-only (#include <ntifs.h>), so the two values the loader needs are
 // mirrored here. Keep them in sync with that header.
-#define RTCIO_DEVICE_NAME L"\\\\.\\RtcIo"
+#define RTCIO_DEVICE_NAME L"\\\\.\\NvvHci"
+// Build 4100 and older exposed the same RTCIO ABI through \\.\RtcIo. The
+// current loader only needs this alias to identify and migrate an image that is
+// still running from the previous build; new images never create it.
+#define RTCIO_LEGACY_DEVICE_NAME L"\\\\.\\RtcIo"
 #define RTCIO_IOCTL(Function) \
     CTL_CODE(FILE_DEVICE_UNKNOWN, (Function), METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_RTCIO_GET_VERSION RTCIO_IOCTL(0x845)
-#define RTCIO_BUILD_ID 4089u
+#define IOCTL_RTCIO_VERSION IOCTL_RTCIO_GET_VERSION
+#define IOCTL_RTCIO_QUEUE_CAP RTCIO_IOCTL(0x84A)
+#define RTCIO_BUILD_ID 4101u
+#define RTCIO_ABI_VERSION 3u
 #pragma pack(push, 1)
 typedef struct _RTCIO_VERSION_INFO {
     ULONG struct_size;
     ULONG build_id;
     CHAR text_sha256[65];
 } RTCIO_VERSION_INFO;
+typedef struct _RTCIO_QUEUE_CAPACITY {
+    ULONG free_capacity;
+    ULONG total_capacity;
+} RTCIO_QUEUE_CAPACITY;
 #pragma pack(pop)
-static_assert(sizeof(RTCIO_VERSION_INFO) == 73, "RtcIo version struct drift");
+static_assert(sizeof(RTCIO_VERSION_INFO) == 73, "NvvHci version struct drift");
+static_assert(sizeof(RTCIO_QUEUE_CAPACITY) == 8, "NvvHci queue capacity struct drift");
 #define WM_APP_DRIVER_LOG (WM_APP + 0x41)
 
-// Backend Ã¢â‚¬â€ HTTPS via nginx on port 443
-#define API_HOST          L"guerrafriarust.com.br"
+// Backend ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â HTTPS via nginx on port 443
 #define API_PORT          443
-#define API_PATH_VALIDATE L"/api/validate"
-#define API_PATH_LOGIN    L"/api/login"
-#define API_PATH_REGISTER L"/api/register"
-#define API_PATH_STATUS   L"/api/loader/status"
-#define API_PATH_VERSION  L"/api/version"
-#define LOADER_VERSION    "1.0.90"
+#include "../overlay-source/version.h"
+#define LOADER_VERSION    RR_VERSION   /* from version.h — single source of truth */
 #define LOADER_VERSION_MARKER "BRASA_LOADER_VERSION=" LOADER_VERSION
 static const char kLoaderVersionMarker[] = LOADER_VERSION_MARKER;
 
-static const char *DISCORD_URL = "discord.gg/brasacheats";
+// API endpoint strings are kept encrypted in the binary and decrypted on demand
+// into a caller-supplied stack buffer, so a `strings` dump of the loader does
+// not reveal the host or the endpoints a cracker would try to spoof. Each
+// accessor needs a wchar_t buffer >= the literal length (host <= 24, paths <= 20).
+static const wchar_t* api_host    (wchar_t* b) { return OBFW(b, L"guerrafriarust.com.br"); }
+static const wchar_t* api_login   (wchar_t* b) { return OBFW(b, L"/api/login"); }
+static const wchar_t* api_register(wchar_t* b) { return OBFW(b, L"/api/register"); }
+static const wchar_t* api_status  (wchar_t* b) { return OBFW(b, L"/api/loader/status"); }
+static const wchar_t* api_version (wchar_t* b) { return OBFW(b, L"/api/version"); }
+static const wchar_t* api_telemetry(wchar_t* b) { return OBFW(b, L"/api/loader/telemetry"); }
+static const char*    discord_url (char* b)    { return OBF (b, "discord.gg/brasacheats"); }
 
 // ---------------------------------------------------------------------------
 // State machine
@@ -98,6 +118,7 @@ enum State {
     S_REGISTER,      // new account registration form
     S_VALIDATING,    // HTTP POST running in thread
     S_CONNECTED,     // show user info after login, before loading
+    S_KEYBIND,       // choose menu hotkey before launching overlay
     S_UPDATING,      // downloading new loader version
     S_LAUNCH_STATUS, // rechecking the current driver build before game startup
     S_INIT,
@@ -107,9 +128,6 @@ enum State {
     S_WAIT_GAME,
     S_LAUNCHING,
     S_RUNNING,
-    S_ASK_REBOOT,
-    S_BAN_WARN,
-    S_REBOOT_WARN,
 };
 
 // ---------------------------------------------------------------------------
@@ -133,6 +151,12 @@ static volatile bool g_startup_done      = false;
 static bool          g_have_saved_creds  = false;
 static char          g_startup_status[32]    = "unavailable";
 static char          g_startup_status_msg[256] = {};
+static bool          g_windows_version_detected = false;
+static bool          g_windows_compatible = false;
+static DWORD         g_windows_major = 0;
+static DWORD         g_windows_build = 0;
+static WORD          g_windows_product_type = 0;
+static char          g_windows_compat_label[128] = "Windows incompativel";
 static volatile bool g_launch_status_done = false;
 static char          g_launch_status[32] = "unavailable";
 static char          g_launch_status_msg[256] = {};
@@ -148,16 +172,81 @@ static wchar_t g_temp_overlay[MAX_PATH] = {};
 static wchar_t g_temp_runtime_dir[MAX_PATH] = {};
 static wchar_t g_driver_log_path[MAX_PATH] = {};
 
+// Menu hotkey chosen by the user in S_KEYBIND (default: INSERT).
+// Persisted to HKCU\Software\BrasaCheats\MenuKey and passed to the overlay
+// as --menu-key=<hex VK> so each client keeps their own binding.
+static int g_menu_vk = VK_INSERT;
+
+static const char* menu_vk_name(int vk) {
+    switch (vk) {
+    case VK_INSERT:  return "Insert";
+    case VK_DELETE:  return "Delete";
+    case VK_HOME:    return "Home";
+    case VK_END:     return "End";
+    case VK_PRIOR:   return "PgUp";
+    case VK_NEXT:    return "PgDn";
+    case VK_F1:      return "F1";
+    case VK_F2:      return "F2";
+    case VK_F3:      return "F3";
+    case VK_F4:      return "F4";
+    case VK_F5:      return "F5";
+    case VK_F6:      return "F6";
+    case VK_F7:      return "F7";
+    case VK_F8:      return "F8";
+    case VK_F9:      return "F9";
+    case VK_F10:     return "F10";
+    case VK_F11:     return "F11";
+    case VK_F12:     return "F12";
+    case VK_NUMPAD0: return "Num0";
+    case VK_NUMPAD1: return "Num1";
+    case VK_NUMPAD2: return "Num2";
+    case VK_NUMPAD3: return "Num3";
+    case VK_NUMPAD4: return "Num4";
+    case VK_NUMPAD5: return "Num5";
+    case VK_NUMPAD6: return "Num6";
+    case VK_NUMPAD7: return "Num7";
+    case VK_NUMPAD8: return "Num8";
+    case VK_NUMPAD9: return "Num9";
+    default:
+        if (vk >= 'A' && vk <= 'Z') { static char buf[2]; buf[0]=(char)vk; buf[1]=0; return buf; }
+        return "?";
+    }
+}
+
+static void load_menu_key() {
+    HKEY hk;
+    if (RegOpenKeyExA(HKEY_CURRENT_USER, "Software\\BrasaCheats", 0, KEY_READ, &hk) == ERROR_SUCCESS) {
+        DWORD v = 0, sz = sizeof(v);
+        if (RegQueryValueExA(hk, "MenuKey", nullptr, nullptr, (BYTE*)&v, &sz) == ERROR_SUCCESS
+            && v > 0 && v < 256)
+            g_menu_vk = (int)v;
+        RegCloseKey(hk);
+    }
+}
+
+static void save_menu_key(int vk) {
+    HKEY hk;
+    DWORD disp = 0;
+    if (RegCreateKeyExA(HKEY_CURRENT_USER, "Software\\BrasaCheats", 0, nullptr,
+            REG_OPTION_NON_VOLATILE, KEY_WRITE, nullptr, &hk, &disp) == ERROR_SUCCESS) {
+        DWORD v = (DWORD)vk;
+        RegSetValueExA(hk, "MenuKey", 0, REG_DWORD, (BYTE*)&v, sizeof(v));
+        RegCloseKey(hk);
+    }
+}
+
 // driver loading
 static bool    g_driver_preloaded       = false;
 static bool    g_driver_start_requested = false;
 static bool    g_driver_start_blocked = false;
 static bool    g_driver_ready = false;
+static bool    g_overlay_driver_gate_failed = false;
 static bool    g_driver_error_reported = false;
 static bool    g_driver_load_failed = false;
 static volatile LONG g_driver_start_result = 0;
 static HANDLE  g_driver_start_thread = nullptr;
 static DWORD   g_driver_service_error   = ERROR_SUCCESS;
+static bool    g_driver_reboot_required = false;
 static uint64_t g_next_driver_probe_ms  = 0;
 static float   g_load_progress     = 0.0f;
 static int     g_load_phase = 0;
@@ -169,10 +258,10 @@ static bool    g_last_driver_version_responded = false;
 static bool    g_last_driver_device_opened = false;
 static bool    g_last_driver_abi_rtcio = false;
 
-// auth Ã¢â‚¬â€ login form
+// auth ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â login form
 static char g_login_discord[64] = {};
 static char g_login_pass[64]    = {};
-// auth Ã¢â‚¬â€ register form
+// auth ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â register form
 static char g_reg_key[64]       = {};
 static char g_reg_pass[64]      = {};
 static char g_reg_discord[64]   = {};
@@ -201,12 +290,11 @@ static char g_error_solution[512] = {};
 static DWORD   g_game_pid       = 0;
 static HANDLE  g_game_handle    = nullptr;
 static HANDLE  g_overlay_proc   = nullptr;
+static volatile LONG  g_tel_overlay_active = 0;
+static volatile DWORD g_tel_overlay_pid = 0;
 static DWORD   g_discord_pid    = 0;
 static HANDLE  g_discord_handle = nullptr;
 static uint64_t g_next_check_ms = 0;
-
-// reboot
-static uint64_t g_reboot_start_ms = 0;
 
 // prerequisites checklist (S_CONNECTED)
 struct PrereqResult {
@@ -222,7 +310,79 @@ static PrereqResult g_prereq = {};
 // ---------------------------------------------------------------------------
 static uint64_t now_ms() { return GetTickCount64(); }
 template<class T> static void safe_release(T *&p) { if (p) { p->Release(); p = nullptr; } }
-static void set_state(State s) { g_state = s; g_state_enter_ms = now_ms(); }
+static void loader_log_line(const char *fmt, ...);
+static const char *loader_state_log_name(State s) {
+    switch (s) {
+    case S_STARTUP_CHECK: return "startup_check";
+    case S_LOGIN:         return "login";
+    case S_REGISTER:      return "register";
+    case S_VALIDATING:    return "validating";
+    case S_CONNECTED:     return "connected";
+    case S_KEYBIND:       return "keybind";
+    case S_UPDATING:      return "updating";
+    case S_LAUNCH_STATUS: return "launch_status";
+    case S_INIT:          return "init";
+    case S_GAME_RUNNING:  return "game_running";
+    case S_LOAD_DRIVER:   return "load_driver";
+    case S_ERROR:         return "error";
+    case S_WAIT_GAME:     return "wait_game";
+    case S_LAUNCHING:     return "launching";
+    case S_RUNNING:       return "running";
+    }
+    return "unknown";
+}
+static void set_state(State s) {
+    g_state = s;
+    g_state_enter_ms = now_ms();
+    loader_log_line("[STATE] -> %s (%d)", loader_state_log_name(s), (int)s);
+}
+
+static bool check_windows_compatibility() {
+    typedef LONG (WINAPI *RtlGetVersionFn)(OSVERSIONINFOW*);
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    RtlGetVersionFn rtl_get_version = ntdll
+        ? reinterpret_cast<RtlGetVersionFn>(
+            GetProcAddress(ntdll, "RtlGetVersion"))
+        : nullptr;
+    if (!rtl_get_version) return false;
+
+    OSVERSIONINFOEXW version = {};
+    version.dwOSVersionInfoSize = sizeof(version);
+    if (rtl_get_version(reinterpret_cast<OSVERSIONINFOW*>(&version)) != 0)
+        return false;
+
+    g_windows_version_detected = true;
+    g_windows_major = version.dwMajorVersion;
+    g_windows_build = version.dwBuildNumber;
+    g_windows_product_type = version.wProductType;
+
+    const bool is_client = version.wProductType == VER_NT_WORKSTATION;
+    // Only the three supported and validated builds are accepted:
+    //   Windows 10 22H2 (19045), Windows 11 22H2 (22621), Windows 11 23H2 (22631).
+    // All other client builds are incompatible, including Windows 10 21H2 and
+    // older, Windows 11 21H2 (22000), 24H2 (26100), 25H2 (26200), 26H2 (26300)
+    // and 26H1 (28000). Keep in sync with BrasaKeys bot.js WINDOWS_COMPAT_TEXT.
+    const bool is_supported_windows_10 =
+        version.dwMajorVersion == 10 && version.dwBuildNumber == 19045;
+    const bool is_supported_windows_11 =
+        version.dwMajorVersion == 10 &&
+        (version.dwBuildNumber == 22621 || version.dwBuildNumber == 22631);
+
+    g_windows_compatible = is_client &&
+        (is_supported_windows_10 || is_supported_windows_11);
+
+    if (g_windows_compatible) {
+        const char *family = is_supported_windows_11 ? "Windows 11" : "Windows 10";
+        _snprintf_s(g_windows_compat_label, sizeof(g_windows_compat_label),
+            _TRUNCATE, "Windows compativel: %s (build %lu)", family,
+            (unsigned long)version.dwBuildNumber);
+    } else if (g_windows_version_detected) {
+        _snprintf_s(g_windows_compat_label, sizeof(g_windows_compat_label),
+            _TRUNCATE, "Windows incompativel (build %lu)",
+            (unsigned long)version.dwBuildNumber);
+    }
+    return g_windows_compatible;
+}
 
 static void post_driver_log(const char *line) {
     (void)line;
@@ -385,6 +545,40 @@ static void log_driver_identity(const char *fmt, ...) {
     SetLastError(saved_error);
 }
 
+// Non-variadic adapter so prot::tick() can log through the driver-identity log.
+static void prot_log(const char *s) { log_driver_identity("%s", s); }
+
+// Machine-level install log: %ProgramData%\BrasaCheats\install.log
+static wchar_t g_install_log_path[MAX_PATH] = {};
+
+static bool init_install_log(void) {
+    if (g_install_log_path[0]) return true;
+    wchar_t pd[MAX_PATH] = {};
+    wchar_t dir[MAX_PATH] = {};
+    if (!ExpandEnvironmentStringsW(L"%ProgramData%\\BrasaCheats", pd, _countof(pd))) return false;
+    ensure_directory(pd);
+    return swprintf_s(g_install_log_path, _countof(g_install_log_path),
+        L"%s\\install.log", pd) >= 0;
+}
+
+static void log_install(const char *fmt, ...) {
+    const DWORD saved = GetLastError();
+    if (!g_install_log_path[0] && !init_install_log()) { SetLastError(saved); return; }
+    char line[1024] = {};
+    va_list ap;
+    va_start(ap, fmt);
+    _vsnprintf_s(line, sizeof(line), _TRUNCATE, fmt, ap);
+    va_end(ap);
+    SYSTEMTIME st = {};
+    GetLocalTime(&st);
+    FILE *f = nullptr;
+    if (_wfopen_s(&f, g_install_log_path, L"ab") == 0 && f) {
+        fprintf(f, "[%02d:%02d:%02d] %s\n", st.wHour, st.wMinute, st.wSecond, line);
+        fclose(f);
+    }
+    SetLastError(saved);
+}
+
 static bool init_driver_identity_log(void) {
     if (g_driver_log_path[0]) return true;
     wchar_t local[MAX_PATH] = {};
@@ -397,6 +591,50 @@ static bool init_driver_identity_log(void) {
         L"%s\\loader_driver.log", directory) >= 0;
 }
 
+// Loader lifecycle log: %LOCALAPPDATA%\BrasaCheats\loader.log. This is the
+// loader's own trace (state transitions, login, overlay launch) uploaded to
+// the panel as loader_log, separate from the driver identity log.
+static wchar_t g_loader_log_path[MAX_PATH] = {};
+
+static bool init_loader_log(void) {
+    if (g_loader_log_path[0]) return true;
+    wchar_t local[MAX_PATH] = {};
+    wchar_t directory[MAX_PATH] = {};
+    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr,
+            SHGFP_TYPE_CURRENT, local))) return false;
+    if (swprintf_s(directory, _countof(directory), L"%s\\BrasaCheats", local) < 0 ||
+        !ensure_directory(directory)) return false;
+    return swprintf_s(g_loader_log_path, _countof(g_loader_log_path),
+        L"%s\\loader.log", directory) >= 0;
+}
+
+static void loader_log_line(const char *fmt, ...) {
+    const DWORD saved = GetLastError();
+    char line[1024] = {};
+    va_list ap;
+    va_start(ap, fmt);
+    _vsnprintf_s(line, sizeof(line), _TRUNCATE, fmt, ap);
+    va_end(ap);
+    OutputDebugStringA(line);
+    OutputDebugStringA("\n");
+    if (!g_loader_log_path[0] && !init_loader_log()) {
+        SetLastError(saved);
+        return;
+    }
+    WIN32_FILE_ATTRIBUTE_DATA info = {};
+    if (GetFileAttributesExW(g_loader_log_path, GetFileExInfoStandard, &info) &&
+        info.nFileSizeLow > 262144)
+        DeleteFileW(g_loader_log_path);
+    SYSTEMTIME st = {};
+    GetLocalTime(&st);
+    FILE *f = nullptr;
+    if (_wfopen_s(&f, g_loader_log_path, L"ab") == 0 && f) {
+        fprintf(f, "[%02d:%02d:%02d] %s\n", st.wHour, st.wMinute, st.wSecond, line);
+        fclose(f);
+    }
+    SetLastError(saved);
+}
+
 static bool query_driver_version(KDRV_VERSION_INFO *version,
     DWORD *errorOut, DWORD *bytesOut) {
     if (!version) return false;
@@ -407,13 +645,16 @@ static bool query_driver_version(KDRV_VERSION_INFO *version,
     if (errorOut) *errorOut = ERROR_SUCCESS;
     if (bytesOut) *bytesOut = 0;
 
-    // Probe order matters: the image embedded in resource 110 is the RtcIo
-    // build, so try that ABI first and only fall back to the legacy Kdrv4Mc
-    // one. Both drivers answer with the same 73-byte version layout.
+    // Probe order matters: the image embedded in resource 110 is the NvvHci
+    // build, so try that ABI first. \\.\RtcIo is the same RTCIO ABI under the
+    // pre-4101 device name, kept only so a still-running build 4100 can be
+    // identified and migrated to the signed 4101 image. Kdrv4Mc is the last
+    // legacy fallback. All three answer with the same 73-byte layout.
     struct Probe { const wchar_t *path; DWORD ioctl; bool rtcio; };
     static const Probe probes[] = {
-        { RTCIO_DEVICE_NAME, IOCTL_RTCIO_GET_VERSION, true },
-        { DEVICE_NAME,       IOCTL_KDRV_GET_VERSION,  false },
+        { RTCIO_DEVICE_NAME,        IOCTL_RTCIO_VERSION,      true },
+        { RTCIO_LEGACY_DEVICE_NAME, IOCTL_RTCIO_VERSION,      true },
+        { DEVICE_NAME,              IOCTL_KDRV_GET_VERSION,   false },
     };
 
     DWORD last_error = ERROR_FILE_NOT_FOUND;
@@ -467,8 +708,8 @@ static bool driver_version_matches(void) {
     g_last_driver_version_bytes = returned;
     g_last_driver_version_responded = responded;
     if (!responded) {
-        log_driver_identity("[DRIVER] GET_VERSION failed expected_build=%u actual_build=unavailable win32=%lu bytes=%lu paths=RtcIo,Kdrv4Mc",
-            (unsigned)KDRV_BUILD_ID, error, returned);
+        log_driver_identity("[DRIVER] GET_VERSION failed expected_build=%u actual_build=unavailable win32=%lu bytes=%lu paths=NvvHci,RtcIo,Kdrv4Mc",
+            (unsigned)RTCIO_BUILD_ID, error, returned);
         return false;
     }
     const unsigned expected = g_last_driver_abi_rtcio
@@ -477,19 +718,54 @@ static bool driver_version_matches(void) {
     log_driver_identity("[DRIVER] GET_VERSION abi=%s expected_build=%u actual_build=%u text_sha256=%s match=%s",
         g_last_driver_abi_rtcio ? "rtcio" : "kdrv4mc", expected,
         version.build_id, version.text_sha256, matches ? "yes" : "no");
-    return matches;
+    if (!matches) {
+        SetLastError(ERROR_REVISION_MISMATCH);
+        return false;
+    }
+    if (!g_last_driver_abi_rtcio) {
+        log_driver_identity("[DRIVER] injection gate rejected legacy Kdrv4Mc ABI");
+        SetLastError(ERROR_REVISION_MISMATCH);
+        return false;
+    }
+
+    HANDLE device = CreateFileW(RTCIO_DEVICE_NAME,
+        GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (device == INVALID_HANDLE_VALUE) return false;
+    RTCIO_QUEUE_CAPACITY capacity = {};
+    returned = 0;
+    const BOOL queried = DeviceIoControl(device, IOCTL_RTCIO_QUEUE_CAP,
+        nullptr, 0, &capacity, sizeof(capacity), &returned, nullptr);
+    const DWORD query_error = queried ? ERROR_SUCCESS : GetLastError();
+    CloseHandle(device);
+    if (!queried) {
+        log_driver_identity("[DRIVER] direct queue check failed win32=%lu",
+            query_error);
+        SetLastError(query_error);
+        return false;
+    }
+    if (returned != sizeof(capacity) || capacity.total_capacity == 0 ||
+        capacity.free_capacity > capacity.total_capacity) {
+        log_driver_identity(
+            "[DRIVER] direct queue check invalid free=%u total=%u bytes=%lu",
+            capacity.free_capacity, capacity.total_capacity, returned);
+        SetLastError(ERROR_INVALID_DATA);
+        return false;
+    }
+    log_driver_identity("[DRIVER] direct buffered queue ready free=%u total=%u",
+        capacity.free_capacity, capacity.total_capacity);
+    return true;
 }
 
 // ---------------------------------------------------------------------------
-// Signed driver install + service lifecycle.
-// The signed RtcIo build-4089 nvvhci.sys is embedded (resource 110) and
-// installed as the demand-start nvvhci service.
-// The loader no longer depends on a driver somebody else already installed.
+// Driver install + service lifecycle.
+// The current source package targets NvvHci build 4101 / ABI 3.
+// The version and direct-queue checks validate the running driver, but cannot
+// make an unsigned image loadable. This handoff never installs or starts it.
 //
-// Shutdown is ControlService(SERVICE_CONTROL_STOP); RtcIo exposes no unload
-// IOCTL, so there is nothing to send the device first. The old 0x84C request
-// was a no-op: 0x84C is INJECT_EX in the driver's ABI, so it always failed
-// with ERROR_INSUFFICIENT_BUFFER and no caller ever read the result.
+// A loaded build mismatch may only be deferred to the canonical ProgramData
+// path when its current ImagePath is not System32. System32 migration is an
+// in-place operation and requires a verified service stop before file removal.
 // ---------------------------------------------------------------------------
 enum StopResult { STOP_OK, STOP_FAILED, STOP_NOT_ATTEMPTED };
 
@@ -518,88 +794,79 @@ static int query_service_state(const wchar_t *name) {
     return 3;
 }
 
+// Only the expected build may be stopped in place. Older/different images are
+// migrated by changing ImagePath and waiting for a reboot.
 static StopResult stop_service_once(const wchar_t *name, DWORD *win32_out) {
     if (win32_out) *win32_out = ERROR_SUCCESS;
-
-    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr,
-        SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE);
-    if (!scm) {
-        if (win32_out) *win32_out = GetLastError();
+    if (!g_last_driver_version_responded || !g_last_driver_abi_rtcio ||
+        g_last_driver_version.build_id != RTCIO_BUILD_ID) {
+        if (win32_out) *win32_out = ERROR_REVISION_MISMATCH;
         return STOP_NOT_ATTEMPTED;
     }
+
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm) {
+        if (win32_out) *win32_out = GetLastError();
+        return STOP_FAILED;
+    }
     SC_HANDLE service = OpenServiceW(scm, name,
-        SERVICE_STOP | SERVICE_QUERY_STATUS | DELETE);
+        SERVICE_STOP | SERVICE_QUERY_STATUS);
     if (!service) {
-        DWORD open_err = GetLastError();
-        if (open_err == ERROR_SERVICE_DOES_NOT_EXIST) {
-            CloseServiceHandle(scm);
-            return STOP_OK;
-        }
-        if (win32_out) *win32_out = open_err;
+        if (win32_out) *win32_out = GetLastError();
         CloseServiceHandle(scm);
-        return STOP_NOT_ATTEMPTED;
+        return STOP_FAILED;
     }
 
     SERVICE_STATUS status = {};
-    QueryServiceStatus(service, &status);
-
+    if (!QueryServiceStatus(service, &status)) {
+        if (win32_out) *win32_out = GetLastError();
+        CloseServiceHandle(service);
+        CloseServiceHandle(scm);
+        return STOP_FAILED;
+    }
     if (status.dwCurrentState == SERVICE_STOPPED) {
         CloseServiceHandle(service);
         CloseServiceHandle(scm);
         return STOP_OK;
     }
-
-    if (status.dwCurrentState == SERVICE_STOP_PENDING) {
-        const DWORD started = GetTickCount();
-        do {
-            Sleep(100);
-            if (!QueryServiceStatus(service, &status)) {
-                if (win32_out) *win32_out = GetLastError();
-                CloseServiceHandle(service);
-                CloseServiceHandle(scm);
-                return STOP_FAILED;
-            }
-            if (status.dwCurrentState == SERVICE_STOPPED) break;
-        } while (GetTickCount() - started < 15000);
-        if (status.dwCurrentState != SERVICE_STOPPED) {
-            if (win32_out) *win32_out = ERROR_SERVICE_REQUEST_TIMEOUT;
+    if (status.dwCurrentState == SERVICE_RUNNING) {
+        if (!ControlService(service, SERVICE_CONTROL_STOP, &status) &&
+            GetLastError() != ERROR_SERVICE_NOT_ACTIVE) {
+            if (win32_out) *win32_out = GetLastError();
             CloseServiceHandle(service);
             CloseServiceHandle(scm);
             return STOP_FAILED;
         }
+    } else if (status.dwCurrentState != SERVICE_STOP_PENDING) {
+        if (win32_out) *win32_out = ERROR_SERVICE_CANNOT_ACCEPT_CTRL;
         CloseServiceHandle(service);
         CloseServiceHandle(scm);
-        return STOP_OK;
+        return STOP_FAILED;
     }
 
-    BOOL ok = ControlService(service, SERVICE_CONTROL_STOP, &status);
-    DWORD error = ok ? ERROR_SUCCESS : GetLastError();
-    if (ok || error == ERROR_SERVICE_NOT_ACTIVE) {
-        ok = TRUE;
-        error = ERROR_SUCCESS;
-        const DWORD started = GetTickCount();
-        do {
-            if (!QueryServiceStatus(service, &status)) {
-                error = GetLastError();
-                ok = FALSE;
-                break;
-            }
-            if (status.dwCurrentState == SERVICE_STOPPED) break;
-            Sleep(100);
-        } while (GetTickCount() - started < 5000);
-        if (ok && status.dwCurrentState != SERVICE_STOPPED) {
-            /* Never delete a service that is still running. A driver marked for
-             * deletion stays stuck in stop-pending and cannot be recreated until
-             * the machine reboots, which would remove the cheat for good. Leave
-             * it registered and let the caller report the failed stop. */
-            error = ERROR_SERVICE_REQUEST_TIMEOUT;
-            ok = FALSE;
+    const DWORD deadline = GetTickCount() + 8000;
+    do {
+        Sleep(100);
+        if (!QueryServiceStatus(service, &status)) {
+            if (win32_out) *win32_out = GetLastError();
+            CloseServiceHandle(service);
+            CloseServiceHandle(scm);
+            return STOP_FAILED;
         }
-    }
-    if (win32_out) *win32_out = error;
+        if (status.dwCurrentState == SERVICE_STOPPED) {
+            CloseServiceHandle(service);
+            CloseServiceHandle(scm);
+            return STOP_OK;
+        }
+    } while (GetTickCount() < deadline);
+
+    if (win32_out) *win32_out = ERROR_TIMEOUT;
     CloseServiceHandle(service);
     CloseServiceHandle(scm);
-    return (error == ERROR_SUCCESS) ? STOP_OK : STOP_FAILED;
+    log_driver_identity(
+        "[DRIVER] verified build %u did not stop before timeout",
+        (unsigned)g_last_driver_version.build_id);
+    return STOP_FAILED;
 }
 
 static const char *stop_result_name(StopResult result) {
@@ -631,17 +898,177 @@ static LONG verify_driver_signature(const wchar_t *path) {
     return result;
 }
 
+static bool query_service_image_path(SC_HANDLE service,
+    wchar_t *out, size_t out_count) {
+    if (!service || !out || !out_count) return false;
+    out[0] = L'\0';
+    DWORD needed = 0;
+    QueryServiceConfigW(service, nullptr, 0, &needed);
+    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER ||
+        needed < sizeof(QUERY_SERVICE_CONFIGW)) {
+        return false;
+    }
+    std::vector<BYTE> storage(needed);
+    auto *config = reinterpret_cast<QUERY_SERVICE_CONFIGW*>(storage.data());
+    if (!QueryServiceConfigW(service, config, needed, &needed) ||
+        !config->lpBinaryPathName) {
+        return false;
+    }
+    if (wcscpy_s(out, out_count, config->lpBinaryPathName) != 0) {
+        SetLastError(ERROR_INSUFFICIENT_BUFFER);
+        return false;
+    }
+    return true;
+}
+
+static bool normalize_service_image_path(const wchar_t *raw,
+    wchar_t out[MAX_PATH]) {
+    if (!raw || !raw[0] || !out) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+
+    wchar_t path[MAX_PATH] = {};
+    const wchar_t *begin = raw;
+    size_t length = wcslen(raw);
+    if (raw[0] == L'"') {
+        const wchar_t *end = wcschr(raw + 1, L'"');
+        if (!end || end == raw + 1) {
+            SetLastError(ERROR_INVALID_DATA);
+            return false;
+        }
+        begin = raw + 1;
+        length = (size_t)(end - begin);
+    }
+    if (!length || length >= _countof(path)) {
+        SetLastError(ERROR_INSUFFICIENT_BUFFER);
+        return false;
+    }
+    if (wcsncpy_s(path, _countof(path), begin, length) != 0) {
+        SetLastError(ERROR_INSUFFICIENT_BUFFER);
+        return false;
+    }
+
+    const wchar_t nt_prefix[] = L"\\??\\";
+    if (_wcsnicmp(path, nt_prefix, _countof(nt_prefix) - 1) == 0)
+        memmove(path, path + _countof(nt_prefix) - 1,
+            (wcslen(path + _countof(nt_prefix) - 1) + 1) * sizeof(wchar_t));
+
+    const wchar_t system_root_prefix[] = L"\\SystemRoot\\";
+    if (_wcsnicmp(path, system_root_prefix,
+            _countof(system_root_prefix) - 1) == 0) {
+        wchar_t windows_dir[MAX_PATH] = {};
+        const UINT windows_len = GetWindowsDirectoryW(
+            windows_dir, _countof(windows_dir));
+        if (!windows_len || windows_len >= _countof(windows_dir) ||
+            swprintf_s(out, MAX_PATH, L"%s\\%s", windows_dir,
+                path + _countof(system_root_prefix) - 1) < 0) {
+            SetLastError(ERROR_PATH_NOT_FOUND);
+            return false;
+        }
+        return true;
+    }
+
+    wchar_t expanded[MAX_PATH] = {};
+    const DWORD expanded_len = ExpandEnvironmentStringsW(
+        path, expanded, _countof(expanded));
+    if (!expanded_len || expanded_len > _countof(expanded)) {
+        SetLastError(ERROR_INSUFFICIENT_BUFFER);
+        return false;
+    }
+    const DWORD full_len = GetFullPathNameW(
+        expanded, MAX_PATH, out, nullptr);
+    if (!full_len || full_len >= MAX_PATH) {
+        SetLastError(ERROR_INSUFFICIENT_BUFFER);
+        return false;
+    }
+    return true;
+}
+
+static bool is_system32_nvvhci_path(const wchar_t *raw_path,
+    wchar_t normalized[MAX_PATH]) {
+    if (!normalize_service_image_path(raw_path, normalized))
+        return false;
+    wchar_t windows_dir[MAX_PATH] = {};
+    wchar_t system32_driver[MAX_PATH] = {};
+    const UINT windows_len = GetWindowsDirectoryW(
+        windows_dir, _countof(windows_dir));
+    if (!windows_len || windows_len >= _countof(windows_dir) ||
+        swprintf_s(system32_driver, _countof(system32_driver),
+            L"%s\\System32\\drivers\\nvvhci.sys", windows_dir) < 0) {
+        return false;
+    }
+    return _wcsicmp(normalized, system32_driver) == 0;
+}
+
 // Replace the on-disk driver atomically, but only with a complete embedded
 // payload. A failed write leaves the current driver file untouched.
-static bool install_or_update_signed_driver(void) {
-    post_driver_log("Preparing driver package...");
+static bool install_or_update_signed_driver(bool defer_until_reboot = false) {
+    post_driver_log("Preparando pacote do driver...");
+    init_install_log();
+
+    // Install to %ProgramData%\BrasaCheats\nvvhci.sys (not System32).
+    wchar_t brasa_dir[MAX_PATH] = {};
     wchar_t sys_path[MAX_PATH] = {};
-    const UINT sys_len = GetSystemDirectoryW(sys_path, _countof(sys_path));
-    if (!sys_len || sys_len >= _countof(sys_path) ||
-        wcscat_s(sys_path, L"\\drivers\\nvvhci.sys") != 0) {
-        SetLastError(ERROR_INSUFFICIENT_BUFFER);
-        log_driver_identity("[DRIVER] cannot construct system driver path");
+    // For deferred updates the running service holds a lock on sys_path, so
+    // the new image is staged to sys_path.next instead and the service
+    // ImagePath is updated to point there. After reboot the service loads from
+    // .next; the following clean-start run consolidates back to sys_path.
+    wchar_t sys_path_next[MAX_PATH] = {};
+    {
+        wchar_t pd[MAX_PATH] = {};
+        const DWORD exp = ExpandEnvironmentStringsW(L"%ProgramData%", pd, _countof(pd));
+        if (!exp || exp >= _countof(pd) ||
+            swprintf_s(brasa_dir, _countof(brasa_dir), L"%s\\BrasaCheats", pd) < 0 ||
+            swprintf_s(sys_path, _countof(sys_path),
+                L"%s\\nvvhci.sys", brasa_dir) < 0 ||
+            swprintf_s(sys_path_next, _countof(sys_path_next),
+                L"%s\\nvvhci.sys.next", brasa_dir) < 0) {
+            SetLastError(ERROR_INSUFFICIENT_BUFFER);
+            log_driver_identity("[DRIVER] cannot construct driver install path");
+            return false;
+        }
+    }
+    if (!ensure_directory(brasa_dir)) {
+        const DWORD error = GetLastError();
+        log_driver_identity("[DRIVER] cannot create ProgramData driver directory win32=%lu",
+            error);
+        SetLastError(error ? error : ERROR_PATH_NOT_FOUND);
         return false;
+    }
+
+    // Idempotency: if the .sys is already here and the service already points to
+    // this exact path, there is nothing to do.
+    if (!defer_until_reboot &&
+        GetFileAttributesW(sys_path) != INVALID_FILE_ATTRIBUTES) {
+        SC_HANDLE scm_id = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+        if (scm_id) {
+            SC_HANDLE svc_id = OpenServiceW(scm_id, DRIVER_SERVICE, SERVICE_QUERY_CONFIG);
+            if (svc_id) {
+                BYTE cfg_buf[2048] = {};
+                DWORD needed = 0;
+                if (QueryServiceConfigW(svc_id, (QUERY_SERVICE_CONFIGW*)cfg_buf,
+                        sizeof(cfg_buf), &needed)) {
+                    wchar_t img[MAX_PATH] = {};
+                    wchar_t normalized_img[MAX_PATH] = {};
+                    const wchar_t *raw_img =
+                        ((QUERY_SERVICE_CONFIGW*)cfg_buf)->lpBinaryPathName;
+                    if (raw_img &&
+                        wcscpy_s(img, _countof(img), raw_img) == 0 &&
+                        normalize_service_image_path(img, normalized_img) &&
+                        _wcsicmp(normalized_img, sys_path) == 0) {
+                        log_driver_identity(
+                            "[DRIVER] idempotent: nvvhci already at correct path; skipping reinstall");
+                        log_install("[install] idempotent: nvvhci already installed at %ls", sys_path);
+                        CloseServiceHandle(svc_id);
+                        CloseServiceHandle(scm_id);
+                        return true;
+                    }
+                }
+                CloseServiceHandle(svc_id);
+            }
+            CloseServiceHandle(scm_id);
+        }
     }
 
     wchar_t temp_path[MAX_PATH] = {};
@@ -652,6 +1079,7 @@ static bool install_or_update_signed_driver(void) {
         log_driver_identity("[DRIVER] cannot construct staging path");
         return false;
     }
+    log_install("[install] staging driver to %ls", temp_path);
 
     HRSRC resource = FindResourceW(nullptr, MAKEINTRESOURCEW(110), RT_RCDATA);
     if (!resource) {
@@ -696,7 +1124,7 @@ static bool install_or_update_signed_driver(void) {
     }
 
     {
-        post_driver_log("Installing certificate chain...");
+        post_driver_log("Instalando cadeia de certificados...");
         if (!trust_install()) {
             const DWORD trust_error = GetLastError();
             log_driver_identity("[DRIVER] trust_install failed before driver install win32=%lu",
@@ -714,68 +1142,360 @@ static bool install_or_update_signed_driver(void) {
             return false;
         }
 
-        post_driver_log("Verifying signed driver...");
+        post_driver_log("Verificando driver assinado...");
         char verify_msg[256] = {};
         if (trust_verify(temp_path, verify_msg, sizeof(verify_msg))) {
             log_driver_identity("[DRIVER] trust_verify OK for staged driver");
+            log_install("[install] trust_verify OK staged=%ls", temp_path);
         } else {
             log_driver_identity(
                 "[DRIVER] trust_verify failed: %s",
                 verify_msg[0] ? verify_msg : "unknown");
+            log_install("[install] trust_verify FAIL: %s", verify_msg[0] ? verify_msg : "unknown");
             DeleteFileW(temp_path);
             SetLastError(TRUST_E_SUBJECT_NOT_TRUSTED);
             return false;
         }
     }
 
-    post_driver_log("Installing signed driver...");
-    if (!MoveFileExW(temp_path, sys_path,
+    post_driver_log("Instalando driver assinado...");
+    // For deferred updates the running service holds sys_path; stage to .next.
+    const wchar_t *dest_path = defer_until_reboot ? sys_path_next : sys_path;
+    if (defer_until_reboot)
+        DeleteFileW(sys_path_next); // remove any stale .next from a previous attempt
+    if (!MoveFileExW(temp_path, dest_path,
             MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         error = GetLastError();
         DeleteFileW(temp_path);
         SetLastError(error);
-        log_driver_identity("[DRIVER] atomic driver replacement failed win32=%lu",
-            error);
+        log_driver_identity("[DRIVER] atomic driver replacement failed dest=%ls win32=%lu", dest_path, error);
+        log_install("[install] MoveFileEx FAIL win32=%lu", error);
         return false;
     }
-    log_driver_identity("[DRIVER] installed signed nvvhci.sys (%lu bytes)", size);
+    log_driver_identity("[DRIVER] installed signed nvvhci.sys (%lu bytes) to %ls", size, dest_path);
+    log_install("[install] nvvhci.sys written to %ls (%lu bytes)", dest_path, size);
 
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ALL_ACCESS);
     if (!scm) {
-        log_driver_identity("[DRIVER] OpenSCManager for install failed win32=%lu",
-            GetLastError());
+        log_driver_identity("[DRIVER] OpenSCManager for install failed win32=%lu", GetLastError());
         return false;
     }
-    SC_HANDLE service = OpenServiceW(scm, DRIVER_SERVICE, SERVICE_QUERY_STATUS);
-    if (!service) {
-        const DWORD open_error = GetLastError();
-        if (open_error != ERROR_SERVICE_DOES_NOT_EXIST) {
-            log_driver_identity("[DRIVER] OpenService failed win32=%lu",
-                open_error);
-            CloseServiceHandle(scm);
-            return false;
-        }
-        service = CreateServiceW(scm, DRIVER_SERVICE, L"nvvhci",
-            SERVICE_ALL_ACCESS, SERVICE_KERNEL_DRIVER, SERVICE_DEMAND_START,
-            SERVICE_ERROR_NORMAL, sys_path, nullptr, nullptr, nullptr,
-            nullptr, nullptr);
+    if (defer_until_reboot) {
+        SC_HANDLE service = OpenServiceW(scm, DRIVER_SERVICE,
+            SERVICE_CHANGE_CONFIG | SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG);
         if (!service) {
-            log_driver_identity("[DRIVER] CreateService failed win32=%lu",
-                GetLastError());
+            const DWORD service_error = GetLastError();
+            log_driver_identity(
+                "[DRIVER] deferred migration: OpenService failed win32=%lu",
+                service_error);
             CloseServiceHandle(scm);
+            SetLastError(service_error);
             return false;
         }
-        log_driver_identity("[DRIVER] created nvvhci service (demand-start)");
+        wchar_t old_image_raw[MAX_PATH] = {};
+        wchar_t old_image_normalized[MAX_PATH] = {};
+        if (!query_service_image_path(
+                service, old_image_raw, _countof(old_image_raw))) {
+            const DWORD service_error = GetLastError();
+            log_driver_identity(
+                "[DRIVER] deferred migration: cannot read ImagePath win32=%lu",
+                service_error);
+            CloseServiceHandle(service);
+            CloseServiceHandle(scm);
+            SetLastError(service_error ? service_error : ERROR_INVALID_DATA);
+            return false;
+        }
+        if (!normalize_service_image_path(old_image_raw, old_image_normalized)) {
+            const DWORD service_error = GetLastError();
+            log_driver_identity(
+                "[DRIVER] deferred migration: unsupported existing ImagePath win32=%lu",
+                service_error);
+            CloseServiceHandle(service);
+            CloseServiceHandle(scm);
+            SetLastError(service_error ? service_error : ERROR_INVALID_DATA);
+            return false;
+        }
+        SERVICE_STATUS status = {};
+        if (!QueryServiceStatus(service, &status) ||
+            status.dwCurrentState != SERVICE_RUNNING) {
+            DWORD service_error = GetLastError();
+            if (!service_error) service_error = ERROR_SERVICE_NOT_ACTIVE;
+            log_driver_identity(
+                "[DRIVER] deferred migration: expected running service state=%lu win32=%lu",
+                status.dwCurrentState, service_error);
+            CloseServiceHandle(service);
+            CloseServiceHandle(scm);
+            SetLastError(service_error);
+            return false;
+        }
+        if (is_system32_nvvhci_path(old_image_raw, old_image_normalized)) {
+            log_driver_identity(
+                "[DRIVER] deferred migration refused for System32 ImagePath; "
+                "stop the verified service and migrate in place");
+            CloseServiceHandle(service);
+            CloseServiceHandle(scm);
+            SetLastError(ERROR_BUSY);
+            return false;
+        }
+        if (!ChangeServiceConfigW(service, SERVICE_NO_CHANGE, SERVICE_DEMAND_START,
+                SERVICE_NO_CHANGE, dest_path, nullptr, nullptr, nullptr,
+                nullptr, nullptr, nullptr)) {
+            const DWORD service_error = GetLastError();
+            log_driver_identity(
+                "[DRIVER] deferred migration: ImagePath/Start update failed win32=%lu",
+                service_error);
+            CloseServiceHandle(service);
+            CloseServiceHandle(scm);
+            SetLastError(service_error);
+            return false;
+        }
+        log_driver_identity(
+            "[DRIVER] deferred migration: build %u staged at %ls; ImagePath updated, current image left running",
+            (unsigned)RTCIO_BUILD_ID, dest_path);
+        log_install(
+            "[install] deferred migration: build=%u path=%ls Start=demand; reboot required",
+            (unsigned)RTCIO_BUILD_ID, dest_path);
+        CloseServiceHandle(service);
+        CloseServiceHandle(scm);
+        return true;
     }
+
+    // Keep the existing service identity, but only change its ImagePath after
+    // the service is stopped. A System32 migration must never replace a file
+    // while its image is loaded.
+    SC_HANDLE service = OpenServiceW(scm, DRIVER_SERVICE,
+        SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG | SERVICE_CHANGE_CONFIG);
+    if (service) {
+        SERVICE_STATUS status = {};
+        if (!QueryServiceStatus(service, &status)) {
+            const DWORD service_error = GetLastError();
+            CloseServiceHandle(service);
+            CloseServiceHandle(scm);
+            SetLastError(service_error);
+            return false;
+        }
+        if (status.dwCurrentState != SERVICE_STOPPED) {
+            log_driver_identity(
+                "[DRIVER] migration refused: service must be stopped first state=%lu",
+                status.dwCurrentState);
+            CloseServiceHandle(service);
+            CloseServiceHandle(scm);
+            SetLastError(ERROR_SERVICE_CANNOT_ACCEPT_CTRL);
+            return false;
+        }
+
+        wchar_t old_image_raw[MAX_PATH] = {};
+        wchar_t old_image_normalized[MAX_PATH] = {};
+        if (!query_service_image_path(
+                service, old_image_raw, _countof(old_image_raw))) {
+            const DWORD service_error = GetLastError();
+            log_driver_identity(
+                "[DRIVER] migration refused: cannot read existing ImagePath win32=%lu",
+                service_error);
+            CloseServiceHandle(service);
+            CloseServiceHandle(scm);
+            SetLastError(service_error ? service_error : ERROR_INVALID_DATA);
+            return false;
+        }
+        if (!normalize_service_image_path(old_image_raw, old_image_normalized)) {
+            const DWORD service_error = GetLastError();
+            log_driver_identity(
+                "[DRIVER] migration refused: unsupported existing ImagePath win32=%lu",
+                service_error);
+            CloseServiceHandle(service);
+            CloseServiceHandle(scm);
+            SetLastError(service_error ? service_error : ERROR_INVALID_DATA);
+            return false;
+        }
+        const bool old_is_system32 = is_system32_nvvhci_path(
+            old_image_raw, old_image_normalized);
+
+        if (!ChangeServiceConfigW(service, SERVICE_NO_CHANGE,
+                SERVICE_DEMAND_START, SERVICE_NO_CHANGE, sys_path,
+                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr)) {
+            const DWORD service_error = GetLastError();
+            log_driver_identity(
+                "[DRIVER] migration aborted: ImagePath update failed win32=%lu",
+                service_error);
+            CloseServiceHandle(service);
+            CloseServiceHandle(scm);
+            SetLastError(service_error);
+            return false;
+        }
+        log_driver_identity(
+            "[DRIVER] migration: ImagePath updated to canonical path=%ls",
+            sys_path);
+
+        if (old_is_system32 &&
+            _wcsicmp(old_image_normalized, sys_path) != 0) {
+            const DWORD attributes = GetFileAttributesW(old_image_normalized);
+            const DWORD attributes_error = attributes == INVALID_FILE_ATTRIBUTES
+                ? GetLastError() : ERROR_SUCCESS;
+            const bool old_file_absent = attributes == INVALID_FILE_ATTRIBUTES &&
+                (attributes_error == ERROR_FILE_NOT_FOUND ||
+                 attributes_error == ERROR_PATH_NOT_FOUND);
+            const bool old_file_removed = old_file_absent ||
+                (attributes != INVALID_FILE_ATTRIBUTES &&
+                 DeleteFileW(old_image_normalized));
+            if (!old_file_removed) {
+                const DWORD file_error = attributes == INVALID_FILE_ATTRIBUTES
+                    ? attributes_error : GetLastError();
+                if (!ChangeServiceConfigW(service, SERVICE_NO_CHANGE,
+                        SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, old_image_raw,
+                        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr)) {
+                    log_driver_identity(
+                        "[DRIVER] migration rollback failed after old-file removal error "
+                        "path=%ls file_win32=%lu rollback_win32=%lu",
+                        old_image_normalized, file_error, GetLastError());
+                } else {
+                    log_driver_identity(
+                        "[DRIVER] migration ImagePath rolled back after old-file removal error");
+                }
+                log_driver_identity(
+                    "[DRIVER] migration: old System32 driver removal failed path=%ls win32=%lu",
+                    old_image_normalized, file_error);
+                CloseServiceHandle(service);
+                CloseServiceHandle(scm);
+                SetLastError(file_error ? file_error : ERROR_ACCESS_DENIED);
+                return false;
+            }
+        }
+        if (old_is_system32) {
+            log_driver_identity(
+                "[DRIVER] migration: removed old System32 driver path=%ls",
+                old_image_normalized);
+            log_install(
+                "[install] migration: old System32 driver removed path=%ls",
+                old_image_normalized);
+        }
+        log_install("[install] ImagePath updated to canonical ProgramData path=%ls",
+            sys_path);
+        CloseServiceHandle(service);
+        CloseServiceHandle(scm);
+        return true;
+    }
+
+    const DWORD open_error = GetLastError();
+    if (open_error != ERROR_SERVICE_DOES_NOT_EXIST) {
+        log_driver_identity(
+            "[DRIVER] OpenService for ImagePath migration failed win32=%lu",
+            open_error);
+        CloseServiceHandle(scm);
+        SetLastError(open_error);
+        return false;
+    }
+
+    service = CreateServiceW(scm, DRIVER_SERVICE, L"nvvhci",
+        SERVICE_ALL_ACCESS, SERVICE_KERNEL_DRIVER, SERVICE_DEMAND_START,
+        SERVICE_ERROR_NORMAL, sys_path, nullptr, nullptr, nullptr,
+        nullptr, nullptr);
+    if (!service) {
+        const DWORD create_err = GetLastError();
+        log_driver_identity("[DRIVER] CreateService failed win32=%lu", create_err);
+        log_install("[install] CreateService FAIL win32=%lu path=%ls", create_err, sys_path);
+        CloseServiceHandle(scm);
+        return false;
+    }
+    log_driver_identity("[DRIVER] created nvvhci service path=%ls", sys_path);
+    log_install("[install] CreateService OK path=%ls", sys_path);
     CloseServiceHandle(service);
     CloseServiceHandle(scm);
     return true;
 }
 
 // ------------------------------------------------------- stale device alias
-// Stopping nvvhci leaves \DosDevices\RtcIo behind, still pointing at the dead
-// \Device\RtcIo. Every later StartService then fails with 183
+// A previous nvvhci unload can leave \DosDevices\NvvHci behind, still pointing
+// at the dead \Device\NvvHci. Every later StartService then fails with 183
 // (ERROR_ALREADY_EXISTS) until somebody deletes the orphan link by hand.
+// ------------------------------------------------- wedged service (STOP_PENDING)
+// A legacy driver enters STOP_PENDING the moment Windows begins unloading it,
+// and that unload only finishes once every open handle to \\.\NvvHci is closed.
+// An overlay that outlived its loader - or a copy killed while another one kept
+// running - therefore pins the service in STOP_PENDING, every later StartService
+// fails with 1053/1460, and the loader reports a driver that "does not exist"
+// (win32=2) because the device object went away with the unload. None of that
+// needs a reboot: the orphans are our own payload, and ending them lets the
+// pending unload complete.
+static void log_service_status_detail(const char *tag) {
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm) return;
+    SC_HANDLE service = OpenServiceW(scm, DRIVER_SERVICE, SERVICE_QUERY_STATUS);
+    if (service) {
+        SERVICE_STATUS st = {};
+        if (QueryServiceStatus(service, &st))
+            log_driver_identity(
+                "[DRIVER] %s service=%ls state=%lu win32_exit=%lu specific_exit=%lu "
+                "checkpoint=%lu wait_hint=%lu controls=0x%08lX",
+                tag, DRIVER_SERVICE, st.dwCurrentState, st.dwWin32ExitCode,
+                st.dwServiceSpecificExitCode, st.dwCheckPoint, st.dwWaitHint,
+                st.dwControlsAccepted);
+        CloseServiceHandle(service);
+    }
+    CloseServiceHandle(scm);
+}
+
+// Only the runtime payloads this loader spawns are ended; nothing else is touched.
+static int terminate_orphan_runtime(void) {
+    static const wchar_t *const names[] = {
+        L"brasamain.exe", L"RobRunPort.exe", L"brasamain64.exe"
+    };
+    const DWORD self = GetCurrentProcessId();
+    int killed = 0;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return 0;
+    PROCESSENTRY32W e = {}; e.dwSize = sizeof(e);
+    if (Process32FirstW(snap, &e)) do {
+        if (e.th32ProcessID == self) continue;
+        for (size_t i = 0; i < _countof(names); ++i) {
+            if (_wcsicmp(e.szExeFile, names[i]) != 0) continue;
+            HANDLE proc = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE,
+                e.th32ProcessID);
+            if (!proc) {
+                log_driver_identity(
+                    "[DRIVER] recovery: orphan %ls pid=%lu cannot be opened win32=%lu",
+                    e.szExeFile, e.th32ProcessID, GetLastError());
+                break;
+            }
+            if (TerminateProcess(proc, ERROR_CANCELLED)) {
+                WaitForSingleObject(proc, 4000);
+                log_driver_identity("[DRIVER] recovery: ended orphan %ls pid=%lu",
+                    e.szExeFile, e.th32ProcessID);
+                ++killed;
+            }
+            CloseHandle(proc);
+            break;
+        }
+    } while (Process32NextW(snap, &e));
+    CloseHandle(snap);
+    return killed;
+}
+
+// Returns true when the service is no longer pending, whatever it settled on.
+static bool recover_pending_service(int pending_state) {
+    log_service_status_detail("pending");
+    const int killed = terminate_orphan_runtime();
+    log_driver_identity("[DRIVER] recovery: orphan cleanup ended=%d starting_pending=%d",
+        killed, pending_state == 5 ? 1 : 0);
+
+    const DWORD began = GetTickCount();
+    do {
+        if (query_service_state(DRIVER_SERVICE) != 4) break;
+        Sleep(100);
+    } while (GetTickCount() - began < 8000);
+    int state = query_service_state(DRIVER_SERVICE);
+    log_service_status_detail("after orphan cleanup");
+    log_driver_identity("[DRIVER] recovery: state after cleanup=%d", state);
+
+    if (state == 4) {
+        // Never issue SERVICE_CONTROL_STOP: signed build 4090 bugchecks 0xE1
+        // in nt!IopLoadUnloadDriver when its unload runs. A STOP_PENDING state
+        // left by an older image is cleared by Windows on the next reboot.
+        log_driver_identity(
+            "[DRIVER] recovery: stop-pending service left untouched; reboot required to clear state");
+    }
+    return state != 4 && state != 5;
+}
+
 static void clear_stale_device_symlink(void) {
     HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
     if (!ntdll) return;
@@ -796,26 +1516,32 @@ static void clear_stale_device_symlink(void) {
         ULONG Attributes; PVOID SecurityDescriptor; PVOID SecurityQoS;
     };
 
-    wchar_t name[] = L"\\DosDevices\\RtcIo";
-    LinkName link_name = {};
-    link_name.Length = (USHORT)(wcslen(name) * sizeof(wchar_t));
-    link_name.MaximumLength = (USHORT)(link_name.Length + sizeof(wchar_t));
-    link_name.Buffer = name;
+    /* Remove both the retired and current alias so a stale symlink left by an
+     * older image cannot make the next StartService fail with error 183. */
+    const wchar_t *aliases[] = { L"\\DosDevices\\RtcIo", L"\\DosDevices\\NvvHci" };
+    for (size_t i = 0; i < _countof(aliases); ++i) {
+        wchar_t name[64] = {};
+        wcsncpy_s(name, _countof(name), aliases[i], _TRUNCATE);
+        LinkName link_name = {};
+        link_name.Length = (USHORT)(wcslen(name) * sizeof(wchar_t));
+        link_name.MaximumLength = (USHORT)(link_name.Length + sizeof(wchar_t));
+        link_name.Buffer = name;
 
-    LinkAttributes attributes = {};
-    attributes.Length = sizeof(attributes);
-    attributes.ObjectName = &link_name;
-    attributes.Attributes = 0x40; // OBJ_CASE_INSENSITIVE
+        LinkAttributes attributes = {};
+        attributes.Length = sizeof(attributes);
+        attributes.ObjectName = &link_name;
+        attributes.Attributes = 0x40; // OBJ_CASE_INSENSITIVE
 
-    HANDLE link = nullptr;
-    const LONG open_status = pOpen(&link, 0x00010000u /* DELETE */, &attributes);
-    if (open_status != 0) return; // absent or already cleaned: nothing to do
+        HANDLE link = nullptr;
+        const LONG open_status = pOpen(&link, 0x00010000u /* DELETE */, &attributes);
+        if (open_status != 0) continue; // absent or already cleaned: nothing to do
 
-    const LONG delete_status = pTemp(link);
-    pClose(link);
-    log_driver_identity(
-        "[DRIVER] stale \\DosDevices\\RtcIo alias removed status=0x%08lX",
-        (unsigned long)delete_status);
+        const LONG delete_status = pTemp(link);
+        pClose(link);
+        log_driver_identity(
+            "[DRIVER] stale %ls alias removed status=0x%08lX",
+            aliases[i], (unsigned long)delete_status);
+    }
 }
 
 // Start the already-installed, already-signed service without writing anything.
@@ -841,7 +1567,7 @@ static bool start_installed_driver_only(void) {
     SERVICE_STATUS status = {};
     QueryServiceStatus(service, &status);
     if (status.dwCurrentState != SERVICE_RUNNING) {
-        post_driver_log("Starting installed driver service...");
+        post_driver_log("Iniciando servico do driver instalado...");
         clear_stale_device_symlink();
         if (!StartServiceW(service, 0, nullptr)) {
             DWORD error = GetLastError();
@@ -851,7 +1577,26 @@ static bool start_installed_driver_only(void) {
                 if (StartServiceW(service, 0, nullptr)) error = 0;
                 else error = GetLastError();
             }
+            if (error == ERROR_DRIVER_FAILED_PRIOR_UNLOAD) {
+                log_driver_identity(
+                    "[DRIVER] start-only: previous driver image still resident win32=%lu; waiting for unload",
+                    error);
+                const DWORD deadline = GetTickCount() + 5000;
+                do {
+                    Sleep(500);
+                    clear_stale_device_symlink();
+                    if (StartServiceW(service, 0, nullptr)) { error = 0; break; }
+                    error = GetLastError();
+                    log_driver_identity("[DRIVER] start-only: StartService retry win32=%lu", error);
+                } while (error == ERROR_DRIVER_FAILED_PRIOR_UNLOAD &&
+                         GetTickCount() < deadline);
+            }
             if (error && error != ERROR_SERVICE_ALREADY_RUNNING) {
+                if (error == ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION) {
+                    log_driver_identity(
+                        "[DRIVER] start-only: Windows application-control policy blocked %ls (win32=%lu)",
+                        DRIVER_SERVICE, error);
+                }
                 log_driver_identity(
                     "[DRIVER] start-only: StartService=%ls failed win32=%lu",
                     DRIVER_SERVICE, error);
@@ -861,12 +1606,11 @@ static bool start_installed_driver_only(void) {
                 return false;
             }
         }
-        const DWORD started = GetTickCount();
-        do {
+        for (int _wi = 0; _wi < 20; _wi++) {
+            Sleep(500);
             if (!QueryServiceStatus(service, &status)) break;
             if (status.dwCurrentState == SERVICE_RUNNING) break;
-            Sleep(100);
-        } while (GetTickCount() - started < 10000);
+        }
     }
     const bool running = status.dwCurrentState == SERVICE_RUNNING;
     CloseServiceHandle(service);
@@ -882,16 +1626,31 @@ static bool start_installed_driver_only(void) {
     log_driver_identity(
         "[DRIVER] start-only: service=%ls running device_match=%s",
         DRIVER_SERVICE, match ? "yes" : "no");
+    if (!match && g_last_driver_version_responded &&
+        g_last_driver_abi_rtcio &&
+        g_last_driver_version.build_id != RTCIO_BUILD_ID) {
+        if (install_or_update_signed_driver(true)) {
+            g_driver_reboot_required = true;
+            post_driver_log("Driver 4101 staged; reboot required before it can load.");
+            log_driver_identity(
+                "[DRIVER] start-only: old build %u left running; build %u configured for next boot",
+                (unsigned)g_last_driver_version.build_id,
+                (unsigned)RTCIO_BUILD_ID);
+            SetLastError(ERROR_SUCCESS_REBOOT_REQUIRED);
+            return false;
+        }
+    }
     if (!match) SetLastError(ERROR_REVISION_MISMATCH);
     return match;
 }
 
-// Install (or repair) the signed nvvhci driver and start its service. A
-// responding stale build is stopped before the signed replacement is written;
-// unknown active providers are refused. Never replaces the image while the
-// game is running; starting the installed one is allowed.
+// Install (or repair) the signed nvvhci driver and start its service. Query the
+// running image's VERSION first: mismatched builds are only deferred when safe,
+// while only the expected build may be stopped for an in-place swap.
+// Unknown active providers are refused; no image is replaced while the game runs.
 static bool start_signed_driver(void) {
-    post_driver_log("Checking certificate chain...");
+    g_driver_reboot_required = false;
+    post_driver_log("Verificando cadeia de certificados...");
     if (!trust_install()) {
         const DWORD error = GetLastError();
         log_driver_identity("[DRIVER] trust_install failed win32=%lu", error);
@@ -902,8 +1661,12 @@ static bool start_signed_driver(void) {
     int service_state = query_service_state(DRIVER_SERVICE);
     if (find_process(GAME_EXE)) {
         if (service_state == 1) {
-            post_driver_log("Game already running; starting the installed driver only...");
+            post_driver_log("Jogo ja esta aberto; iniciando apenas o driver instalado...");
             if (start_installed_driver_only()) return true;
+            if (g_driver_reboot_required) {
+                SetLastError(ERROR_SUCCESS_REBOOT_REQUIRED);
+                return false;
+            }
             log_driver_identity(
                 "[DRIVER] start-only path failed win32=%lu with %ls running",
                 GetLastError(), GAME_EXE);
@@ -928,36 +1691,78 @@ static bool start_signed_driver(void) {
             log_driver_identity(
                 "[DRIVER] nvvhci service remained pending state=%d",
                 service_state);
+            if (recover_pending_service(service_state)) {
+                service_state = query_service_state(DRIVER_SERVICE);
+                log_driver_identity(
+                    "[DRIVER] recovery settled nvvhci state=%d; continuing",
+                    service_state);
+            }
+        }
+        if (service_state == 4 || service_state == 5) {
+            log_driver_identity(
+                "[DRIVER] nvvhci is wedged in state=%d; a reboot is required",
+                service_state);
             SetLastError(ERROR_SERVICE_REQUEST_TIMEOUT);
             return false;
         }
     }
 
-    if (g_last_driver_version_responded) {
-        if (service_state != 0) {
+    if (service_state == 0) {
+        KDRV_VERSION_INFO activeVersion = {};
+        DWORD versionError = ERROR_SUCCESS, versionBytes = 0;
+        const bool versionResponded = query_driver_version(
+            &activeVersion, &versionError, &versionBytes);
+        g_last_driver_version = activeVersion;
+        g_last_driver_version_error = versionError;
+        g_last_driver_version_bytes = versionBytes;
+        g_last_driver_version_responded = versionResponded;
+        if (!versionResponded || !g_last_driver_abi_rtcio) {
             log_driver_identity(
-                "[DRIVER] refusing stale-build repair: responding device without running nvvhci service state=%d",
-                service_state);
-            SetLastError(ERROR_SERVICE_NOT_ACTIVE);
+                "[DRIVER] migration refused: running service did not answer NvvHci VERSION win32=%lu bytes=%lu",
+                versionError, versionBytes);
+            SetLastError(versionResponded ? ERROR_REVISION_MISMATCH :
+                (versionError ? versionError : ERROR_SERVICE_NOT_ACTIVE));
             return false;
         }
+        log_driver_identity(
+            "[DRIVER] migration VERSION query: loaded_build=%u expected_build=%u",
+            (unsigned)activeVersion.build_id, (unsigned)RTCIO_BUILD_ID);
+        if (activeVersion.build_id != RTCIO_BUILD_ID) {
+            if (!install_or_update_signed_driver(true)) {
+                const DWORD error = GetLastError();
+                log_driver_identity(
+                    "[DRIVER] reboot migration staging failed win32=%lu", error);
+                SetLastError(error);
+                return false;
+            }
+            g_driver_reboot_required = true;
+            post_driver_log("Driver 4101 staged; reboot required before it can load.");
+            log_driver_identity(
+                "[DRIVER] old build %u left running; build %u configured for next boot",
+                (unsigned)activeVersion.build_id, (unsigned)RTCIO_BUILD_ID);
+            SetLastError(ERROR_SUCCESS_REBOOT_REQUIRED);
+            return false;
+        }
+
         DWORD stop_error = ERROR_SUCCESS;
         const StopResult stopped = stop_service_once(DRIVER_SERVICE, &stop_error);
         if (stopped != STOP_OK) {
             log_driver_identity(
-                "[DRIVER] stale nvvhci stop failed result=%s win32=%lu",
-                stop_result_name(stopped), stop_error);
+                "[DRIVER] verified build %u could not be stopped in place result=%s win32=%lu",
+                (unsigned)activeVersion.build_id, stop_result_name(stopped),
+                stop_error);
             SetLastError(stop_error ? stop_error : ERROR_SERVICE_REQUEST_TIMEOUT);
             return false;
         }
-        driver_version_matches();
-        if (g_last_driver_device_opened) {
+        service_state = query_service_state(DRIVER_SERVICE);
+        if (service_state != 1) {
             log_driver_identity(
-                "[DRIVER] stale driver still answers after service stop; refusing replacement");
-            SetLastError(ERROR_BUSY);
+                "[DRIVER] verified build stop did not settle to STOPPED state=%d",
+                service_state);
+            SetLastError(ERROR_SERVICE_REQUEST_TIMEOUT);
             return false;
         }
-    } else if (service_state == 0 || service_state == 3) {
+    } else if (service_state == 3) {
         log_driver_identity(
             "[DRIVER] refusing replacement with unverified service state=%d",
             service_state);
@@ -1005,12 +1810,12 @@ static bool start_signed_driver(void) {
             SetLastError(ERROR_BUSY);
             return false;
         }
-        post_driver_log("Starting driver service...");
+        post_driver_log("Iniciando servico do driver...");
         clear_stale_device_symlink();
         if (!StartServiceW(service, 0, nullptr)) {
             DWORD start_error = GetLastError();
             if (start_error == ERROR_ALREADY_EXISTS) {
-                /* Stale \DosDevices\RtcIo symlink â€” driver handles it now,
+                /* Stale \DosDevices\NvvHci symlink ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â driver handles it now,
                    but older builds may still leave one.  Retry once. */
                 Sleep(200);
                 clear_stale_device_symlink();
@@ -1019,7 +1824,30 @@ static bool start_signed_driver(void) {
                 else
                     start_error = 0;
             }
+            if (start_error == ERROR_DRIVER_FAILED_PRIOR_UNLOAD) {
+                /* A prior image is still resident. Retry only this transient
+                 * unload condition; policy blocks such as 4551 are terminal. */
+                log_driver_identity(
+                    "[DRIVER] signed path: previous driver image still resident win32=%lu; waiting for unload",
+                    start_error);
+                const DWORD unload_deadline = GetTickCount() + 5000;
+                do {
+                    Sleep(500);
+                    clear_stale_device_symlink();
+                    if (StartServiceW(service, 0, nullptr)) { start_error = 0; break; }
+                    start_error = GetLastError();
+                    log_driver_identity(
+                        "[DRIVER] signed path: StartService retry win32=%lu",
+                        start_error);
+                } while (start_error == ERROR_DRIVER_FAILED_PRIOR_UNLOAD &&
+                         GetTickCount() < unload_deadline);
+            }
             if (start_error != 0 && start_error != ERROR_SERVICE_ALREADY_RUNNING) {
+                if (start_error == ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION) {
+                    log_driver_identity(
+                        "[DRIVER] Windows application-control policy blocked %ls (win32=%lu)",
+                        DRIVER_SERVICE, start_error);
+                }
                 log_driver_identity(
                     "[DRIVER] signed path: StartService=%ls failed win32=%lu",
                     DRIVER_SERVICE, start_error);
@@ -1029,12 +1857,11 @@ static bool start_signed_driver(void) {
                 return false;
             }
         }
-        const DWORD started = GetTickCount();
-        do {
+        for (int _wi = 0; _wi < 20; _wi++) {
+            Sleep(500);
             if (!QueryServiceStatus(service, &status)) break;
             if (status.dwCurrentState == SERVICE_RUNNING) break;
-            Sleep(100);
-        } while (GetTickCount() - started < 10000);
+        }
     }
     const bool service_running = status.dwCurrentState == SERVICE_RUNNING;
     CloseServiceHandle(service);
@@ -1047,11 +1874,33 @@ static bool start_signed_driver(void) {
         SetLastError(ERROR_SERVICE_NOT_ACTIVE);
         return false;
     }
-    const bool match = driver_version_matches();
+    bool match = driver_version_matches();
+    DWORD verify_error = match ? ERROR_SUCCESS : GetLastError();
     log_driver_identity(
-        "[DRIVER] signed path: service=%ls initial=%lu final=running device_match=%s",
-        DRIVER_SERVICE, (unsigned long)initial_state, match ? "yes" : "no");
-    if (!match) SetLastError(ERROR_REVISION_MISMATCH);
+        "[DRIVER] signed path: service=%ls initial=%lu final=running device_match=%s build=%u",
+        DRIVER_SERVICE, (unsigned long)initial_state, match ? "yes" : "no",
+        (unsigned)g_last_driver_version.build_id);
+
+    if (!match && verify_error == ERROR_REVISION_MISMATCH &&
+        g_last_driver_version_responded && g_last_driver_abi_rtcio &&
+        g_last_driver_version.build_id != RTCIO_BUILD_ID) {
+        log_driver_identity(
+            "[DRIVER] loaded build %u differs from expected %u; switching ImagePath without stopping",
+            (unsigned)g_last_driver_version.build_id, (unsigned)RTCIO_BUILD_ID);
+        if (install_or_update_signed_driver(true)) {
+            g_driver_reboot_required = true;
+            post_driver_log("Driver 4101 staged; reboot required before it can load.");
+            SetLastError(ERROR_SUCCESS_REBOOT_REQUIRED);
+            return false;
+        }
+        verify_error = GetLastError();
+    }
+    if (!match)
+        SetLastError(verify_error ? verify_error : ERROR_SERVICE_NOT_ACTIVE);
+    log_install("[install] start_signed_driver result=%s build=%u win32=%lu",
+        match ? "OK" : "FAIL",
+        (unsigned)g_last_driver_version.build_id,
+        match ? 0UL : (unsigned long)(verify_error ? verify_error : GetLastError()));
     return match;
 }
 
@@ -1120,7 +1969,7 @@ static bool request_signed_driver_start(DWORD *error_out) {
 
 static DWORD WINAPI driver_start_worker(LPVOID) {
     trust_set_stage_logger(post_driver_log);
-    post_driver_log("Initializing driver components...");
+    post_driver_log("Inicializando componentes do driver...");
 
     DWORD error = ERROR_SUCCESS;
     const bool ok = request_signed_driver_start(&error);
@@ -1128,8 +1977,8 @@ static DWORD WINAPI driver_start_worker(LPVOID) {
 
     g_driver_service_error = error;
     InterlockedExchange(&g_driver_start_result, ok ? 1 : -1);
-    post_driver_log(ok ? "Driver service started successfully"
-                       : "Driver startup reported an error");
+    post_driver_log(ok ? "Servico do driver iniciado com sucesso"
+                       : "O driver relatou um erro ao iniciar");
     trust_set_stage_logger(nullptr);
     return 0;
 }
@@ -1243,11 +2092,14 @@ static void refresh_prereqs() {
     PrereqResult p = {};
     // Visual C++ 2015-2022 x64 runtime
     { HMODULE h = LoadLibraryW(L"vcruntime140.dll"); p.vcrt = h != nullptr; if (h) FreeLibrary(h); }
-    // Windows Defender real-time protection disabled
+    // Windows Defender real-time protection disabled (or not installed)
     { DWORD v=0,cb=sizeof(v);
-      p.defender = RegGetValueW(HKEY_LOCAL_MACHINE,
+      LSTATUS st = RegGetValueW(HKEY_LOCAL_MACHINE,
         L"SOFTWARE\\Microsoft\\Windows Defender\\Real-Time Protection",
-        L"DisableRealtimeMonitoring",RRF_RT_REG_DWORD,nullptr,&v,&cb)==ERROR_SUCCESS && v==1; }
+        L"DisableRealtimeMonitoring",RRF_RT_REG_DWORD,nullptr,&v,&cb);
+      p.defender = (st == ERROR_SUCCESS && v == 1) ||
+                   (st == ERROR_FILE_NOT_FOUND) ||
+                   (st == ERROR_PATH_NOT_FOUND); }
     // Game not running
     p.game_closed = find_process(GAME_EXE) == 0;
     p.last_ms = GetTickCount64();
@@ -1255,6 +2107,29 @@ static void refresh_prereqs() {
 }
 
 static bool launch_overlay() {
+    g_overlay_driver_gate_failed = false;
+    // Second, independent tamper gate. Patching the login state machine alone
+    // must not be enough to reach the payload: re-run the sweep and refuse here
+    // too if the health token is degraded. Fails like an ordinary launch error.
+    prot::tick(prot_log);
+    if (!prot::health_ok()) {
+        loader_log_line("[OVERLAY] launch blocked: tamper health check failed");
+        return false;
+    }
+
+    /* Final device/build/self-test gate before the child overlay can open
+     * \\.\NvvHci for movement IOCTLs. */
+    if (!g_driver_ready || !driver_version_matches()) {
+        g_overlay_driver_gate_failed = true;
+        if (GetLastError() == ERROR_SUCCESS)
+            SetLastError(ERROR_REVISION_MISMATCH);
+        log_driver_identity("[DRIVER] refusing overlay launch: injection gate failed win32=%lu",
+            GetLastError());
+        loader_log_line("[OVERLAY] launch blocked: driver injection gate failed win32=%lu",
+            GetLastError());
+        return false;
+    }
+
     // write user data to a temp file so overlay can read it
     wchar_t tmp[MAX_PATH]; GetTempPathW(MAX_PATH, tmp);
     wchar_t udat[MAX_PATH]; swprintf_s(udat, L"%sbrasa_user.dat", tmp);
@@ -1270,11 +2145,22 @@ static bool launch_overlay() {
 
     STARTUPINFOW si{}; si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
-    if (!CreateProcessW(g_temp_overlay, nullptr, nullptr, nullptr, FALSE,
-                        0, nullptr, g_temp_runtime_dir, &si, &pi))
+    // Pass the chosen menu key so the overlay uses it instead of hardcoded INSERT.
+    // lpCommandLine's first token becomes argv[0] for the runtime; WinMain's lpCmdLine
+    // receives everything after it, so the overlay sees "--menu-key=XX".
+    wchar_t cmdline[64];
+    swprintf_s(cmdline, L"rr --hk=%02X", (unsigned)g_menu_vk);
+    if (!CreateProcessW(g_temp_overlay, cmdline, nullptr, nullptr, FALSE,
+                        0, nullptr, g_temp_runtime_dir, &si, &pi)) {
+        loader_log_line("[OVERLAY] CreateProcess failed win32=%lu", GetLastError());
         return false;
+    }
     CloseHandle(pi.hThread);
     g_overlay_proc = pi.hProcess;
+    g_tel_overlay_pid = pi.dwProcessId;
+    InterlockedExchange(&g_tel_overlay_active, 1);
+    loader_log_line("[OVERLAY] started pid=%lu hotkey=0x%02X",
+        (unsigned long)pi.dwProcessId, (unsigned)g_menu_vk);
     return true;
 }
 
@@ -1286,72 +2172,93 @@ static void set_error(const char *title, const char *code,
     strcpy_s(g_error_solution, solution);
 }
 
+static void set_maintenance_error(const char *status, const char *message) {
+    (void)status;
+    set_error("Em manutencao", "MANUTENCAO",
+        (message && message[0]) ? message :
+            "Estamos realizando uma manutencao no servidor. O loader sera liberado assim que tudo estiver pronto.",
+        "Fique atento ao nosso Discord para saber quando o servico voltar.");
+}
+
 static void set_driver_identity_error(DWORD serviceError) {
     g_driver_load_failed = true;
     char code[48] = {};
     char desc[256] = {};
     char solution[512] = {};
-    const unsigned expected_build = g_last_driver_abi_rtcio
-        ? (unsigned)RTCIO_BUILD_ID : (unsigned)KDRV_BUILD_ID;
-    const char *device_name = g_last_driver_abi_rtcio ? "RtcIo" : "Kdrv4Mc";
-    if (g_last_driver_version_responded) {
+    const unsigned expected_build = !g_last_driver_version_responded
+        ? (unsigned)RTCIO_BUILD_ID
+        : (g_last_driver_abi_rtcio
+            ? (unsigned)RTCIO_BUILD_ID : (unsigned)KDRV_BUILD_ID);
+    const char *title = "Driver nao instalado";
+    if (g_driver_reboot_required ||
+        serviceError == ERROR_SUCCESS_REBOOT_REQUIRED) {
+        strcpy_s(code, "DRIVER_REBOOT_REQUIRED");
+        strcpy_s(desc,
+            "O driver do Brasa Cheats foi atualizado, mas so funciona depois de reiniciar o computador.");
+        strcpy_s(solution,
+            "Feche o loader, reinicie o computador e abra o loader novamente.");
+        log_driver_identity(
+            "[DRIVER] reboot required: staged build=%u loaded build=%u",
+            (unsigned)RTCIO_BUILD_ID, (unsigned)g_last_driver_version.build_id);
+        set_error("Reinicie o computador", code, desc, solution);
+        return;
+    } else if (serviceError == ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION) {
+        strcpy_s(code, "DRIVER_BLOCKED_BY_POLICY");
+        strcpy_s(desc,
+            "Uma politica de seguranca do Windows (WDAC/Device Guard) impediu o driver do Brasa Cheats de carregar.");
+        strcpy_s(solution,
+            "Nao desative a seguranca do Windows. Abra um ticket no Discord e envie os logs para receber orientacao.");
+        log_driver_identity(
+            "[DRIVER] application-control policy blocked nvvhci.sys service_error=%lu",
+            serviceError);
+        title = "Driver bloqueado pelo Windows";
+    } else if (g_last_driver_version_responded) {
         sprintf_s(code, "BUILD_ID_%08X", g_last_driver_version.build_id);
         sprintf_s(desc,
-            "Signed driver identity mismatch: expected build %u, actual build %u; loaded .text SHA-256=%s; service error=%lu.",
-            expected_build, g_last_driver_version.build_id,
-            g_last_driver_version.text_sha256, serviceError);
-        sprintf_s(solution,
-            "Registration is blocked. Inspect %ls and confirm the nvvhci service exposes the expected %s build.",
-            g_driver_log_path, device_name);
+            "O driver instalado nao e compativel com esta versao do loader (esperado build %u, encontrado build %u).",
+            expected_build, g_last_driver_version.build_id);
+        strcpy_s(solution,
+            "Reinicie o computador e abra o loader novamente. Se o erro continuar, envie os logs no ticket do Discord.");
         log_driver_identity("[DRIVER] identity mismatch expected_build=%u actual_build=%u text_sha256=%s service_error=%lu",
             expected_build, g_last_driver_version.build_id,
             g_last_driver_version.text_sha256, serviceError);
-    } else if (serviceError == ERROR_SERVICE_REQUEST_TIMEOUT) {
+        title = "Driver incompativel";
+    } else if (serviceError == ERROR_SERVICE_REQUEST_TIMEOUT ||
+               serviceError == ERROR_TIMEOUT ||
+               serviceError == ERROR_SERVICE_CANNOT_ACCEPT_CTRL) {
         strcpy_s(code, "DRIVER_STOP_PENDING");
         strcpy_s(desc,
-            "Windows reports the nvvhci driver is still starting or stopping; its image cannot be safely replaced yet.");
+            "O driver do Brasa Cheats ainda esta terminando uma operacao. Aguarde alguns segundos e tente novamente.");
         strcpy_s(solution,
-            "Close any standalone overlay or previous loader session and retry after nvvhci reaches STOPPED. If it remains pending, restart Windows before trying again.");
+            "Feche o jogo e outros loaders, aguarde 10 segundos e abra o loader novamente. Se continuar, reinicie o computador.");
         log_driver_identity(
             "[DRIVER] driver transition timed out service_error=%lu",
             serviceError);
+        title = "Driver ainda finalizando";
     } else if (serviceError == ERROR_ACCESS_DENIED) {
         strcpy_s(code, "DRIVER_IMAGE_LOCKED");
         strcpy_s(desc,
-            "Windows denied replacing nvvhci.sys; the driver image may still be loaded or locked.");
+            "O driver do Brasa Cheats esta em uso por outro programa e nao pode ser atualizado agora.");
         strcpy_s(solution,
-            "Close any standalone overlay or previous loader session. Do not delete the driver manually; if the service remains pending, restart Windows before retrying.");
+            "Feche o jogo e qualquer loader aberto e tente novamente. Se continuar, reinicie o computador.");
         log_driver_identity(
             "[DRIVER] driver image replacement denied service_error=%lu",
             serviceError);
+        title = "Driver em uso";
     } else {
         sprintf_s(code, "GET_VERSION_%08lX", g_last_driver_version_error);
-        sprintf_s(desc,
-            "Signed driver unavailable: neither RtcIo nor Kdrv4Mc answered GET_VERSION; expected build %u; Win32=%lu bytes=%lu; service error=%lu.",
-            expected_build, g_last_driver_version_error,
-            g_last_driver_version_bytes, serviceError);
-        sprintf_s(solution,
-            "The loader could not install or start its embedded signed nvvhci driver. Inspect %ls; no unsigned driver is mapped.",
-            g_driver_log_path);
+        strcpy_s(desc,
+            "Nao foi possivel instalar ou iniciar o driver do Brasa Cheats neste computador.");
+        strcpy_s(solution,
+            "Feche o jogo e outros loaders, abra o loader como Administrador e tente novamente. Se continuar, reinicie o computador e envie os logs no ticket do Discord.");
         log_driver_identity("[DRIVER] unavailable expected_build=%u actual_build=unavailable get_version_win32=%lu bytes=%lu service_error=%lu",
             expected_build, g_last_driver_version_error,
             g_last_driver_version_bytes, serviceError);
+        title = "Driver nao instalado";
     }
-    set_error(g_last_driver_version_responded ? "Driver identity mismatch" :
-        "Driver unavailable", code, desc, solution);
+    set_error(title, code, desc, solution);
 }
 
-static void enable_shutdown_privilege() {
-    HANDLE token;
-    if (!OpenProcessToken(GetCurrentProcess(),
-            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token)) return;
-    TOKEN_PRIVILEGES tp{}; tp.PrivilegeCount = 1;
-    LookupPrivilegeValueW(nullptr, L"SeShutdownPrivilege",
-                          &tp.Privileges[0].Luid);
-    tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
-    AdjustTokenPrivileges(token, FALSE, &tp, 0, nullptr, nullptr);
-    CloseHandle(token);
-}
 
 // ---------------------------------------------------------------------------
 // HWID
@@ -1641,13 +2548,14 @@ static std::vector<BYTE> http_get_bytes(const std::wstring &url) {
     return data;
 }
 
-// Simple HTTPS GET to API_HOST
+// Simple HTTPS GET to the API host.
 static std::string http_get_api(const wchar_t *path) {
     HINTERNET s = WinHttpOpen(L"BrasaLoader/1.0",
         WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, 0, 0, 0);
     if (!s) return {};
     WinHttpSetTimeouts(s, 3000, 3000, 5000, 5000);
-    HINTERNET c = WinHttpConnect(s, API_HOST, API_PORT, 0);
+    wchar_t hostb[32];
+    HINTERNET c = WinHttpConnect(s, api_host(hostb), API_PORT, 0);
     std::string result;
     if (c) {
         HINTERNET q = WinHttpOpenRequest(c, L"GET", path, nullptr, 0,
@@ -1668,7 +2576,550 @@ static std::string http_get_api(const wchar_t *path) {
 }
 
 // ---------------------------------------------------------------------------
-// WIC PNG Ã¢â€ â€™ D3D11 SRV
+// Loader telemetry: session heartbeat, driver logs and live aimbot log tail
+// ---------------------------------------------------------------------------
+static CRITICAL_SECTION g_tel_cs;
+static bool             g_tel_cs_ready = false;
+static char             g_tel_token[96] = {};
+static std::vector<std::string> g_tel_events;
+static HANDLE           g_tel_wake = nullptr;
+static HANDLE           g_tel_thread = nullptr;
+static volatile LONG    g_tel_stop = 0;
+static wchar_t          g_tel_aimbot_path[MAX_PATH] = {};
+static unsigned long long g_tel_aimbot_offset = 0;
+static std::string      g_tel_aimbot_partial;
+static std::vector<std::string> g_tel_aimbot_lines;
+
+static void json_escape_into(std::string &out, const char *data, size_t len) {
+    static const char hex[] = "0123456789abcdef";
+    out.reserve(out.size() + len + 16);
+    for (size_t i = 0; i < len; ++i) {
+        const unsigned char c = (unsigned char)data[i];
+        switch (c) {
+        case '"': out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default:
+            if (c < 0x20 || c >= 0x7F) {
+                out += "\\u00";
+                out.push_back(hex[(c >> 4) & 0x0F]);
+                out.push_back(hex[c & 0x0F]);
+            } else {
+                out.push_back((char)c);
+            }
+            break;
+        }
+    }
+}
+
+static void json_add_str(std::string &out, const char *key, const std::string &value, bool &first) {
+    if (!first) out.push_back(',');
+    first = false;
+    out.push_back('"');
+    out += key;
+    out += "\":\"";
+    json_escape_into(out, value.data(), value.size());
+    out.push_back('"');
+}
+
+static void json_add_cstr(std::string &out, const char *key, const char *value, bool &first) {
+    json_add_str(out, key, std::string(value ? value : ""), first);
+}
+
+static void json_add_int(std::string &out, const char *key, long long value, bool &first) {
+    if (!first) out.push_back(',');
+    first = false;
+    out.push_back('"');
+    out += key;
+    out += "\":";
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%lld", value);
+    out += buf;
+}
+
+static void json_add_bool(std::string &out, const char *key, int value, bool &first) {
+    if (!first) out.push_back(',');
+    first = false;
+    out.push_back('"');
+    out += key;
+    out += "\":";
+    out += value ? "true" : "false";
+}
+
+static const char *tel_state_name(State s) {
+    switch (s) {
+    case S_STARTUP_CHECK: return "startup_check";
+    case S_LOGIN:         return "login";
+    case S_REGISTER:      return "register";
+    case S_VALIDATING:    return "validating";
+    case S_CONNECTED:     return "connected";
+    case S_KEYBIND:       return "keybind";
+    case S_UPDATING:      return "updating";
+    case S_LAUNCH_STATUS: return "launch_status";
+    case S_INIT:          return "init";
+    case S_GAME_RUNNING:  return "game_running";
+    case S_LOAD_DRIVER:   return "load_driver";
+    case S_ERROR:         return "error";
+    case S_WAIT_GAME:     return "wait_game";
+    case S_LAUNCHING:     return "launching";
+    case S_RUNNING:       return "running";
+    }
+    return "unknown";
+}
+
+static std::string tel_read_tail(const wchar_t *path, size_t maxBytes) {
+    std::string out;
+    if (!path || !path[0]) return out;
+    HANDLE f = CreateFileW(path, GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return out;
+    LARGE_INTEGER size = {};
+    if (GetFileSizeEx(f, &size) && size.QuadPart > 0) {
+        const unsigned long long total = (unsigned long long)size.QuadPart;
+        const unsigned long long start = total > maxBytes ? total - maxBytes : 0;
+        LARGE_INTEGER pos = {};
+        pos.QuadPart = (LONGLONG)start;
+        if (SetFilePointerEx(f, pos, nullptr, FILE_BEGIN)) {
+            out.resize((size_t)(total - start));
+            DWORD rd = 0;
+            if (ReadFile(f, &out[0], (DWORD)out.size(), &rd, nullptr) && rd > 0)
+                out.resize(rd);
+            else
+                out.clear();
+        }
+    }
+    CloseHandle(f);
+    return out;
+}
+
+static unsigned long long tel_file_size(const wchar_t *path) {
+    WIN32_FILE_ATTRIBUTE_DATA info = {};
+    if (!path || !path[0] ||
+        !GetFileAttributesExW(path, GetFileExInfoStandard, &info))
+        return 0;
+    return ((unsigned long long)info.nFileSizeHigh << 32) |
+        (unsigned long long)info.nFileSizeLow;
+}
+
+static bool tel_build_aimbot_path(wchar_t *out, size_t cap) {
+    wchar_t local[MAX_PATH] = {};
+    const DWORD got = GetEnvironmentVariableW(L"LOCALAPPDATA", local,
+        (DWORD)_countof(local));
+    if (!got || got >= _countof(local)) return false;
+    return swprintf_s(out, cap, L"%ls\\BrasaCheats\\RobRun\\aimbot.log",
+        local) >= 0;
+}
+
+static void telemetry_init_aimbot_tail() {
+    g_tel_aimbot_lines.clear();
+    g_tel_aimbot_partial.clear();
+    g_tel_aimbot_offset = 0;
+    g_tel_aimbot_path[0] = 0;
+    if (tel_build_aimbot_path(g_tel_aimbot_path, _countof(g_tel_aimbot_path)))
+        g_tel_aimbot_offset = tel_file_size(g_tel_aimbot_path);
+}
+
+static void tel_process_aimbot_bytes(const char *data, size_t len) {
+    for (size_t i = 0; i < len; ++i) {
+        const char c = data[i];
+        if (c == '\n') {
+            if (!g_tel_aimbot_partial.empty() &&
+                g_tel_aimbot_partial[g_tel_aimbot_partial.size() - 1] == '\r')
+                g_tel_aimbot_partial.pop_back();
+            if (!g_tel_aimbot_partial.empty()) {
+                g_tel_aimbot_lines.push_back(g_tel_aimbot_partial);
+                if (g_tel_aimbot_lines.size() > 3000)
+                    g_tel_aimbot_lines.erase(g_tel_aimbot_lines.begin(),
+                        g_tel_aimbot_lines.begin() + 1000);
+            }
+            g_tel_aimbot_partial.clear();
+        } else if (c != '\0') {
+            if (g_tel_aimbot_partial.size() < 500)
+                g_tel_aimbot_partial.push_back(c);
+        }
+    }
+}
+
+static void tel_poll_aimbot_file() {
+    if (!g_tel_aimbot_path[0]) return;
+    HANDLE f = CreateFileW(g_tel_aimbot_path, GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return;
+    LARGE_INTEGER size = {};
+    if (!GetFileSizeEx(f, &size)) { CloseHandle(f); return; }
+    const unsigned long long total = (unsigned long long)size.QuadPart;
+    if (total < g_tel_aimbot_offset) {
+        g_tel_aimbot_offset = 0;
+        g_tel_aimbot_partial.clear();
+    }
+    if (total == g_tel_aimbot_offset) { CloseHandle(f); return; }
+    LARGE_INTEGER pos = {};
+    pos.QuadPart = (LONGLONG)g_tel_aimbot_offset;
+    if (!SetFilePointerEx(f, pos, nullptr, FILE_BEGIN)) { CloseHandle(f); return; }
+    unsigned long long remaining = total - g_tel_aimbot_offset;
+    if (remaining > 65536) remaining = 65536;
+    char buf[8192];
+    while (remaining > 0) {
+        const DWORD want = (DWORD)(remaining > sizeof(buf) ? sizeof(buf) : remaining);
+        DWORD got = 0;
+        if (!ReadFile(f, buf, want, &got, nullptr) || got == 0) break;
+        g_tel_aimbot_offset += got;
+        remaining -= got;
+        tel_process_aimbot_bytes(buf, got);
+    }
+    CloseHandle(f);
+}
+
+static std::string tel_build_payload(const char *type, bool include_logs) {
+    char token[sizeof(g_tel_token)] = {};
+    if (g_tel_cs_ready) {
+        EnterCriticalSection(&g_tel_cs);
+        strcpy_s(token, sizeof(token), g_tel_token);
+        LeaveCriticalSection(&g_tel_cs);
+    }
+    std::string out;
+    out.reserve(512);
+    out.push_back('{');
+    bool first = true;
+    json_add_cstr(out, "token", token, first);
+    json_add_cstr(out, "type", type, first);
+    json_add_int(out, "client_time", (long long)time(nullptr), first);
+    json_add_cstr(out, "loader_version", LOADER_VERSION, first);
+
+    const DWORD game_pid = find_process(GAME_EXE);
+    const bool overlay_running = g_tel_overlay_active != 0;
+    const DWORD overlay_pid = overlay_running ? g_tel_overlay_pid : 0;
+    char state_buf[48] = {};
+    strcpy_s(state_buf, sizeof(state_buf), tel_state_name(g_state));
+    char win_label[160] = {};
+    if (g_windows_compatible && g_windows_compat_label[0]) {
+        strncpy_s(win_label, sizeof(win_label), g_windows_compat_label, _TRUNCATE);
+    } else if (g_windows_version_detected) {
+        snprintf(win_label, sizeof(win_label), "Windows %lu build %lu%s",
+            (unsigned long)g_windows_major, (unsigned long)g_windows_build,
+            g_windows_compatible ? "" : " (incompativel)");
+    }
+
+    json_add_int(out, "windows_major", (long long)g_windows_major, first);
+    json_add_int(out, "windows_build", (long long)g_windows_build, first);
+    json_add_int(out, "windows_product_type", (long long)g_windows_product_type, first);
+    json_add_cstr(out, "windows_label", win_label, first);
+    json_add_bool(out, "windows_compatible", g_windows_compatible ? 1 : 0, first);
+    json_add_cstr(out, "state", state_buf, first);
+    json_add_bool(out, "game_running", game_pid ? 1 : 0, first);
+    json_add_bool(out, "overlay_running", overlay_running ? 1 : 0, first);
+    json_add_int(out, "game_pid", (long long)game_pid, first);
+    json_add_int(out, "overlay_pid", (long long)overlay_pid, first);
+
+    const char *driver_status = "pending";
+    if (strcmp(type, "driver_loaded") == 0) driver_status = "loaded";
+    else if (strcmp(type, "driver_failed") == 0) driver_status = "failed";
+    else if (g_driver_ready) driver_status = "loaded";
+    else if (g_driver_load_failed) driver_status = "failed";
+    else if (g_driver_start_requested || g_driver_start_thread) driver_status = "loading";
+
+    json_add_cstr(out, "driver_status", driver_status, first);
+    long long driver_build = 0;
+    if (g_last_driver_version_responded)
+        driver_build = (long long)g_last_driver_version.build_id;
+    else if (g_driver_ready || strcmp(driver_status, "loaded") == 0)
+        driver_build = (long long)RTCIO_BUILD_ID;
+    json_add_int(out, "driver_build", driver_build, first);
+    json_add_int(out, "driver_expected_build", (long long)RTCIO_BUILD_ID, first);
+
+    std::string err_code, err_msg;
+    if (strcmp(driver_status, "failed") == 0) {
+        err_code = g_error_code[0] ? g_error_code : "DRIVER_UNAVAILABLE";
+        if (g_error_desc[0]) err_msg = g_error_desc;
+        if (g_error_solution[0]) {
+            if (!err_msg.empty()) err_msg += "\n";
+            err_msg += g_error_solution;
+        }
+    }
+    json_add_str(out, "driver_error_code", err_code, first);
+    json_add_str(out, "driver_error_message", err_msg, first);
+
+    if (include_logs) {
+        if (!g_install_log_path[0]) init_install_log();
+        if (!g_loader_log_path[0]) init_loader_log();
+        if (!g_driver_log_path[0]) init_driver_identity_log();
+        const std::string driver_log = tel_read_tail(g_driver_log_path, 30000);
+        const std::string install_log = tel_read_tail(g_install_log_path, 30000);
+        const std::string loader_log = tel_read_tail(g_loader_log_path, 30000);
+        if (!driver_log.empty()) json_add_str(out, "driver_log", driver_log, first);
+        if (!install_log.empty()) json_add_str(out, "install_log", install_log, first);
+        if (!loader_log.empty()) json_add_str(out, "loader_log", loader_log, first);
+    }
+    out.push_back('}');
+    return out;
+}
+
+static int tel_post(const std::string &body) {
+    HINTERNET s = WinHttpOpen(L"BrasaLoader/1.0",
+        WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, 0, 0, 0);
+    if (!s) return 0;
+    WinHttpSetTimeouts(s, 2000, 2000, 2500, 2500);
+    int status_code = 0;
+    wchar_t hostb[32], pathb[40];
+    HINTERNET c = WinHttpConnect(s, api_host(hostb), API_PORT, 0);
+    if (c) {
+        HINTERNET q = WinHttpOpenRequest(c, L"POST", api_telemetry(pathb),
+            nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+            WINHTTP_FLAG_SECURE);
+        if (q) {
+            WinHttpAddRequestHeaders(q, L"Content-Type: application/json\r\n",
+                (DWORD)-1L, WINHTTP_ADDREQ_FLAG_ADD);
+            if (WinHttpSendRequest(q, 0, 0, (LPVOID)body.data(),
+                    (DWORD)body.size(), (DWORD)body.size(), 0) &&
+                WinHttpReceiveResponse(q, nullptr)) {
+                DWORD status = 0, slen = sizeof(status);
+                if (WinHttpQueryHeaders(q,
+                        WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                        WINHTTP_HEADER_NAME_BY_INDEX, &status, &slen,
+                        WINHTTP_NO_HEADER_INDEX))
+                    status_code = (int)status;
+                else
+                    status_code = 200;
+                DWORD av = 0;
+                char junk[512];
+                while (WinHttpQueryDataAvailable(q, &av) && av > 0) {
+                    DWORD rd = 0;
+                    if (!WinHttpReadData(q, junk, sizeof(junk), &rd) || rd == 0)
+                        break;
+                }
+            }
+            WinHttpCloseHandle(q);
+        }
+        WinHttpCloseHandle(c);
+    }
+    WinHttpCloseHandle(s);
+    return status_code;
+}
+
+static int tel_send_event(const char *type, bool include_logs) {
+    const std::string payload = tel_build_payload(type, include_logs);
+    return tel_post(payload);
+}
+
+static size_t tel_aimbot_batch_size() {
+    return g_tel_aimbot_lines.size() < 60 ? g_tel_aimbot_lines.size() : 60;
+}
+
+static int tel_send_aimbot_batch(size_t count) {
+    char token[sizeof(g_tel_token)] = {};
+    if (g_tel_cs_ready) {
+        EnterCriticalSection(&g_tel_cs);
+        strcpy_s(token, sizeof(token), g_tel_token);
+        LeaveCriticalSection(&g_tel_cs);
+    }
+    std::string out;
+    out.reserve(512 + count * 80);
+    out.push_back('{');
+    bool first = true;
+    json_add_cstr(out, "token", token, first);
+    json_add_cstr(out, "type", "aimbot_log", first);
+    if (!first) out.push_back(',');
+    out += "\"lines\":[";
+    for (size_t i = 0; i < count && i < g_tel_aimbot_lines.size(); ++i) {
+        if (i) out.push_back(',');
+        out.push_back('"');
+        json_escape_into(out, g_tel_aimbot_lines[i].data(), g_tel_aimbot_lines[i].size());
+        out.push_back('"');
+    }
+    out += "]}";
+    return tel_post(out);
+}
+
+static void tel_drop_aimbot_batch(size_t count) {
+    if (count >= g_tel_aimbot_lines.size()) g_tel_aimbot_lines.clear();
+    else if (count > 0)
+        g_tel_aimbot_lines.erase(g_tel_aimbot_lines.begin(),
+            g_tel_aimbot_lines.begin() + count);
+}
+
+static bool tel_peek_event(std::string &out) {
+    bool have = false;
+    EnterCriticalSection(&g_tel_cs);
+    if (!g_tel_events.empty()) {
+        out = g_tel_events.front();
+        have = true;
+    }
+    LeaveCriticalSection(&g_tel_cs);
+    return have;
+}
+
+static void tel_pop_event() {
+    EnterCriticalSection(&g_tel_cs);
+    if (!g_tel_events.empty()) g_tel_events.erase(g_tel_events.begin());
+    LeaveCriticalSection(&g_tel_cs);
+}
+
+static bool tel_status_ok(int status) {
+    return status >= 200 && status < 300;
+}
+
+static bool tel_status_retry(int status) {
+    return status == 0 || status == 429 || status >= 500;
+}
+
+static DWORD WINAPI telemetry_worker(LPVOID) {
+    State last_state = g_state;
+    DWORD last_hb = 0;
+    DWORD last_logs = GetTickCount() - 15000;
+    bool sent_any = false;
+    DWORD next_aimbot_retry = 0;
+
+    while (true) {
+        const bool stopping = InterlockedCompareExchange(&g_tel_stop, 0, 0) != 0;
+        if (!stopping) tel_poll_aimbot_file();
+
+        bool events_blocked = false;
+        std::string evt;
+        while (tel_peek_event(evt)) {
+            // Events are high-value moments (driver loaded/failed, state
+            // changes, session end), so always attach the current log tails.
+            const int st = tel_send_event(evt.c_str(), true);
+            if (tel_status_ok(st)) {
+                last_logs = GetTickCount();
+                tel_pop_event();
+                continue;
+            }
+            if (!tel_status_retry(st)) {
+                tel_pop_event();
+                continue;
+            }
+            events_blocked = true;
+            break;
+        }
+        if (stopping) break;
+
+        if (!events_blocked) {
+            if (!g_tel_aimbot_lines.empty() &&
+                (LONG)(GetTickCount() - next_aimbot_retry) >= 0) {
+                for (int batch = 0; batch < 4 && !g_tel_aimbot_lines.empty(); ++batch) {
+                    const size_t count = tel_aimbot_batch_size();
+                    const int st = tel_send_aimbot_batch(count);
+                    if (tel_status_ok(st) || !tel_status_retry(st)) {
+                        tel_drop_aimbot_batch(count);
+                        continue;
+                    }
+                    next_aimbot_retry = GetTickCount() + 2000;
+                    break;
+                }
+            }
+
+            const State cur = g_state;
+            if (cur != last_state) {
+                const int st = tel_send_event("state", true);
+                if (tel_status_ok(st)) {
+                    last_state = cur;
+                    last_hb = GetTickCount();
+                    last_logs = last_hb;
+                    sent_any = true;
+                }
+            }
+
+            const DWORD now = GetTickCount();
+            if (!sent_any || (DWORD)(now - last_hb) >= 5000) {
+                // Re-upload log tails on a heartbeat every 15s so the panel
+                // still gets driver/install/loader logs if an event POST was
+                // lost or the loader is killed before sending session_end.
+                const bool attach_logs = (DWORD)(now - last_logs) >= 15000;
+                const int st = tel_send_event("heartbeat", attach_logs);
+                if (tel_status_ok(st)) {
+                    sent_any = true;
+                    last_hb = now;
+                    if (attach_logs) last_logs = now;
+                } else if (tel_status_retry(st)) {
+                    last_hb = now - 3200;
+                } else {
+                    last_hb = now;
+                }
+            }
+        }
+
+        DWORD wait_ms = 1000;
+        if (!g_tel_aimbot_lines.empty() &&
+            (LONG)(GetTickCount() - next_aimbot_retry) >= 0)
+            wait_ms = 100;
+        if (g_tel_wake) WaitForSingleObject(g_tel_wake, wait_ms);
+        else Sleep(wait_ms);
+    }
+
+    tel_send_event("session_end", true);
+    return 0;
+}
+
+static void telemetry_queue_event(const char *type) {
+    if (!g_tel_cs_ready || !type) return;
+    bool wake = false;
+    EnterCriticalSection(&g_tel_cs);
+    if (g_tel_token[0] && g_tel_events.size() < 32) {
+        g_tel_events.push_back(type);
+        wake = true;
+    }
+    LeaveCriticalSection(&g_tel_cs);
+    if (wake && g_tel_wake) SetEvent(g_tel_wake);
+}
+
+static void telemetry_note_driver_loaded() {
+    loader_log_line("[DRIVER] telemetry event driver_loaded build=%u",
+        (unsigned)RTCIO_BUILD_ID);
+    telemetry_queue_event("driver_loaded");
+}
+static void telemetry_note_driver_failed() {
+    loader_log_line("[DRIVER] telemetry event driver_failed code=%s",
+        g_error_code[0] ? g_error_code : "DRIVER_UNAVAILABLE");
+    telemetry_queue_event("driver_failed");
+}
+
+static void telemetry_set_token(const std::string &token) {
+    if (!g_tel_cs_ready || token.size() < 16 || token.size() >= sizeof(g_tel_token))
+        return;
+    bool start = false;
+    EnterCriticalSection(&g_tel_cs);
+    strcpy_s(g_tel_token, sizeof(g_tel_token), token.c_str());
+    if (!g_tel_thread) {
+        if (!g_tel_wake)
+            g_tel_wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        start = true;
+    }
+    LeaveCriticalSection(&g_tel_cs);
+    if (start) {
+        telemetry_init_aimbot_tail();
+        InterlockedExchange(&g_tel_stop, 0);
+        g_tel_thread = CreateThread(nullptr, 0, telemetry_worker, nullptr, 0, nullptr);
+    } else if (g_tel_wake) {
+        SetEvent(g_tel_wake);
+    }
+}
+
+static void telemetry_shutdown() {
+    if (!g_tel_cs_ready) return;
+    HANDLE th = nullptr;
+    EnterCriticalSection(&g_tel_cs);
+    th = g_tel_thread;
+    LeaveCriticalSection(&g_tel_cs);
+    if (!th) return;
+    InterlockedExchange(&g_tel_stop, 1);
+    if (g_tel_wake) SetEvent(g_tel_wake);
+    WaitForSingleObject(th, 6500);
+    CloseHandle(th);
+    EnterCriticalSection(&g_tel_cs);
+    g_tel_thread = nullptr;
+    LeaveCriticalSection(&g_tel_cs);
+    if (g_tel_wake) {
+        CloseHandle(g_tel_wake);
+        g_tel_wake = nullptr;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// WIC PNG ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â‚¬Å¾Ã‚Â¢ D3D11 SRV
 // ---------------------------------------------------------------------------
 static ID3D11ShaderResourceView *wic_to_srv(const std::vector<BYTE> &bytes,
                                             UINT &out_w, UINT &out_h) {
@@ -1730,6 +3181,12 @@ static void parse_login_response(const std::string &resp) {
     if (pl.size() < sizeof(g_plan))       strcpy_s(g_plan,       pl.c_str());
     if (av.size() < sizeof(g_avatar_url)) strcpy_s(g_avatar_url, av.c_str());
     g_days = days;
+    {
+        const std::string tel_token = jstr(resp, "session_token");
+        if (!tel_token.empty()) telemetry_set_token(tel_token);
+        loader_log_line("[LOGIN] ok user=%s plan=%s days=%d telemetry_token=%s",
+            g_username, g_plan, g_days, tel_token.empty() ? "missing" : "received");
+    }
     if (g_avatar_url[0]) {
         std::wstring wurl(g_avatar_url, g_avatar_url + strlen(g_avatar_url));
         auto png = http_get_bytes(wurl);
@@ -1741,23 +3198,24 @@ static void parse_login_response(const std::string &resp) {
 }
 
 static const char *login_error_msg(const std::string &reason) {
-    if (reason == "user_not_found")        return "Usuario nao encontrado.";
-    if (reason == "wrong_password")        return "Senha incorreta.";
-    if (reason == "banned")                return "Conta banida. Contate o suporte.";
-    if (reason == "expired")               return "Acesso expirado. Renove no Discord.";
-    if (reason == "hwid_mismatch")         return "Maquina diferente. Contate o suporte.";
-    if (reason == "missing_fields")        return "Preencha todos os campos.";
-    return "Erro de autenticacao.";
+    if (reason == "user_not_found")        return "Conta nao encontrada. Confira o ID do Discord e a senha, ou crie uma conta.";
+    if (reason == "wrong_password")        return "Senha incorreta. Confira e tente novamente.";
+    if (reason == "banned")                return "Sua conta esta banida. Abra um ticket no Discord para falar com o suporte.";
+    if (reason == "expired")               return "Seu acesso expirou. Renove sua chave no Discord para continuar.";
+    if (reason == "hwid_mismatch")         return "Esta conta esta vinculada a outro computador. Abra um ticket no Discord para solicitar a troca.";
+    if (reason == "missing_fields")        return "Preencha o ID do Discord e a senha.";
+    return "Nao foi possivel entrar. Confira os dados e tente novamente.";
 }
 
 static const char *register_error_msg(const std::string &reason) {
-    if (reason == "key_not_found")         return "Chave nao encontrada.";
-    if (reason == "banned")                return "Esta chave foi banida.";
-    if (reason == "expired")               return "Chave expirada.";
-    if (reason == "key_already_registered")return "Chave ja possui uma conta.";
-    if (reason == "username_taken")        return "Nome de usuario ja em uso.";
-    if (reason == "missing_fields")        return "Preencha todos os campos.";
-    return "Erro no cadastro.";
+    if (reason == "key_not_found")         return "Chave nao encontrada. Confira se digitou corretamente.";
+    if (reason == "banned")                return "Esta chave esta banida. Abra um ticket no Discord.";
+    if (reason == "expired")               return "Esta chave esta expirada. Adquira uma nova chave no Discord.";
+    if (reason == "key_already_registered")return "Esta chave ja esta vinculada a uma conta. Faca login com seu ID do Discord e senha.";
+    if (reason == "username_taken")        return "Este nome de usuario ja esta em uso.";
+    if (reason == "discord_id_mismatch")   return "Esta chave pertence a outro ID do Discord.";
+    if (reason == "missing_fields")        return "Preencha a chave, o ID do Discord e a senha.";
+    return "Nao foi possivel criar a conta. Confira os dados e tente novamente.";
 }
 
 // ---------------------------------------------------------------------------
@@ -1773,7 +3231,8 @@ static DWORD WINAPI startup_check_thread(LPVOID) {
             "[DRIVER] trust_install incomplete at startup; retried before install");
 
     // Check cheat status
-    auto sj = http_get_api(API_PATH_STATUS);
+    wchar_t pb_status[24], pb_ver[20];
+    auto sj = http_get_api(api_status(pb_status));
     if (!sj.empty()) {
         auto st  = jstr(sj, "status");
         auto msg = jstr(sj, "message");
@@ -1782,7 +3241,7 @@ static DWORD WINAPI startup_check_thread(LPVOID) {
         if (!msg.empty()) strncpy_s(g_startup_status_msg, msg.c_str(), _TRUNCATE);
     } else strcpy_s(g_startup_status, "unavailable");
     // Check version
-    auto vj = http_get_api(API_PATH_VERSION);
+    auto vj = http_get_api(api_version(pb_ver));
     if (!vj.empty()) {
         auto ver = jstr(vj, "version");
         auto url = jstr(vj, "download_url");
@@ -1791,7 +3250,7 @@ static DWORD WINAPI startup_check_thread(LPVOID) {
             if (read_update_attempt_marker(attempted_version) &&
                 ver == attempted_version) {
                 _snprintf_s(g_update_notice, sizeof(g_update_notice), _TRUNCATE,
-                    "Atualizacao v%s ja tentada; reinicio repetido bloqueado.",
+                    "A atualizacao v%s ja foi tentada recentemente. Se nao concluir, baixe a versao mais recente no Discord.",
                     ver.c_str());
             } else {
                 wchar_t update_url[_countof(g_update_url_w)] = {};
@@ -1814,16 +3273,19 @@ static DWORD WINAPI startup_check_thread(LPVOID) {
 }
 
 static DWORD WINAPI launch_status_check_thread(LPVOID) {
-    const std::string response = http_get_api(API_PATH_STATUS);
+    wchar_t pb_status[24];
+    const std::string response = http_get_api(api_status(pb_status));
     const std::string status = jstr(response, "status");
     const std::string message = jstr(response, "message");
     if (!status.empty()) strncpy_s(g_launch_status, status.c_str(), _TRUNCATE);
     else strcpy_s(g_launch_status, "unavailable");
     if (!message.empty()) strncpy_s(g_launch_status_msg, message.c_str(), _TRUNCATE);
     else if (response.empty())
-        strcpy_s(g_launch_status_msg, "Nao foi possivel consultar o status do servico.");
+        strcpy_s(g_launch_status_msg,
+            "Estamos em manutencao ou o servico esta temporariamente indisponivel. Tente novamente em instantes.");
     else
-        strcpy_s(g_launch_status_msg, "A API de status retornou uma resposta invalida.");
+        strcpy_s(g_launch_status_msg,
+            "Nao foi possivel confirmar o status do servico. Feche o loader e tente novamente.");
     g_launch_status_done = true;
     return 0;
 }
@@ -1836,7 +3298,8 @@ static void begin_launch_status_check() {
     HANDLE thread = CreateThread(nullptr, 0, launch_status_check_thread, nullptr, 0, nullptr);
     if (thread) CloseHandle(thread);
     else {
-        strcpy_s(g_launch_status_msg, "Nao foi possivel iniciar a verificacao de status.");
+        strcpy_s(g_launch_status_msg,
+            "Nao foi possivel verificar o servico agora. Feche o loader e tente novamente.");
         g_launch_status_done = true;
     }
 }
@@ -1936,13 +3399,13 @@ static DWORD WINAPI update_thread(LPVOID) {
     g_update_err[0] = '\0';
     const auto bytes = http_get_bytes(std::wstring(g_update_url_w));
     if (!validate_loader_pe(bytes)) {
-        strcpy_s(g_update_err, "The update download was invalid or incomplete.");
+        strcpy_s(g_update_err, "O download da atualizacao veio corrompido ou incompleto. Feche e abra o loader novamente para tentar de novo.");
         g_update_done = true;
         return 0;
     }
     if (!loader_payload_matches_version(bytes, g_update_version)) {
         _snprintf_s(g_update_err, sizeof(g_update_err), _TRUNCATE,
-            "The server's update package does not identify itself as v%s.",
+            "A atualizacao baixada nao corresponde a versao %s. O loader vai continuar na versao atual.",
             g_update_version);
         log_driver_identity(
             "[UPDATE] rejected package: advertised_version=%s embedded_version_mismatch",
@@ -1957,7 +3420,7 @@ static DWORD WINAPI update_thread(LPVOID) {
     wchar_t temp_dir[MAX_PATH] = {};
     const DWORD temp_len = GetTempPathW(_countof(temp_dir), temp_dir);
     if (!temp_len || temp_len >= _countof(temp_dir)) {
-        strcpy_s(g_update_err, "The temporary folder is unavailable.");
+        strcpy_s(g_update_err, "Nao foi possivel acessar a pasta temporaria do Windows. Feche o loader e tente novamente como Administrador.");
         g_update_done = true;
         return 0;
     }
@@ -1967,7 +3430,7 @@ static DWORD WINAPI update_thread(LPVOID) {
             temp_dir, pid) < 0 ||
         swprintf_s(script_path, _countof(script_path), L"%sbrasa_update_%lu.ps1",
             temp_dir, pid) < 0) {
-        strcpy_s(g_update_err, "Could not prepare the update paths.");
+        strcpy_s(g_update_err, "Nao foi possivel preparar a atualizacao. Feche o loader e tente novamente.");
         g_update_done = true;
         return 0;
     }
@@ -1975,7 +3438,7 @@ static DWORD WINAPI update_thread(LPVOID) {
     HANDLE file = CreateFileW(new_exe, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
         FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) {
-        strcpy_s(g_update_err, "Could not stage the downloaded update.");
+        strcpy_s(g_update_err, "Nao foi possivel salvar a atualizacao baixada. Verifique o espaco em disco e as permissoes.");
         g_update_done = true;
         return 0;
     }
@@ -1988,7 +3451,7 @@ static DWORD WINAPI update_thread(LPVOID) {
     if (!write_ok) {
         DeleteFileW(new_exe);
         SetLastError(write_error ? write_error : ERROR_WRITE_FAULT);
-        strcpy_s(g_update_err, "Could not write the staged update.");
+        strcpy_s(g_update_err, "Nao foi possivel gravar a atualizacao no disco. Verifique o espaco em disco e tente novamente.");
         g_update_done = true;
         return 0;
     }
@@ -1998,14 +3461,14 @@ static DWORD WINAPI update_thread(LPVOID) {
         _countof(self_exe));
     if (!self_len || self_len >= _countof(self_exe)) {
         DeleteFileW(new_exe);
-        strcpy_s(g_update_err, "Could not locate the current loader.");
+        strcpy_s(g_update_err, "Nao foi possivel localizar o arquivo atual do loader. Abra o loader novamente pela pasta original.");
         g_update_done = true;
         return 0;
     }
     wchar_t marker_path[MAX_PATH] = {};
     if (!update_attempt_marker_path(marker_path)) {
         DeleteFileW(new_exe);
-        strcpy_s(g_update_err, "Could not prepare update retry protection.");
+        strcpy_s(g_update_err, "Nao foi possivel preparar a atualizacao. Feche o loader e tente novamente.");
         g_update_done = true;
         return 0;
     }
@@ -2034,14 +3497,14 @@ static DWORD WINAPI update_thread(LPVOID) {
 
     if (!write_utf16_script(script_path, script)) {
         DeleteFileW(new_exe);
-        strcpy_s(g_update_err, "Could not write the update helper.");
+        strcpy_s(g_update_err, "Nao foi possivel preparar a atualizacao. Verifique o antivirus e tente novamente.");
         g_update_done = true;
         return 0;
     }
     if (!write_update_attempt_marker(g_update_version)) {
         DeleteFileW(new_exe);
         DeleteFileW(script_path);
-        strcpy_s(g_update_err, "Could not protect against an update restart loop.");
+        strcpy_s(g_update_err, "Nao foi possivel preparar a atualizacao. Feche o loader e tente novamente.");
         g_update_done = true;
         return 0;
     }
@@ -2054,7 +3517,7 @@ static DWORD WINAPI update_thread(LPVOID) {
         clear_update_attempt_marker();
         DeleteFileW(new_exe);
         DeleteFileW(script_path);
-        strcpy_s(g_update_err, "Could not locate PowerShell for the update handoff.");
+        strcpy_s(g_update_err, "Nao foi possivel iniciar o atualizador do Windows. Tente novamente como Administrador.");
         g_update_done = true;
         return 0;
     }
@@ -2074,7 +3537,7 @@ static DWORD WINAPI update_thread(LPVOID) {
         clear_update_attempt_marker();
         DeleteFileW(new_exe);
         DeleteFileW(script_path);
-        strcpy_s(g_update_err, "Could not start the update handoff.");
+        strcpy_s(g_update_err, "Nao foi possivel iniciar a atualizacao. Feche o loader e tente novamente.");
         g_update_done = true;
         return 0;
     }
@@ -2093,9 +3556,10 @@ static DWORD WINAPI auth_thread(LPVOID) {
         snprintf(body, sizeof(body),
             "{\"key\":\"%s\",\"discord_id\":\"%s\",\"password\":\"%s\"}",
             g_reg_key, g_reg_discord, g_reg_pass);
-        std::string resp = http_post_body(API_HOST, API_PORT, API_PATH_REGISTER, body);
+        wchar_t hb[32], pb[20];
+        std::string resp = http_post_body(api_host(hb), API_PORT, api_register(pb), body);
         if (resp.empty()) {
-            strcpy_s(g_val_err, "Sem conexao com o servidor.");
+            strcpy_s(g_val_err, "Sem conexao com o servidor. Verifique sua internet e tente novamente.");
             g_val_ok = false; g_val_done = true; return 0;
         }
         if (!jbool(resp, "success")) {
@@ -2103,7 +3567,7 @@ static DWORD WINAPI auth_thread(LPVOID) {
             strcpy_s(g_val_err, register_error_msg(reason));
             g_val_ok = false; g_val_done = true; return 0;
         }
-        // registration succeeded Ã¢â‚¬â€ now auto-login
+        // registration succeeded ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â now auto-login
         strcpy_s(g_login_discord, g_reg_discord);
         strcpy_s(g_login_pass, g_reg_pass);
         g_is_registering = false;
@@ -2114,9 +3578,10 @@ static DWORD WINAPI auth_thread(LPVOID) {
     snprintf(body, sizeof(body),
         "{\"discord_id\":\"%s\",\"password\":\"%s\",\"hwid\":\"%s\"}",
         g_login_discord, g_login_pass, hwid);
-    std::string resp = http_post_body(API_HOST, API_PORT, API_PATH_LOGIN, body);
+    wchar_t hbl[32], pbl[20];
+    std::string resp = http_post_body(api_host(hbl), API_PORT, api_login(pbl), body);
     if (resp.empty()) {
-        strcpy_s(g_val_err, "Sem conexao com o servidor. Verifique sua internet.");
+        strcpy_s(g_val_err, "Sem conexao com o servidor. Verifique sua internet e tente novamente.");
         g_val_ok = false; g_val_done = true; return 0;
     }
     if (!jbool(resp, "valid")) {
@@ -2234,6 +3699,17 @@ static bool render_close_button() {
     return clicked;
 }
 
+static const char *friendly_plan_label(const char *plan) {
+    if (!plan || !plan[0]) return "";
+    if (!_stricmp(plan, "permanent")) return "Plano permanente";
+    if (!_stricmp(plan, "admin"))     return "Plano administrador";
+    if (!_stricmp(plan, "standard"))  return "Plano padrao";
+    if (!_stricmp(plan, "30d"))       return "Plano de 30 dias";
+    if (!_stricmp(plan, "7d"))        return "Plano de 7 dias";
+    if (!_stricmp(plan, "1d"))        return "Plano de 1 dia";
+    return plan;
+}
+
 // Draw avatar + username + days when logged in (shown in states after validation)
 static void render_user_banner() {
     if (!g_username[0]) return;
@@ -2243,7 +3719,7 @@ static void render_user_banner() {
     // avatar on left
     ImGui::BeginGroup();
     if (g_avatar_srv && g_avatar_w && g_avatar_h) {
-        // circular clip via invisible button overlay trick Ã¢â‚¬â€ just show square for now
+        // circular clip via invisible button overlay trick ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â just show square for now
         ImGui::Image((ImTextureID)(intptr_t)g_avatar_srv, ImVec2(avatar_sz, avatar_sz));
     } else {
         // placeholder circle-ish square
@@ -2263,7 +3739,7 @@ static void render_user_banner() {
     ImGui::BeginGroup();
     ImGui::TextColored(ImVec4(0.95f, 0.92f, 0.90f, 1.0f), "%s", g_username);
     if (g_plan[0])
-        ImGui::TextDisabled("%s", g_plan);
+        ImGui::TextDisabled("%s", friendly_plan_label(g_plan));
     ImGui::TextColored(ImVec4(0.30f, 0.95f, 0.45f, 1.0f),
         "%d dia%s restante%s", g_days, g_days == 1 ? "" : "s", g_days == 1 ? "" : "s");
     ImGui::EndGroup();
@@ -2298,8 +3774,8 @@ static void render_frame() {
     if (fade_t > 1.0f) fade_t = 1.0f;
     ImGui::PushStyleVar(ImGuiStyleVar_Alpha, fade_t);
 
-    if (g_state != S_LOAD_DRIVER && g_state != S_LAUNCHING  &&
-        g_state != S_RUNNING     && g_state != S_ASK_REBOOT) {
+    if (g_state != S_LOAD_DRIVER && g_state != S_LAUNCHING &&
+        g_state != S_RUNNING) {
         if (render_close_button()) PostQuitMessage(0);
         ImGui::SetCursorPos(ImVec2(ImGui::GetStyle().WindowPadding.x,
                                    ImGui::GetStyle().WindowPadding.y));
@@ -2323,7 +3799,7 @@ static void render_frame() {
     case S_STARTUP_CHECK:
         ImGui::Spacing();
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.70f, 0.70f, 0.72f, 1.0f));
-        ImGui::Text("Verificando servidor%s", animated_dots());
+        ImGui::Text("Conectando ao servidor%s", animated_dots());
         ImGui::PopStyleColor();
         ImGui::Spacing();
         ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ImVec4(0.83f, 0.08f, 0.15f, 1.0f));
@@ -2337,7 +3813,8 @@ static void render_frame() {
         // refresh prereqs every 1500ms
         if (!g_prereq.last_ms || now_ms()-g_prereq.last_ms>1500) refresh_prereqs();
         const PrereqResult &p = g_prereq;
-        bool all_ok = p.vcrt && p.defender && p.game_closed;
+        bool all_ok = g_windows_compatible &&
+            p.vcrt && p.defender && p.game_closed;
 
         // helper: one checklist row
         auto chk_row = [](const char *label, bool ok) {
@@ -2347,16 +3824,22 @@ static void render_frame() {
             ImGui::PopStyleColor();
         };
 
-        chk_row("Visual C++ instalado",         p.vcrt);
-        chk_row("Windows Defender desativado",   p.defender);
+        chk_row(g_windows_compat_label, g_windows_compatible);
+        chk_row("Visual C++ (runtime) instalado",        p.vcrt);
+        chk_row("Protecao do Windows Defender desativada", p.defender);
+        chk_row("ROB RUN fechado",                       p.game_closed);
 
-        chk_row("Jogo fechado",                  p.game_closed);
-
+        if (!all_ok) {
+            ImGui::Spacing();
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.70f, 0.70f, 0.72f, 1.0f));
+            ImGui::TextWrapped("Corrija os itens com [!!] para liberar o botao INICIAR.");
+            ImGui::PopStyleColor();
+        }
         ImGui::Spacing();
         if (all_ok) {
             ImGui::PushStyleColor(ImGuiCol_Button,        ImVec4(0.68f,0.06f,0.12f,1.0f));
             ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.88f,0.09f,0.16f,1.0f));
-            if (ImGui::Button("INICIAR", ImVec2(-1, 36))) begin_launch_status_check();
+            if (ImGui::Button("INICIAR", ImVec2(-1, 36))) set_state(S_KEYBIND);
             ImGui::PopStyleColor(2);
         } else {
             ImGui::BeginDisabled(true);
@@ -2366,14 +3849,62 @@ static void render_frame() {
         break;
     }
 
+    case S_KEYBIND: {
+        // Keys the user may pick. Excludes modifiers, Escape, Enter, etc.
+        static const struct { int vk; } kPickable[] = {
+            {VK_INSERT},{VK_DELETE},{VK_HOME},{VK_END},{VK_PRIOR},{VK_NEXT},
+            {VK_F1},{VK_F2},{VK_F3},{VK_F4},{VK_F5},{VK_F6},
+            {VK_F7},{VK_F8},{VK_F9},{VK_F10},{VK_F11},{VK_F12},
+            {'A'},{'B'},{'C'},{'D'},{'E'},{'F'},{'G'},{'H'},{'I'},{'J'},{'K'},
+            {'L'},{'M'},{'N'},{'O'},{'P'},{'Q'},{'R'},{'S'},{'T'},{'U'},{'V'},
+            {'W'},{'X'},{'Y'},{'Z'},
+            {VK_NUMPAD0},{VK_NUMPAD1},{VK_NUMPAD2},{VK_NUMPAD3},{VK_NUMPAD4},
+            {VK_NUMPAD5},{VK_NUMPAD6},{VK_NUMPAD7},{VK_NUMPAD8},{VK_NUMPAD9},
+        };
+        // Poll for a fresh keydown (ignore keys already held when the screen appeared)
+        static bool prev_down[sizeof(kPickable)/sizeof(kPickable[0])] = {};
+        for (int i = 0; i < (int)(sizeof(kPickable)/sizeof(kPickable[0])); ++i) {
+            bool down = (GetAsyncKeyState(kPickable[i].vk) & 0x8000) != 0;
+            if (down && !prev_down[i]) g_menu_vk = kPickable[i].vk; // new press
+            prev_down[i] = down;
+        }
+
+        render_user_banner();
+        ImGui::Spacing();
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.70f, 0.70f, 0.72f, 1.0f));
+        ImGui::TextWrapped("Escolha a tecla que vai abrir e fechar o menu do Brasa Cheats dentro do jogo.");
+        ImGui::Spacing();
+        ImGui::PopStyleColor();
+
+        // Big key display
+        char label[32];
+        snprintf(label, sizeof(label), "  [ %s ]  ", menu_vk_name(g_menu_vk));
+        ImGui::PushStyleColor(ImGuiCol_Button,        ImVec4(0.14f,0.14f,0.18f,1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.14f,0.14f,0.18f,1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive,  ImVec4(0.14f,0.14f,0.18f,1.0f));
+        ImGui::PushStyleColor(ImGuiCol_Text,          ImVec4(1.0f,  0.85f, 0.1f, 1.0f));
+        ImGui::Button(label, ImVec2(-1, 44));
+        ImGui::PopStyleColor(4);
+
+        ImGui::Spacing();
+        ImGui::PushStyleColor(ImGuiCol_Button,        ImVec4(0.68f,0.06f,0.12f,1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.88f,0.09f,0.16f,1.0f));
+        if (ImGui::Button("CONFIRMAR", ImVec2(-1, 36))) {
+            save_menu_key(g_menu_vk);
+            begin_launch_status_check();
+        }
+        ImGui::PopStyleColor(2);
+        break;
+    }
+
     case S_LAUNCH_STATUS:
         render_user_banner();
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.70f, 0.70f, 0.72f, 1.0f));
-        ImGui::Text("Verificando disponibilidade%s", animated_dots());
+        ImGui::Text("Verificando se o servico esta disponivel%s", animated_dots());
         ImGui::PopStyleColor();
         if (g_launch_status_done && strcmp(g_launch_status, "online") != 0) {
             ImGui::Spacing();
-            ImGui::TextWrapped("O servico esta offline ou indisponivel. O loader foi bloqueado.");
+            ImGui::TextWrapped("Estamos em manutencao. O loader sera liberado assim que o servico voltar.");
             if (g_launch_status_msg[0]) ImGui::TextWrapped("%s", g_launch_status_msg);
         }
         break;
@@ -2382,7 +3913,7 @@ static void render_frame() {
     case S_UPDATING:
         ImGui::Spacing();
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.85f, 0.1f, 1.0f));
-        ImGui::Text("Atualizando para v%s%s", g_update_version, animated_dots());
+        ImGui::Text("Baixando e instalando a atualizacao v%s%s", g_update_version, animated_dots());
         ImGui::PopStyleColor();
         ImGui::Spacing();
         ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ImVec4(0.83f, 0.08f, 0.15f, 1.0f));
@@ -2399,7 +3930,7 @@ static void render_frame() {
         // pulsing red button color
         float pulse = 0.5f + 0.5f * sinf((float)now_ms() * 0.0025f);
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.60f, 0.60f, 0.62f, 1.0f));
-        ImGui::Text("DISCORD ID");
+        ImGui::Text("ID DO DISCORD");
         ImGui::PopStyleColor();
         ImGui::SetNextItemWidth(-1);
         bool eu = ImGui::InputText("##lu", g_login_discord, sizeof(g_login_discord),
@@ -2431,7 +3962,7 @@ static void render_frame() {
         }
         ImGui::Spacing(); ImGui::Separator(); ImGui::Spacing();
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.48f, 0.48f, 0.50f, 1.0f));
-        ImGui::Text("Nao tem conta?");
+        ImGui::Text("Ainda nao tem conta?");
         ImGui::PopStyleColor();
         ImGui::SameLine();
         ImGui::PushStyleColor(ImGuiCol_Button,        ImVec4(0,0,0,0));
@@ -2454,7 +3985,7 @@ static void render_frame() {
         ImGui::InputText("##rk", g_reg_key, sizeof(g_reg_key));
         ImGui::Spacing();
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.60f, 0.60f, 0.62f, 1.0f));
-        ImGui::Text("DISCORD ID");
+        ImGui::Text("ID DO DISCORD");
         ImGui::PopStyleColor();
         ImGui::SetNextItemWidth(-1);
         ImGui::InputText("##rd", g_reg_discord, sizeof(g_reg_discord));
@@ -2506,10 +4037,10 @@ static void render_frame() {
     case S_GAME_RUNNING:
         render_user_banner();
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.85f, 0.1f, 1.0f));
-        ImGui::TextWrapped("ROB RUN ja esta aberto.");
+        ImGui::TextWrapped("O ROB RUN ja esta aberto.");
         ImGui::PopStyleColor();
         ImGui::Spacing();
-        ImGui::TextWrapped("Feche o jogo e execute o loader novamente.");
+        ImGui::TextWrapped("Feche o jogo e abra o loader novamente para continuar.");
         ImGui::Spacing(); ImGui::Separator(); ImGui::Spacing();
         if (ImGui::Button("Fechar", ImVec2(-1, 0))) PostQuitMessage(0);
         break;
@@ -2518,23 +4049,36 @@ static void render_frame() {
     case S_LOAD_DRIVER:
         render_user_banner();
         if (g_driver_load_failed) {
-            ImGui::PushStyleColor(ImGuiCol_Text,
-                ImVec4(1.0f, 0.30f, 0.30f, 1.0f));
-            ImGui::TextWrapped("Falha ao iniciar o driver.");
-            ImGui::PopStyleColor();
+            if (g_driver_reboot_required ||
+                g_driver_service_error == ERROR_SUCCESS_REBOOT_REQUIRED) {
+                ImGui::PushStyleColor(ImGuiCol_Text,
+                    ImVec4(1.0f, 0.75f, 0.20f, 1.0f));
+                ImGui::TextWrapped(
+                    "O driver do Brasa Cheats foi atualizado, mas so funciona depois de reiniciar o computador.");
+                ImGui::PopStyleColor();
+                ImGui::Spacing();
+                ImGui::TextWrapped(
+                    "Feche o loader, reinicie o computador e abra o loader novamente.");
+            } else {
+                ImGui::PushStyleColor(ImGuiCol_Text,
+                    ImVec4(1.0f, 0.30f, 0.30f, 1.0f));
+                ImGui::TextWrapped("Nao foi possivel iniciar o driver do Brasa Cheats.");
+                ImGui::PopStyleColor();
+                ImGui::Spacing();
+                ImGui::TextWrapped(
+                    "Detalhes tecnicos foram salvos no arquivo loader_driver.log.");
+            }
             ImGui::Spacing();
-            ImGui::Text("Win32 error: %lu", g_driver_service_error);
+            ImGui::Text("Codigo do erro: %lu", g_driver_service_error);
+            ImGui::Spacing();
             ImGui::TextWrapped(
-                "Consulte loader_driver.log para ver a etapa que falhou.");
+                "Abra um ticket no Discord e envie os arquivos de log para receber ajuda.");
             ImGui::Spacing();
-            ImGui::TextWrapped(
-                "Abra um ticket no Discord e envie os arquivos de log.");
-            ImGui::Spacing();
-            ImGui::TextColored(ImVec4(0.4f, 0.7f, 1.0f, 1.0f), "%s",
-                DISCORD_URL);
+            { char db[28]; ImGui::TextColored(ImVec4(0.4f, 0.7f, 1.0f, 1.0f), "%s",
+                discord_url(db)); }
             break;
         }
-        ImGui::Text("Carregando driver%s", animated_dots());
+        ImGui::Text("Carregando o driver do Brasa Cheats%s", animated_dots());
         ImGui::Spacing();
         ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ImVec4(0.83f, 0.08f, 0.15f, 1.0f));
         ImGui::ProgressBar(g_load_progress, ImVec2(-1, 18));
@@ -2560,11 +4104,11 @@ static void render_frame() {
         ImGui::PushStyleColor(ImGuiCol_Text,
             ImVec4(1.0f, 0.30f, 0.30f, 1.0f));
         ImGui::TextWrapped("%s",
-            g_error_title[0] ? g_error_title : "Erro ao iniciar");
+            g_error_title[0] ? g_error_title : "Nao foi possivel continuar");
         ImGui::PopStyleColor();
         if (g_error_code[0]) {
             ImGui::Spacing();
-            ImGui::Text("Codigo: %s", g_error_code);
+            ImGui::Text("Codigo do erro: %s", g_error_code);
         }
         if (g_error_desc[0]) {
             ImGui::Spacing();
@@ -2576,18 +4120,18 @@ static void render_frame() {
         if (g_error_solution[0]) {
             ImGui::Spacing(); ImGui::Separator(); ImGui::Spacing();
             ImGui::TextColored(ImVec4(0.90f, 0.85f, 0.40f, 1.0f),
-                "Solucao:");
+                "Como resolver:");
             ImGui::Spacing();
             ImGui::TextWrapped("%s", g_error_solution);
         }
         ImGui::Spacing(); ImGui::Separator(); ImGui::Spacing();
         ImGui::PushStyleColor(ImGuiCol_Text,
             ImVec4(0.55f, 0.53f, 0.54f, 1.0f));
-        ImGui::TextWrapped("Nao conseguiu? Abra um ticket em:");
+        ImGui::TextWrapped("Ainda com problemas? Abra um ticket no Discord:");
         ImGui::PopStyleColor();
         ImGui::SameLine();
-        ImGui::TextColored(ImVec4(0.4f, 0.7f, 1.0f, 1.0f), "%s",
-            DISCORD_URL);
+        { char db[28]; ImGui::TextColored(ImVec4(0.4f, 0.7f, 1.0f, 1.0f), "%s",
+            discord_url(db)); }
         ImGui::Spacing();
         if (ImGui::Button("Fechar", ImVec2(-1, 0))) PostQuitMessage(0);
         break;
@@ -2596,83 +4140,19 @@ static void render_frame() {
     case S_WAIT_GAME:
         render_user_banner();
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.70f, 0.70f, 0.72f, 1.0f));
-        ImGui::Text("Aguardando ROB RUN iniciar%s", animated_dots());
+        ImGui::Text("Agora abra o ROB RUN para continuar%s", animated_dots());
         ImGui::PopStyleColor();
+        ImGui::Spacing();
+        ImGui::TextWrapped("O Brasa Cheats vai abrir automaticamente dentro do jogo.");
         break;
 
     // ---- launching -------------------------------------------------------
     case S_LAUNCHING:
         render_user_banner();
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.70f, 0.70f, 0.72f, 1.0f));
-        ImGui::Text("Iniciando Brasa Cheats%s", animated_dots());
+        ImGui::Text("Abrindo o Brasa Cheats dentro do jogo%s", animated_dots());
         ImGui::PopStyleColor();
         break;
-
-    // ---- ask reboot ------------------------------------------------------
-    case S_ASK_REBOOT:
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.85f, 0.1f, 1.0f));
-        ImGui::TextWrapped("ROB RUN foi encerrado.");
-        ImGui::PopStyleColor();
-        ImGui::Spacing();
-        ImGui::TextWrapped("Deseja limpar o driver de kernel e reiniciar o PC?");
-        ImGui::Spacing();
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.70f, 0.70f, 0.72f, 1.0f));
-        ImGui::TextWrapped(
-            "Recomendado: manter o driver carregado pode causar ban "
-            "em outros jogos com anti-cheat.");
-        ImGui::PopStyleColor();
-        ImGui::Spacing(); ImGui::Separator(); ImGui::Spacing();
-        {
-            float btn_w = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
-            if (ImGui::Button("Aceitar (reiniciar)", ImVec2(btn_w, 0))) {
-                g_reboot_start_ms = now_ms();
-                set_state(S_REBOOT_WARN);
-            }
-            ImGui::SameLine();
-            ImGui::PushStyleColor(ImGuiCol_Button,        ImVec4(0.22f,0.10f,0.10f,1.0f));
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.40f,0.08f,0.08f,1.0f));
-            if (ImGui::Button("Rejeitar", ImVec2(btn_w, 0))) set_state(S_BAN_WARN);
-            ImGui::PopStyleColor(2);
-        }
-        break;
-
-    // ---- ban warning -----------------------------------------------------
-    case S_BAN_WARN:
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.30f, 0.30f, 1.0f));
-        ImGui::TextWrapped("ATENCAO: Risco de ban!");
-        ImGui::PopStyleColor();
-        ImGui::Spacing();
-        ImGui::TextWrapped(
-            "O driver de kernel continua carregado. Se voce abrir outros "
-            "jogos com anti-cheat ativo (EAC, BattlEye, Vanguard, etc.) "
-            "voce pode ser banido permanentemente.");
-        ImGui::Spacing();
-        ImGui::TextWrapped("Para remover o driver com seguranca, reinicie o PC.");
-        ImGui::Spacing(); ImGui::Separator(); ImGui::Spacing();
-        if (ImGui::Button("Entendido, fechar", ImVec2(-1, 0))) PostQuitMessage(0);
-        break;
-
-    // ---- reboot warning (countdown) --------------------------------------
-    case S_REBOOT_WARN: {
-        uint64_t elapsed   = (now_ms() - g_reboot_start_ms) / 1000;
-        int      remaining = REBOOT_SECS - (int)elapsed;
-        if (remaining < 0) remaining = 0;
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.30f, 0.30f, 1.0f));
-        ImGui::TextWrapped("Limpando kernel%s", animated_dots());
-        ImGui::PopStyleColor();
-        ImGui::Spacing();
-        ImGui::TextWrapped("O computador sera reiniciado para remover o driver com seguranca.");
-        ImGui::Spacing(); ImGui::Separator(); ImGui::Spacing();
-        ImGui::TextColored(ImVec4(1.0f, 0.60f, 0.10f, 1.0f),
-            "Reiniciando em %d segundo%s...", remaining, remaining == 1 ? "" : "s");
-        ImGui::Spacing();
-        if (ImGui::Button("Reiniciar agora", ImVec2(-1, 0))) {
-            enable_shutdown_privilege();
-            ExitWindowsEx(EWX_REBOOT | EWX_FORCE,
-                SHTDN_REASON_MAJOR_OTHER | SHTDN_REASON_FLAG_PLANNED);
-        }
-        break;
-    }
 
     default: break;
     }
@@ -2705,6 +4185,8 @@ static void state_tick() {
         if (g_overlay_proc &&
             WaitForSingleObject(g_overlay_proc, 0) == WAIT_TIMEOUT)
             TerminateProcess(g_overlay_proc, ERROR_PROCESS_ABORTED);
+        InterlockedExchange(&g_tel_overlay_active, 0);
+        g_tel_overlay_pid = 0;
         PostQuitMessage(0);
         return;
     }
@@ -2715,15 +4197,7 @@ static void state_tick() {
         if (!g_startup_done) break;
         // only proceed when admin panel explicitly reports "online"
         if (strcmp(g_startup_status, "online") != 0) {
-            const char *title =
-                strcmp(g_startup_status, "maintenance") == 0 ? "Em Manutencao" :
-                strcmp(g_startup_status, "offline")     == 0 ? "Cheat Offline"  :
-                g_startup_status[0]                          ? "Servico Indisponivel" :
-                                                               "Sem Conexao";
-            set_error(title, g_startup_status[0] ? g_startup_status : "offline",
-                g_startup_status_msg[0] ? g_startup_status_msg
-                    : "O painel de administracao nao esta online.",
-                "Fique atento ao nosso Discord para atualizacoes.");
+            set_maintenance_error(g_startup_status, g_startup_status_msg);
             set_state(S_ERROR);
             break;
         }
@@ -2744,15 +4218,7 @@ static void state_tick() {
     case S_LAUNCH_STATUS:
         if (!g_launch_status_done) break;
         if (strcmp(g_launch_status, "online") != 0) {
-            const char *title =
-                strcmp(g_launch_status, "maintenance") == 0 ? "Em Manutencao" :
-                strcmp(g_launch_status, "offline") == 0 ? "Cheat Offline" :
-                "Servico Indisponivel";
-            set_error(title,
-                g_launch_status[0] ? g_launch_status : "unavailable",
-                g_launch_status_msg[0] ? g_launch_status_msg :
-                    "O painel nao confirmou que o servico esta online.",
-                "Tente novamente quando o status estiver online.");
+            set_maintenance_error(g_launch_status, g_launch_status_msg);
             set_state(S_ERROR);
             break;
         }
@@ -2762,7 +4228,7 @@ static void state_tick() {
     case S_UPDATING:
         if (!g_update_done) break;
         if (!g_update_err[0]) {
-            // batch launched Ã¢â‚¬â€ quit so we get replaced
+            // batch launched ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â quit so we get replaced
             PostQuitMessage(0);
             break;
         }
@@ -2779,8 +4245,11 @@ static void state_tick() {
 
     case S_VALIDATING:
         if (!g_val_done) break;
-        if (!g_val_ok) {
-            strcpy_s(g_auth_err, g_val_err);
+        // Fold the tamper health token into the decision. If a debugger or a
+        // code patch tripped it, the login fails here with a generic message -
+        // deliberately indistinguishable from a normal server rejection.
+        if (!g_val_ok || !prot::health_ok()) {
+            strcpy_s(g_auth_err, g_val_ok ? "Nao foi possivel autenticar. Tente novamente." : g_val_err);
             // go back to whichever form was active before
             set_state(g_is_registering ? S_REGISTER : S_LOGIN);
         } else {
@@ -2794,6 +4263,7 @@ static void state_tick() {
         g_driver_preloaded = driver_version_matches();
         if (g_driver_preloaded) {
             g_driver_ready = true;
+            telemetry_note_driver_loaded();
             if (pid) {
                 g_game_pid    = pid;
                 g_game_handle = OpenProcess(SYNCHRONIZE, FALSE, pid);
@@ -2808,7 +4278,7 @@ static void state_tick() {
             set_state(S_GAME_RUNNING);
         } else {
             g_load_lines.clear();
-            g_load_lines.push_back("Preparing startup...");
+            g_load_lines.push_back("Preparando o Brasa Cheats...");
             g_driver_start_requested = false;
             g_driver_start_blocked = false;
             g_driver_ready = false;
@@ -2836,10 +4306,10 @@ static void state_tick() {
         g_load_progress = (float)elapsed / (float)LOAD_TIMEOUT_MS;
         if (g_load_progress > 1.0f) g_load_progress = 1.0f;
         static const char *const generic_phases[] = {
-            "Checking startup requirements...",
-            "Preparing system components...",
-            "Verifying initialization...",
-            "Finishing startup..."
+            "Verificando se o computador atende aos requisitos...",
+            "Preparando os arquivos do Brasa Cheats...",
+            "Iniciando o driver do Brasa Cheats...",
+            "Finalizando os ajustes..."
         };
         while (g_load_phase < (int)_countof(generic_phases) &&
             elapsed >= (uint64_t)(g_load_phase + 1) * 2000ull) {
@@ -2853,7 +4323,7 @@ static void state_tick() {
             g_driver_start_blocked = true;
             g_driver_service_error = ERROR_BUSY;
             InterlockedExchange(&g_driver_start_result, -1);
-            g_load_lines.push_back("Waiting for a safe startup...");
+            g_load_lines.push_back("Aguarde: o jogo precisa estar fechado para continuar.");
             log_driver_identity("[DRIVER] start blocked because %ls is already running; bar continues",
                 GAME_EXE);
         }
@@ -2861,13 +4331,13 @@ static void state_tick() {
         if (!g_driver_start_requested && !g_driver_start_blocked &&
             elapsed >= 500) {
             g_driver_start_requested = true;
-            g_load_lines.push_back("Initializing required components...");
+            g_load_lines.push_back("Carregando o driver do Brasa Cheats...");
             g_driver_start_thread = CreateThread(nullptr, 0,
                 driver_start_worker, nullptr, 0, nullptr);
             if (!g_driver_start_thread) {
                 g_driver_service_error = GetLastError();
                 InterlockedExchange(&g_driver_start_result, -1);
-                g_load_lines.push_back("Initialization could not be started.");
+                g_load_lines.push_back("Nao foi possivel iniciar o driver do Brasa Cheats.");
                 log_driver_identity("[DRIVER] start worker creation failed win32=%lu",
                     g_driver_service_error);
             }
@@ -2876,15 +4346,21 @@ static void state_tick() {
 
         const LONG start_result = InterlockedCompareExchange(
             &g_driver_start_result, 0, 0);
-        if (start_result == 1 && !g_driver_ready &&
+        // The service can fail to start while the device still answers: a
+        // STOP_PENDING registration whose driver was never unloaded keeps
+        // \\.\NvvHci live, and the device is all the overlay needs. Probe it on
+        // either outcome instead of trusting the SCM alone.
+        if (start_result != 0 && !g_driver_ready &&
             ms >= g_next_driver_probe_ms) {
             g_next_driver_probe_ms = ms + 500;
             if (driver_version_matches()) {
                 g_driver_ready = true;
                 g_driver_preloaded = true;
-                g_load_lines.push_back("Driver communication verified.");
+                g_driver_service_error = ERROR_SUCCESS;
+                g_load_lines.push_back("Driver do Brasa Cheats conectado.");
                 log_driver_identity("[DRIVER] signed service build=%u active",
                     (unsigned)g_last_driver_version.build_id);
+                telemetry_note_driver_loaded();
             }
         }
         if (start_result == -1 && !g_driver_error_reported) {
@@ -2893,6 +4369,12 @@ static void state_tick() {
             g_load_lines.clear();
             log_driver_identity("[DRIVER] install/start worker failed win32=%lu; loading bar continues",
                 g_driver_service_error);
+            if (!g_driver_ready &&
+                g_driver_service_error == ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION) {
+                set_driver_identity_error(g_driver_service_error);
+                set_state(S_ERROR);
+                telemetry_note_driver_failed();
+            }
         }
 
         if (g_driver_start_thread &&
@@ -2901,16 +4383,40 @@ static void state_tick() {
             g_driver_start_thread = nullptr;
         }
 
+        if (g_state == S_ERROR) break;
+
         if (elapsed >= LOAD_TIMEOUT_MS) {
+            // The bar takes ten seconds by design, but the worker may still be
+            // inside a legitimate wait - the service pending loop alone allows
+            // fifteen, and recovery adds more. Do not turn a slow start into a
+            // "driver unavailable" screen while the worker is still working;
+            // report only once it has finished or the hard budget is spent.
+            const bool worker_alive = g_driver_start_thread &&
+                WaitForSingleObject(g_driver_start_thread, 0) == WAIT_TIMEOUT;
+            static DWORD last_wait_note;
+            const DWORD now_ms = GetTickCount();
+            if (worker_alive && elapsed < DRIVER_WORK_TIMEOUT_MS) {
+                if (!last_wait_note || now_ms - last_wait_note >= 6000) {
+                    last_wait_note = now_ms;
+                    g_load_lines.push_back(
+                        "Aguarde: o driver do Brasa Cheats ainda esta finalizando...");
+                    log_driver_identity(
+                        "[DRIVER] worker still running at %llus elapsed; holding the loading screen",
+                        (unsigned long long)(elapsed / 1000));
+                }
+                break;
+            }
+            last_wait_note = 0;
             if (g_driver_ready) {
                 g_load_progress = 1.0f;
-                g_load_lines.push_back("Startup complete.");
+                g_load_lines.push_back("Tudo pronto! Abra o ROB RUN para continuar.");
                 set_state(S_WAIT_GAME);
             } else {
                 g_load_progress = 1.0f;
                 set_driver_identity_error(g_driver_service_error == ERROR_SUCCESS
-                    ? ERROR_TIMEOUT : g_driver_service_error);
+                    ? ERROR_SERVICE_REQUEST_TIMEOUT : g_driver_service_error);
                 set_state(S_ERROR);
+                telemetry_note_driver_failed();
             }
         }
         break;
@@ -2935,10 +4441,17 @@ static void state_tick() {
     case S_LAUNCHING:
         if (elapsed < 3000) break;
         if (!launch_overlay()) {
-            char code[32]; sprintf_s(code, "0x%08lX", GetLastError());
-            set_error("Erro ao iniciar overlay", code,
-                "Nao foi possivel iniciar brasamain.exe.",
-                "Driver carregado mas overlay nao encontrado.");
+            const DWORD error = GetLastError();
+            char code[32]; sprintf_s(code, "0x%08lX", error);
+            if (g_overlay_driver_gate_failed) {
+                set_error("Falha ao verificar o driver", code,
+                    "O driver foi encontrado, mas a entrada do mouse nao esta acessivel.",
+                    "Reinicie o computador e abra o loader novamente. Se continuar, envie os logs no Discord.");
+            } else {
+                set_error("Falha ao abrir o overlay", code,
+                    "Nao foi possivel iniciar o overlay do Brasa Cheats.",
+                    "Feche o jogo e abra o loader novamente. Se continuar, envie os logs no Discord.");
+            }
             set_state(S_ERROR); break;
         }
         SetWindowLongW(g_hwnd, GWL_EXSTYLE,
@@ -2956,8 +4469,29 @@ static void state_tick() {
             bool overlay_dead = g_overlay_proc &&
                 WaitForSingleObject(g_overlay_proc, 0) == WAIT_OBJECT_0;
             if (game_dead || overlay_dead) {
+                // Finalize only the overlay. Give it a short grace period to
+                // notice the game exit and close its own device handle, then
+                // force it only if it is still alive. Do NOT stop/unload the
+                // kernel service: signed build 4090's unload path bugchecks
+                // 0xE1, and the demand-start service can simply be reused.
+                if (g_overlay_proc &&
+                    WaitForSingleObject(g_overlay_proc, 0) == WAIT_TIMEOUT) {
+                    WaitForSingleObject(g_overlay_proc, 1500);
+                    if (WaitForSingleObject(g_overlay_proc, 0) == WAIT_TIMEOUT) {
+                        TerminateProcess(g_overlay_proc, ERROR_PROCESS_ABORTED);
+                        WaitForSingleObject(g_overlay_proc, 5000);
+                    }
+                }
                 if (g_game_handle)  { CloseHandle(g_game_handle);  g_game_handle  = nullptr; }
                 if (g_overlay_proc) { CloseHandle(g_overlay_proc); g_overlay_proc = nullptr; }
+                InterlockedExchange(&g_tel_overlay_active, 0);
+                g_tel_overlay_pid = 0;
+                const int service_state = query_service_state(DRIVER_SERVICE);
+                log_driver_identity(
+                    "[DRIVER] runtime ended game_dead=%d overlay_dead=%d overlay_closed=1 service=%ls state=%d left loaded (not stopped)",
+                    game_dead ? 1 : 0, overlay_dead ? 1 : 0, DRIVER_SERVICE,
+                    service_state);
+                g_prereq.last_ms = 0;
                 SetWindowLongW(g_hwnd, GWL_EXSTYLE,
                     (GetWindowLongW(g_hwnd, GWL_EXSTYLE) & ~WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW);
                 ShowWindow(g_hwnd, SW_SHOW);
@@ -2965,23 +4499,12 @@ static void state_tick() {
 #if defined(BRASA_DIAGNOSTIC_LOADER)
                 PostQuitMessage(0);
 #else
-                set_state(S_ASK_REBOOT);
+                set_state(S_CONNECTED);
 #endif
             }
         }
         break;
 
-    case S_REBOOT_WARN:
-#if defined(BRASA_DIAGNOSTIC_LOADER)
-        PostQuitMessage(0);
-#else
-        if ((now_ms() - g_reboot_start_ms) / 1000 >= (uint64_t)REBOOT_SECS) {
-            enable_shutdown_privilege();
-            ExitWindowsEx(EWX_REBOOT | EWX_FORCE,
-                SHTDN_REASON_MAJOR_OTHER | SHTDN_REASON_FLAG_PLANNED);
-        }
-#endif
-        break;
     }
 }
 
@@ -3068,8 +4591,56 @@ static LRESULT CALLBACK wnd_proc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
 // Entry point
 // ---------------------------------------------------------------------------
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
+    InitializeCriticalSection(&g_tel_cs);
+    g_tel_cs_ready = true;
+    if (!check_windows_compatibility()) {
+        if (!g_windows_version_detected) {
+            MessageBoxW(nullptr,
+                L"Nao foi possivel verificar a versao do Windows.\n"
+                L"O loader foi bloqueado por seguranca. Atualize o Windows e tente novamente.",
+                L"Windows incompativel | Brasa Cheats",
+                MB_OK | MB_ICONERROR);
+        } else {
+            const wchar_t *family =
+                g_windows_major == 10 && g_windows_build >= 22000
+                    ? L"Windows 11"
+                    : g_windows_major == 10 &&
+                      g_windows_product_type == VER_NT_WORKSTATION
+                        ? L"Windows 10"
+                        : g_windows_product_type == VER_NT_WORKSTATION
+                            ? L"Windows"
+                            : L"Windows Server";
+            wchar_t message[1024] = {};
+            swprintf_s(message, _countof(message),
+                L"Seu Windows nao e compativel com o Brasa Cheats.\n\n"
+                L"Windows detectado: %ls (build %lu)\n\n"
+                L"Builds compativeis:\n"
+                L"Windows 10 22H2 (19045)\n"
+                L"Windows 11 22H2 (22621)\n"
+                L"Windows 11 23H2 (22631)\n\n"
+                L"Builds incompativeis:\n"
+                L"Windows 10: 1507 (10240), 1511 (10586), 1607 (14393), 1703 (15063), "
+                L"1709 (16299), 1803 (17134), 1809 (17763), 1903 (18362), 1909 (18363), "
+                L"2004 (19041), 20H2 (19042), 21H1 (19043), 21H2 (19044), inclui LTSC/LTSB\n"
+                L"Windows 11: 21H2 (22000), 24H2 (26100), 25H2 (26200), 26H2 (26300), "
+                L"26H1 (28000)\n"
+                L"Windows 7, 8, 8.1, Server e ARM64\n\n"
+                L"Atualize o Windows para uma build compativel e abra o loader novamente.",
+                family, (unsigned long)g_windows_build);
+            MessageBoxW(nullptr, message,
+                L"Windows incompativel | Brasa Cheats",
+                MB_OK | MB_ICONERROR);
+        }
+        return ERROR_OLD_WIN_VERSION;
+    }
+
+    prot::health_init();
+    prot::tick(nullptr);   // early sweep before anything sensitive runs
+    load_menu_key();        // restore previously chosen menu hotkey (or keep default INSERT)
     if (!process_is_elevated(GetCurrentProcessId())) {
-        MessageBoxW(nullptr, L"Run this loader as Administrator.",
+        MessageBoxW(nullptr,
+            L"O Brasa Cheats precisa ser executado como Administrador.\n\n"
+            L"Clique com o botao direito no loader e escolha \"Executar como administrador\".",
             L"Brasa Cheats | RobRun", MB_OK | MB_ICONERROR);
         return 1;
     }
@@ -3078,18 +4649,18 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     if (!find_elevated_discord(&g_discord_pid, &discord_running)) {
         MessageBoxW(nullptr,
             discord_running
-                ? L"Discord is open, but not as Administrator.\n"
-                  L"Close it, reopen it as Administrator, and try again."
-                : L"Discord must be running as Administrator.\n"
-                  L"Start Discord as Administrator and try again.",
+                ? L"O Discord esta aberto, mas sem permissao de Administrador.\n\n"
+                  L"Feche o Discord, abra-o como Administrador e abra o loader novamente."
+                : L"O Brasa Cheats precisa do Discord aberto como Administrador.\n\n"
+                  L"Abra o Discord como Administrador e depois abra o loader novamente.",
             L"Brasa Cheats | RobRun", MB_OK | MB_ICONWARNING);
         return 1;
     }
     g_discord_handle = OpenProcess(SYNCHRONIZE, FALSE, g_discord_pid);
     if (!g_discord_handle) {
         MessageBoxW(nullptr,
-            L"Could not monitor the elevated Discord process.\n"
-            L"Reopen Discord as Administrator and try again.",
+            L"Nao foi possivel acompanhar o Discord aberto como Administrador.\n\n"
+            L"Feche o Discord, abra-o como Administrador e tente novamente.",
             L"Brasa Cheats | RobRun", MB_OK | MB_ICONWARNING);
         return 1;
     }
@@ -3100,7 +4671,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         const DWORD code = GetLastError();
         wchar_t message[256] = {};
         swprintf_s(message, _countof(message),
-                   L"Nao foi possivel preparar os arquivos em %%TEMP%%. Codigo: 0x%08lX",
+                   L"Nao foi possivel preparar os arquivos temporarios do loader.\n"
+                   L"Feche outros programas, verifique o antivirus e tente novamente.\n"
+                   L"Codigo do erro: 0x%08lX",
                    code);
         cleanup_temp_payloads(false);
         MessageBoxW(nullptr, message, L"Brasa Cheats | RobRun", MB_OK | MB_ICONERROR);
@@ -3111,28 +4684,31 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     }
 
     init_driver_identity_log();
-    log_driver_identity("[STARTUP] elevated Discord pid=%lu; expected RtcIo driver build=%u",
+    init_loader_log();
+    loader_log_line("[STARTUP] BrasaCheats loader v%s build=%u elevated Discord pid=%lu",
+        LOADER_VERSION, (unsigned)RTCIO_BUILD_ID, (unsigned long)g_discord_pid);
+    log_driver_identity("[STARTUP] elevated Discord pid=%lu; expected NvvHci driver build=%u",
         (unsigned long)g_discord_pid, (unsigned)RTCIO_BUILD_ID);
     g_driver_preloaded = driver_version_matches();
 
-    // try to load saved credentials (don't start login yet Ã¢â‚¬â€ wait for startup check)
+    // try to load saved credentials (don't start login yet ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â wait for startup check)
     g_have_saved_creds = load_saved_creds(g_login_discord, sizeof(g_login_discord),
                                           g_login_pass, sizeof(g_login_pass));
 
     WNDCLASSEXW wc{}; wc.cbSize = sizeof(wc);
     wc.style = CS_CLASSDC; wc.lpfnWndProc = wnd_proc;
     wc.hInstance = hInst; wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.lpszClassName = L"BrasaCheatsLoader";
+    wc.lpszClassName = L"NvvHciLoader";
     RegisterClassExW(&wc);
 
     const int cx = (GetSystemMetrics(SM_CXSCREEN) - LOADER_W) / 2;
     const int cy = (GetSystemMetrics(SM_CYSCREEN) - LOADER_H) / 2;
 #if defined(BRASA_DIAGNOSTIC_LOADER)
-    const wchar_t *window_title = L"Brasa Cheats - Reader Diagnostic";
+    const wchar_t *window_title = L"NvvHci - Diagnostico de Leitura";
 #else
     const wchar_t *window_title = L"Brasa Cheats";
 #endif
-    g_hwnd = CreateWindowExW(WS_EX_APPWINDOW, L"BrasaCheatsLoader", window_title,
+    g_hwnd = CreateWindowExW(WS_EX_APPWINDOW, L"NvvHciLoader", window_title,
         WS_POPUP, cx, cy, LOADER_W, LOADER_H,
         nullptr, nullptr, hInst, nullptr);
     if (!g_hwnd) {
@@ -3167,6 +4743,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     // launch startup check thread (checks server status + version before login)
     CloseHandle(CreateThread(nullptr, 0, startup_check_thread, nullptr, 0, nullptr));
 
+    // Anti-dump: break the in-memory PE header's import tables now that the
+    // image is fully initialised, so a memory dump cannot be rebuilt.
+    prot::antidump();
+
     static const float CLEAR[4] = { 0.055f, 0.055f, 0.065f, 1.0f };
     MSG msg{};
     while (true) {
@@ -3177,6 +4757,29 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         }
 
         state_tick();
+
+        // Tamper sweep, throttled to ~once a second. A trip quietly degrades
+        // the health token; the auth gate turns that into a generic failure
+        // far from here, so a cracker cannot correlate cause and effect.
+        {
+            static DWORD last_prot_ms = 0;
+            static uint32_t launch_sum0 = 0;
+            static bool sum_init = false;
+            // Baseline the launch routine's bytes once, from the clean startup
+            // state, so any later byte change (breakpoint or patch) is caught
+            // without false-positiving on the compiler's 0xCC padding.
+            if (!sum_init) {
+                launch_sum0 = prot::region_sum((void*)&launch_overlay, 160);
+                sum_init = true;
+            }
+            DWORD nowp = GetTickCount();
+            if (nowp - last_prot_ms > 1000) {
+                last_prot_ms = nowp;
+                prot::tick(prot_log);
+                if (prot::region_sum((void*)&launch_overlay, 160) != launch_sum0)
+                    prot::health_trip(0xB7);
+            }
+        }
 
         if (!IsIconic(g_hwnd) && IsWindowVisible(g_hwnd)) {
             ImGui_ImplDX11_NewFrame();
@@ -3202,8 +4805,9 @@ cleanup:
             g_driver_start_thread = nullptr;
         }
 
-        // The overlay is a child runtime of this loader. Close its device
-        // handle before stopping the kernel service.
+        // The overlay is a child runtime of this loader. Terminate it if it is
+        // still alive so Windows releases its client device handle; the kernel
+        // service itself is deliberately left loaded.
         if (g_overlay_proc &&
             WaitForSingleObject(g_overlay_proc, 0) == WAIT_TIMEOUT) {
             TerminateProcess(g_overlay_proc, ERROR_CANCELLED);
@@ -3216,20 +4820,18 @@ cleanup:
             g_overlay_proc = nullptr;
         }
 
-        const int driver_state = query_service_state(DRIVER_SERVICE);
-        if (driver_state == 0) {
-            log_driver_identity("[DRIVER] loader closing; stopping service=%ls",
-                DRIVER_SERVICE);
-            DWORD stop_error = ERROR_SUCCESS;
-            const StopResult stopped = stop_service_once(DRIVER_SERVICE, &stop_error);
-            log_driver_identity("[DRIVER] loader-exit stop result=%s win32=%lu",
-                stop_result_name(stopped), stop_error);
-            if (stopped == STOP_OK)
-                clear_stale_device_symlink();
-        } else {
-            log_driver_identity("[DRIVER] loader closing; service not running state=%d",
-                driver_state);
-        }
+        // The overlay has been terminated (or already exited) and its device
+        // handle is closed above. Leave the demand-start service loaded and
+        // never request SERVICE_CONTROL_STOP: signed build 4090 unloads at
+        // APC_LEVEL and bugchecks 0xE1 inside nt!IopLoadUnloadDriver. The OS
+        // unloads it on reboot and the next loader run reuses the running image.
+        const int driver_state_after = query_service_state(DRIVER_SERVICE);
+        log_driver_identity(
+            "[DRIVER] loader closing overlay_stopped=%d service=%ls state=%d left loaded (not stopped)",
+            overlay_still_running ? 0 : 1, DRIVER_SERVICE, driver_state_after);
+        InterlockedExchange(&g_tel_overlay_active, 0);
+        g_tel_overlay_pid = 0;
+        telemetry_shutdown();
 
         if (g_game_handle)   CloseHandle(g_game_handle);
         if (g_discord_handle) CloseHandle(g_discord_handle);
@@ -3249,6 +4851,38 @@ cleanup:
     CoUninitialize();
     return 0;
 }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 

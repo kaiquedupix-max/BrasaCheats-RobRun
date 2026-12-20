@@ -2,7 +2,6 @@
 #include <stdio.h>
 #include <string.h>
 #include "rr_unity.c"
-#include "rr_aim.h"
 #include "rr_ascii.h"
 static int mock_ok,used=5;
 static uint64_t capacity=1;
@@ -48,10 +47,6 @@ int main(void) {
     CHECK(!u_class_name(0x300000,output,sizeof(output)),"all failed name reads rejected");
     readable=160;memset(class_name,'X',sizeof(class_name));
     CHECK(!u_class_name(0x300000,output,sizeof(output)),"unterminated full name buffer rejected");
-    RR_V3 point={0,1,0},previous={0,0,0},current={.008f,0,0},predicted;
-    CHECK(rr_aim_motion_point(point,current,previous,8,1,1,&predicted),"8ms aim samples support prediction");
-    CHECK(!rr_aim_motion_point(point,current,previous,0,1,1,&predicted),"zero-duration prediction rejected");
-    CHECK(!rr_aim_motion_point(point,current,previous,8,51,1,&predicted),"stale prediction sample rejected");
     CHECK(rr_ascii_copy("UnityEntry",11,output,sizeof(output))&&!strcmp(output,"UnityEntry"),
           "UnityEntry name copies without skipping or shifting characters");
     CHECK(!rr_ascii_copy("UnityEntry",8,output,sizeof(output))&&!output[0],

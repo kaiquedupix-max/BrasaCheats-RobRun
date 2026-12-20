@@ -1,4 +1,12 @@
-# Driver Signing Report
+# Historical Driver Signing Report
+
+> **Archive only — not an operator procedure or current machine-state report.**
+> The commands and observations below record earlier signing/service experiments;
+> do not execute them for this handoff. In particular, this task does not change
+> the clock, import a certificate, sign a driver, create/start a service, or
+> perform a live driver test. Use the guarded operator-only flow in
+> `..\..\SIGN_ME.txt` and `..\Sign-Driver-Operator.ps1` only when an authorized,
+> currently valid signer and approved timestamp authority are available.
 
 ## Certificate
 

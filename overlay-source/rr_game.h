@@ -62,7 +62,12 @@ typedef struct RR_PLAYER {
     float    dist;                 /* metres from the camera                */
     float    rot_yaw;              /* yaw, degrees                          */
     int      dead;
-    int      down;                 /* validated knockout endTs > Unix now + 1s */
+    int      down;                 /* active knockout/knockdown timestamp */
+    int      down_known;           /* 1 when a timestamp was successfully read */
+    uint32_t down_sources;         /* RR_DOWN_SOURCE_* flags */
+    uint32_t down_diag;            /* RR_DOWN_DIAG_* path-coverage flags */
+    uint32_t down_end_source;      /* source for down_end_ts */
+    int64_t  down_end_ts;          /* newest successfully read end timestamp */
     int      local;                /* RR_LOCAL_* or zero for a remote player */
     int      same_party;           /* Verified membership in the local party   */
     unsigned relationships;        /* RR_REL_* relative to the local player  */
@@ -72,6 +77,7 @@ typedef struct RR_PLAYER {
     int      is_loot;              /* 1 loose, 2 node, 3 container, 4 door, 5 dropped, 6 vehicle loot */
     int      loot_rarity;          /* 0 none, 1 common .. 6 exotic; -1 unknown */
     int      health;               /* -1 unavailable; otherwise raw replicated value */
+    int      health_max;           /* validated max health, or a conservative fallback */
     int      armor;                /* -1 unknown, 0 none, 1 has armour       */
     int      crouch;               /* -1 unknown, 0 standing, 1 crouched     */
     char     role[20];             /* PlayerRoleDescription.Name            */

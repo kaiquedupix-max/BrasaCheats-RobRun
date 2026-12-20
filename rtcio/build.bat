@@ -40,6 +40,18 @@ for /d %%d in ("%TEMP%\wdk-nuget\Microsoft.Windows.WDK.x64.*") do (
         )
     )
 )
+for /d %%d in ("%USERPROFILE%\.nuget\packages\microsoft.windows.wdk.x64\*") do (
+    for /d %%v in ("%%d\c\Include\10.*") do (
+        if exist "%%v\km\ntifs.h" (
+            set "WDK_INC=%%v"
+            set "WDK_LIB=%%d\c\Lib\%%~nxv\km\x64"
+            for /d %%s in ("%ProgramFiles(x86)%\Windows Kits\10\Include\10.*") do (
+                if exist "%%s\shared\ntdef.h" set "SDK_INC=%%s"
+            )
+            goto :wdk_found
+        )
+    )
+)
 echo [-] Windows Driver Kit headers/libraries were not found.
 popd
 exit /b 1
@@ -58,8 +70,25 @@ if not exist "%WDK_LIB%\ntoskrnl.lib" (
 set "SHARED_INC=%WDK_INC%\shared"
 if defined SDK_INC set "SHARED_INC=%SDK_INC%\shared"
 
-set "OUT=x64\Release"
+set "OUT=%RTCIO_OUTPUT_DIR%"
+if not defined OUT set "OUT=..\build\unsigned"
+for %%I in ("%OUT%") do set "OUT=%%~fI"
 if not exist "%OUT%" mkdir "%OUT%"
+if errorlevel 1 (
+    echo [-] Could not create output directory: "%OUT%"
+    popd
+    exit /b 1
+)
+if exist "%OUT%\rtcio.sys" (
+    echo [-] Refusing to overwrite existing driver: "%OUT%\rtcio.sys"
+    popd
+    exit /b 1
+)
+if exist "%OUT%\rtcio.pdb" (
+    echo [-] Refusing to overwrite existing PDB: "%OUT%\rtcio.pdb"
+    popd
+    exit /b 1
+)
 
 cl.exe /c /O2 /Zi /GS- /nologo ^
   /D_AMD64_ /DAMD64 /D_KERNEL_MODE /DNDEBUG ^

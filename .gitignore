@@ -33,8 +33,27 @@ features.local.json
 *.pfx
 *.p12
 *.key
+Assinatura Drivers/tsa/tsa_key.pem
 *.env
 .env.*
 KEY.txt
 sign.bat
 signtool.exe
+!Assinatura Drivers/bin/
+!Assinatura Drivers/bin/signtool.exe
+
+# Local build intermediates, backups and generated archives
+build/
+archive/
+backup/
+artifacts/BrasaCheats_Loader_v1.0.*.exe
+!artifacts/BrasaCheats_Loader_v1.0.195.exe
+artifacts/brasamain_new.exe
+artifacts/SHA256SUMS.txt
+artifacts/nvvhci.sys
+overlay-source/robrun_runtime.txt
+rtcio/releases/*.pdb
+tools/loader/*.bak
+tools/loader/*.4098
+tools/loader/*.old_pre_rebuild.bak
+tools/resign_fixed_tsa.ps1
