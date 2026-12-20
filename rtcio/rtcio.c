@@ -323,6 +323,29 @@ static ULONG RtcioQpcElapsedUs(LARGE_INTEGER start, LARGE_INTEGER end)
                               x=unread_ms, y=automatic reselect count            */
 #define MC_LOG_SCAN_REJECT 8 /* aligned candidate slots rejected; six packed offsets */
 #define MC_LOG_SCAN_NAME   9 /* lower-device name chunk; status=depth, x=char offset */
+/* Queue-snapshot diagnostics (build 4102+). Every rejected snapshot records the
+ * raw extension fields and the exact validation branch that failed, so a live
+ * outage can be explained without rebuilding:
+ *   MC_LOG_QUEUE     status=reason x=Base.lo y=Base.hi p0=QueueSize p1=InputCount
+ *   MC_LOG_QUEUE_PTR status=reason x=Write.lo y=Write.hi p0=Read.lo p1=Read.hi
+ *   MC_LOG_QUEUE_EX  status=reason x=exception y=stage p0=Ext.lo p1=Ext.hi
+ * MC_LOG_SCAN_SUMMARY is one entry per depth per scan: status=depth, x=unknown
+ * pointer slots, y=known-device matches, p0=callback rejections, p1=slots
+ * scanned. MC_LOG_SCAN_DEV pins the enumerated class/lower device identity:
+ * status=(1|2)<<8|index-or-depth (1=MouClass list, 2=lower stack), x/y=device
+ * pointer, p0/p1=DeviceExtension pointer. MC_LOG_SCAN_HIT records a slot that
+ * matched a known device: status=depth<<8|stage (0 accepted, 1 callback page
+ * invalid, 2 callback read fault, 3 callback out of image or misaligned),
+ * x=slot offset, y/p0=callback pointer low/high, p1=matched device low32.
+ * MC_LOG_PROVISIONAL marks a direct cache accepted without a readable queue so
+ * the next injection can resume as soon as it heals. */
+#define MC_LOG_QUEUE        10
+#define MC_LOG_QUEUE_PTR    11
+#define MC_LOG_QUEUE_EX     12
+#define MC_LOG_SCAN_SUMMARY 13
+#define MC_LOG_SCAN_DEV     14
+#define MC_LOG_SCAN_HIT     15
+#define MC_LOG_PROVISIONAL  16
 
 #pragma pack(push, 1)
 typedef struct {
@@ -338,6 +361,19 @@ static_assert(sizeof(MC_RING_ENTRY) == MC_RING_ENTRY_SIZE, "ring entry size");
 static UCHAR       g_ring_buf[RTCIO_RING_SIZE];
 static volatile LONG g_ring_next = 0;
 static KSPIN_LOCK  g_ring_lock;
+/* Rate limit raw queue-state diagnostics to two per second so the 64 KB ring
+   keeps several minutes of outage history instead of one probe flood. */
+static volatile LONG64 g_ring_queue_diag_next_ms = 0;
+/* Full scan slot/name dumps are captured for one probe per second; summary
+   counts and known-device hits are always logged. */
+static volatile LONG64 g_mc_scan_detail_next_ms = 0;
+static volatile LONG  g_mc_scan_detail_enabled = 0;
+
+static LONG64 RtcioInterruptNowMs(void)
+{
+    ULONGLONG qpc = 0;
+    return (LONG64)(KeQueryInterruptTimePrecise(&qpc) / 10000ULL);
+}
 
 static VOID RtcioRingLogEx(ULONG type, NTSTATUS st, INT32 x, INT32 y,
     ULONG pad0, ULONG pad1)
@@ -367,6 +403,7 @@ static VOID RtcioRingLog(ULONG type, NTSTATUS st, INT32 x, INT32 y)
 static VOID RtcioRingLogRejectedOffsets(ULONG depth,
     const USHORT offsets[6], ULONG count)
 {
+    if (!InterlockedCompareExchange(&g_mc_scan_detail_enabled, 0, 0)) return;
     ULONG packed[3] = {};
     if (count > RTL_NUMBER_OF(packed) * 2) count = RTL_NUMBER_OF(packed) * 2;
     RtlCopyMemory(packed, offsets, count * sizeof(offsets[0]));
@@ -374,8 +411,19 @@ static VOID RtcioRingLogRejectedOffsets(ULONG depth,
         (INT32)packed[0], (INT32)packed[1], packed[2]);
 }
 
+static VOID RtcioRingLogScanHit(ULONG depth, ULONG offset, ULONG stage,
+    ULONG_PTR value, ULONG_PTR callback)
+{
+    /* status high byte = depth, low byte = 0 accepted / 1 callback page
+       invalid / 2 callback read fault / 3 callback out of image or misaligned */
+    const NTSTATUS tag = (NTSTATUS)(((depth & 0xFFu) << 8) | (stage & 0xFFu));
+    RtcioRingLogEx(MC_LOG_SCAN_HIT, tag, (INT32)offset,
+        (INT32)(ULONG)callback, (ULONG)(callback >> 32), (ULONG)value);
+}
+
 static VOID RtcioRingLogLowerName(PDEVICE_OBJECT lower, ULONG depth)
 {
+    if (!InterlockedCompareExchange(&g_mc_scan_detail_enabled, 0, 0)) return;
     PDEVICE_OBJECT base = IoGetDeviceAttachmentBaseRef(lower);
     if (!base) {
         RtcioRingLogEx(MC_LOG_SCAN_NAME, STATUS_NOT_FOUND, (INT32)depth,
@@ -383,7 +431,7 @@ static VOID RtcioRingLogLowerName(PDEVICE_OBJECT lower, ULONG depth)
         return;
     }
 
-    UCHAR storage[512] = {};
+    ULONG64 storage[64] = {};
     ULONG returned = 0;
     POBJECT_NAME_INFORMATION nameInfo = (POBJECT_NAME_INFORMATION)storage;
     NTSTATUS status = ObQueryNameString(base, nameInfo, sizeof(storage), &returned);
@@ -437,6 +485,18 @@ static NTSTATUS RtcioFindService(void)
 {
     NTSTATUS result = STATUS_NOT_FOUND;
 
+    /* Verbose slot-offset and device-name dumps are captured for at most one
+       scan per second; summaries and known-device hits are always logged. */
+    const LONG64 detailNow = RtcioInterruptNowMs();
+    const LONG64 detailNext = InterlockedCompareExchange64(
+        &g_mc_scan_detail_next_ms, 0, 0);
+    if (detailNow >= detailNext) {
+        InterlockedExchange64(&g_mc_scan_detail_next_ms, detailNow + 1000);
+        InterlockedExchange(&g_mc_scan_detail_enabled, 1);
+    } else {
+        InterlockedExchange(&g_mc_scan_detail_enabled, 0);
+    }
+
     /* Keep MouClass referenced while using its image range for callback checks. */
     UNICODE_STRING mouclassName = RTL_CONSTANT_STRING(L"\\Driver\\MouClass");
     PDRIVER_OBJECT mouDrv = NULL;
@@ -473,6 +533,17 @@ static NTSTATUS RtcioFindService(void)
         mcDevCount = RTL_NUMBER_OF(knownDevs);
     knownCount = mcDevCount;
 
+    for (ULONG i = 0; i < mcDevCount; i++) {
+        PDEVICE_OBJECT dev = knownDevs[i];
+        PVOID devExt = dev ? dev->DeviceExtension : NULL;
+        RtcioRingLogEx(MC_LOG_SCAN_DEV,
+            (NTSTATUS)((1u << 8) | (i & 0xFFu)),
+            (INT32)(ULONG)(ULONG_PTR)dev,
+            (INT32)(ULONG)((ULONG_PTR)dev >> 32),
+            (ULONG)(ULONG_PTR)devExt,
+            (ULONG)((ULONG_PTR)devExt >> 32));
+    }
+
     /* SCAN[0]: x=0x1000|count, y=mcBase_low32 */
     RtcioRingLog(MC_LOG_SCAN, 0x1000 | (LONG)(mcDevCount & 0xFF),
         (INT32)(ULONG_PTR)mcBase, (INT32)mcSize);
@@ -497,6 +568,17 @@ static NTSTATUS RtcioFindService(void)
             BOOLEAN found = FALSE;
             USHORT rejectedOffsets[6] = {};
             ULONG rejectedCount = 0;
+            ULONG slotsScanned = 0;
+            ULONG unknownSlots = 0;
+            ULONG knownMatches = 0;
+            ULONG callbackRejects = 0;
+
+            RtcioRingLogEx(MC_LOG_SCAN_DEV,
+                (NTSTATUS)((2u << 8) | (depth & 0xFFu)),
+                (INT32)(ULONG)(ULONG_PTR)lower,
+                (INT32)(ULONG)((ULONG_PTR)lower >> 32),
+                (ULONG)(ULONG_PTR)ext,
+                (ULONG)((ULONG_PTR)ext >> 32));
 
             if (ext) {
                 const ULONG_PTR extAddress = (ULONG_PTR)ext;
@@ -505,6 +587,7 @@ static NTSTATUS RtcioFindService(void)
                 for (ULONG off = 0;
                      off + 2 * sizeof(ULONG_PTR) <= 0x2000;
                      off += sizeof(ULONG_PTR)) {
+                    slotsScanned++;
                     const ULONG_PTR slotAddress = extAddress + off;
                     const ULONG_PTR slotLastPage =
                         (slotAddress + sizeof(ULONG_PTR) - 1) & ~pageMask;
@@ -533,6 +616,7 @@ static NTSTATUS RtcioFindService(void)
                         }
                     }
                     if (!known) {
+                        unknownSlots++;
                         rejectedOffsets[rejectedCount++] = (USHORT)off;
                         if (rejectedCount == RTL_NUMBER_OF(rejectedOffsets)) {
                             RtcioRingLogRejectedOffsets(depth, rejectedOffsets,
@@ -542,12 +626,15 @@ static NTSTATUS RtcioFindService(void)
                         }
                         continue;
                     }
+                    knownMatches++;
 
                     const ULONG_PTR callbackAddress = slotAddress + sizeof(ULONG_PTR);
                     const ULONG_PTR callbackLastPage =
                         (callbackAddress + sizeof(ULONG_PTR) - 1) & ~pageMask;
                     if (callbackLastPage != currentPage) {
                         if (!MmIsAddressValid((PVOID)callbackLastPage)) {
+                            callbackRejects++;
+                            RtcioRingLogScanHit(depth, off, 1u, value, 0);
                             rejectedOffsets[rejectedCount++] = (USHORT)off;
                             if (rejectedCount == RTL_NUMBER_OF(rejectedOffsets)) {
                                 RtcioRingLogRejectedOffsets(depth, rejectedOffsets,
@@ -564,6 +651,8 @@ static NTSTATUS RtcioFindService(void)
                     __try {
                         callback = *(ULONG_PTR *)callbackAddress;
                     } __except (EXCEPTION_EXECUTE_HANDLER) {
+                        callbackRejects++;
+                        RtcioRingLogScanHit(depth, off, 2u, value, 0);
                         rejectedOffsets[rejectedCount++] = (USHORT)off;
                         if (rejectedCount == RTL_NUMBER_OF(rejectedOffsets)) {
                             RtcioRingLogRejectedOffsets(depth, rejectedOffsets,
@@ -577,6 +666,8 @@ static NTSTATUS RtcioFindService(void)
                         callback <= (ULONG_PTR)mcBase ||
                         callback >= (ULONG_PTR)mcBase + mcSize ||
                         (callback & 0xF)) {
+                        callbackRejects++;
+                        RtcioRingLogScanHit(depth, off, 3u, value, callback);
                         rejectedOffsets[rejectedCount++] = (USHORT)off;
                         if (rejectedCount == RTL_NUMBER_OF(rejectedOffsets)) {
                             RtcioRingLogRejectedOffsets(depth, rejectedOffsets,
@@ -587,6 +678,7 @@ static NTSTATUS RtcioFindService(void)
                         continue;
                     }
 
+                    RtcioRingLogScanHit(depth, off, 0u, value, callback);
                     PDEVICE_OBJECT classDevice = (PDEVICE_OBJECT)value;
                     ObReferenceObject(classDevice);
                     ObReferenceObject(lower);
@@ -606,6 +698,12 @@ static NTSTATUS RtcioFindService(void)
             if (rejectedCount)
                 RtcioRingLogRejectedOffsets(depth, rejectedOffsets, rejectedCount);
             if (!found) RtcioRingLogLowerName(lower, depth);
+
+            /* SCAN_SUMMARY: status=depth, x=unknown slots, y=known matches,
+               p0=callback rejects, p1=slots scanned */
+            RtcioRingLogEx(MC_LOG_SCAN_SUMMARY, (NTSTATUS)depth,
+                (INT32)unknownSlots, (INT32)knownMatches,
+                callbackRejects, slotsScanned);
 
             /* SCAN_HOP: status=depth, x=found, y=rejected-offset count */
             RtcioRingLog(MC_LOG_SCAN, 0x2000 | (LONG)(depth & 0xFF),
@@ -684,10 +782,69 @@ typedef struct _RTCIO_QUEUE_STATE {
     ULONG Free;
 } RTCIO_QUEUE_STATE;
 
+/* Why a queue snapshot was rejected. Values are stable ring diagnostics. */
+#define MC_QF_NONE         0u
+#define MC_QF_SEH          1u  /* extension read faulted; Stage/Exception set */
+#define MC_QF_BASE_NULL    2u
+#define MC_QF_QSIZE_SMALL  3u
+#define MC_QF_QSIZE_LARGE  4u
+#define MC_QF_QSIZE_ALIGN  5u
+#define MC_QF_BASE_BAD     6u  /* not a kernel pointer or base+size overflow  */
+#define MC_QF_END_INVALID  7u  /* MmIsAddressValid(end - 1) is false         */
+#define MC_QF_WRITE_RANGE  8u
+#define MC_QF_READ_RANGE   9u
+#define MC_QF_WRITE_ALIGN  10u
+#define MC_QF_READ_ALIGN   11u
+#define MC_QF_USED_ALIGN   12u
+#define MC_QF_MAX_SMALL    13u
+#define MC_QF_FULL         14u
+
+typedef struct _RTCIO_QUEUE_DIAG {
+    ULONG     Reason;
+    ULONG     Stage;      /* 1=Base 2=Write 3=Read 4=QueueSize 5=InputCount */
+    NTSTATUS  Exception;
+    ULONG_PTR Ext;
+    ULONG_PTR Base;
+    ULONG_PTR Write;
+    ULONG_PTR Read;
+    ULONG     QueueSize;
+    ULONG     InputCount;
+} RTCIO_QUEUE_DIAG;
+
+static VOID RtcioRingLogQueueDiag(const RTCIO_QUEUE_DIAG *diag)
+{
+    if (!diag || diag->Reason == MC_QF_NONE) return;
+    ULONGLONG qpc = 0;
+    const LONG64 now = (LONG64)(KeQueryInterruptTimePrecise(&qpc) / 10000ULL);
+    const LONG64 next = InterlockedCompareExchange64(&g_ring_queue_diag_next_ms, 0, 0);
+    if (now < next) return;
+    if (InterlockedCompareExchange64(&g_ring_queue_diag_next_ms,
+            now + 500, next) != next)
+        return;
+
+    RtcioRingLogEx(MC_LOG_QUEUE, (NTSTATUS)diag->Reason,
+        (INT32)(ULONG)diag->Base, (INT32)(ULONG)(diag->Base >> 32),
+        diag->QueueSize, diag->InputCount);
+    RtcioRingLogEx(MC_LOG_QUEUE_PTR, (NTSTATUS)diag->Reason,
+        (INT32)(ULONG)diag->Write, (INT32)(ULONG)(diag->Write >> 32),
+        (ULONG)diag->Read, (ULONG)(diag->Read >> 32));
+    if (diag->Reason == MC_QF_SEH)
+        RtcioRingLogEx(MC_LOG_QUEUE_EX, (NTSTATUS)diag->Reason,
+            (INT32)diag->Exception, (INT32)diag->Stage,
+            (ULONG)diag->Ext, (ULONG)(diag->Ext >> 32));
+}
+
 static PDEVICE_OBJECT g_mc_direct_dev = NULL;
 static PFILE_OBJECT g_mc_direct_file = NULL;
 static CHAR g_mc_direct_name[32] = {};
 static volatile LONG g_mc_direct_ok = 0;
+/* 1 while the cached direct device was accepted even though its queue state
+   could not be read. Injections keep trying that device so aim resumes the
+   moment the queue becomes readable again; RtcioGetDirectReferences re-resolves
+   periodically in case a different healthy PointerClass device appears. */
+static volatile LONG g_mc_direct_provisional = 0;
+static volatile LONG64 g_mc_provisional_at_ms = 0;
+#define MC_PROVISIONAL_RETRY_MS 1000u
 static volatile LONG g_mc_reselect_pending = 0;
 static volatile LONG g_logged_count_mismatch = 0;
 static volatile LONG g_mc_resolve_failure_logged = 0;
@@ -794,45 +951,109 @@ static VOID RtcioLearnRealExtraLocked(const RTCIO_QUEUE_STATE *state)
     g_mc_sample_read = state->Read;
 }
 
-/* Caller holds the MouClass queue spinlock. Pointer distance is authoritative. */
-static BOOLEAN RtcioReadQueueStateLocked(PUCHAR ext, RTCIO_QUEUE_STATE *state)
+/* Caller holds the MouClass queue spinlock. Pointer distance is authoritative.
+ * On rejection the raw extension fields and the exact failing branch are
+ * recorded in *diag (when provided) for the ring. */
+static BOOLEAN RtcioReadQueueStateLocked(PUCHAR ext, RTCIO_QUEUE_STATE *state,
+    RTCIO_QUEUE_DIAG *diag)
 {
+    if (diag) {
+        RtlZeroMemory(diag, sizeof(*diag));
+        diag->Ext = (ULONG_PTR)ext;
+    }
+
+    ULONG stage = 0;
     __try {
+        stage = 1;
         state->Base = *(PMOUSE_INPUT_DATA *)(ext + MC_OFF_QUEUE_BASE);
+        if (diag) diag->Base = (ULONG_PTR)state->Base;
+        stage = 2;
         state->Write = *(PMOUSE_INPUT_DATA *)(ext + MC_OFF_WRITE_PTR);
+        if (diag) diag->Write = (ULONG_PTR)state->Write;
+        stage = 3;
         state->Read = *(PMOUSE_INPUT_DATA *)(ext + MC_OFF_READ_PTR);
+        if (diag) diag->Read = (ULONG_PTR)state->Read;
+        stage = 4;
         state->QueueSize = *(ULONG *)(ext + MC_OFF_QUEUE_SIZE);
+        if (diag) diag->QueueSize = state->QueueSize;
+        stage = 5;
         state->InputCount = *(ULONG *)(ext + MC_OFF_INPUT_COUNT);
+        if (diag) diag->InputCount = state->InputCount;
     }
     __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (diag) {
+            diag->Reason = MC_QF_SEH;
+            diag->Stage = stage;
+            diag->Exception = GetExceptionCode();
+        }
         return FALSE;
     }
 
     const ULONG entrySize = sizeof(MOUSE_INPUT_DATA);
-    if (!state->Base || state->QueueSize < 2 * entrySize ||
-        state->QueueSize > 0x100000 || state->QueueSize % entrySize)
+    if (!state->Base) {
+        if (diag) diag->Reason = MC_QF_BASE_NULL;
         return FALSE;
+    }
+    if (state->QueueSize < 2 * entrySize) {
+        if (diag) diag->Reason = MC_QF_QSIZE_SMALL;
+        return FALSE;
+    }
+    if (state->QueueSize > 0x100000) {
+        if (diag) diag->Reason = MC_QF_QSIZE_LARGE;
+        return FALSE;
+    }
+    if (state->QueueSize % entrySize) {
+        if (diag) diag->Reason = MC_QF_QSIZE_ALIGN;
+        return FALSE;
+    }
 
     const ULONG_PTR base = (ULONG_PTR)state->Base;
-    if (!RtcioIsKernelPointer(base) || base > MAXULONG_PTR - state->QueueSize)
+    if (!RtcioIsKernelPointer(base) || base > MAXULONG_PTR - state->QueueSize) {
+        if (diag) diag->Reason = MC_QF_BASE_BAD;
         return FALSE;
+    }
     const ULONG_PTR end = base + state->QueueSize;
-    if (!MmIsAddressValid((PVOID)(end - 1))) return FALSE;
+    if (!MmIsAddressValid((PVOID)(end - 1))) {
+        if (diag) diag->Reason = MC_QF_END_INVALID;
+        return FALSE;
+    }
     const ULONG_PTR write = (ULONG_PTR)state->Write;
     const ULONG_PTR read = (ULONG_PTR)state->Read;
-    if (write < base || write >= end || read < base || read >= end ||
-        (write - base) % entrySize || (read - base) % entrySize)
+    if (write < base || write >= end) {
+        if (diag) diag->Reason = MC_QF_WRITE_RANGE;
         return FALSE;
+    }
+    if (read < base || read >= end) {
+        if (diag) diag->Reason = MC_QF_READ_RANGE;
+        return FALSE;
+    }
+    if ((write - base) % entrySize) {
+        if (diag) diag->Reason = MC_QF_WRITE_ALIGN;
+        return FALSE;
+    }
+    if ((read - base) % entrySize) {
+        if (diag) diag->Reason = MC_QF_READ_ALIGN;
+        return FALSE;
+    }
 
     const SIZE_T usedBytes = write >= read
         ? (SIZE_T)(write - read)
         : (SIZE_T)state->QueueSize - (SIZE_T)(read - write);
-    if (usedBytes % entrySize) return FALSE;
+    if (usedBytes % entrySize) {
+        if (diag) diag->Reason = MC_QF_USED_ALIGN;
+        return FALSE;
+    }
 
     state->MaxEntries = state->QueueSize / entrySize;
     state->Used = (ULONG)(usedBytes / entrySize);
-    if (state->MaxEntries < 2 || state->Used >= state->MaxEntries)
+    if (state->MaxEntries < 2) {
+        if (diag) diag->Reason = MC_QF_MAX_SMALL;
         return FALSE;
+    }
+    if (state->Used >= state->MaxEntries) {
+        if (diag) diag->Reason = MC_QF_FULL;
+        return FALSE;
+    }
 
     if (state->InputCount > state->Used
             ? state->InputCount - state->Used > 2
@@ -853,10 +1074,12 @@ static BOOLEAN RtcioSnapshotQueue(PDEVICE_OBJECT device, RTCIO_QUEUE_STATE *stat
 {
     if (!device || !device->DeviceExtension || !state) return FALSE;
     PUCHAR ext = (PUCHAR)device->DeviceExtension;
+    RTCIO_QUEUE_DIAG diag = {};
     KIRQL irql;
     KeAcquireSpinLock((PKSPIN_LOCK)(ext + MC_OFF_SPINLOCK), &irql);
-    BOOLEAN valid = RtcioReadQueueStateLocked(ext, state);
+    BOOLEAN valid = RtcioReadQueueStateLocked(ext, state, &diag);
     KeReleaseSpinLock((PKSPIN_LOCK)(ext + MC_OFF_SPINLOCK), irql);
+    if (!valid) RtcioRingLogQueueDiag(&diag);
     return valid;
 }
 
@@ -880,6 +1103,21 @@ static BOOLEAN RtcioValidateExtension(PDEVICE_OBJECT device)
     __except (EXCEPTION_EXECUTE_HANDLER) { return FALSE; }
 }
 
+static VOID RtcioSetDirectName(ULONG index)
+{
+    static const CHAR deviceStem[] = "PointerClass";
+    RtlCopyMemory(g_mc_direct_name, deviceStem, sizeof(deviceStem) - 1);
+    ULONG namePosition = sizeof(deviceStem) - 1;
+    if (index >= 100) {
+        g_mc_direct_name[namePosition++] = '0' + (CHAR)(index / 100);
+        g_mc_direct_name[namePosition++] = '0' + (CHAR)((index / 10) % 10);
+    } else if (index >= 10) {
+        g_mc_direct_name[namePosition++] = '0' + (CHAR)(index / 10);
+    }
+    g_mc_direct_name[namePosition++] = '0' + (CHAR)(index % 10);
+    g_mc_direct_name[namePosition] = '\0';
+}
+
 static NTSTATUS RtcioResolveDirectLocked(void)
 {
     UNICODE_STRING mcName = RTL_CONSTANT_STRING(L"\\Driver\\MouClass");
@@ -887,6 +1125,14 @@ static NTSTATUS RtcioResolveDirectLocked(void)
     NTSTATUS status = ObReferenceObjectByName(&mcName, OBJ_CASE_INSENSITIVE, NULL,
         0, *IoDriverObjectType, KernelMode, NULL, (PVOID *)&mouDrv);
     if (!NT_SUCCESS(status)) return status;
+
+    /* Extension-valid but queue-unreadable candidate kept while the scan
+       continues for a healthy PointerClass device. If none is found, this
+       provisional cache lets injections retry the same device until its queue
+       becomes readable again. */
+    PDEVICE_OBJECT provisionalDev = NULL;
+    PFILE_OBJECT provisionalFile = NULL;
+    ULONG provisionalIndex = 0;
 
     NTSTATUS result = STATUS_NOT_FOUND;
     static const WCHAR prefix[] = L"\\Device\\PointerClass";
@@ -948,42 +1194,57 @@ static NTSTATUS RtcioResolveDirectLocked(void)
         RTCIO_QUEUE_STATE snap = {};
         if (!RtcioSnapshotQueue(classDevice, &snap)) {
             /* Extension pointers alone are not enough to identify a usable
-               MouClass queue. Skipping an invalid candidate here lets the
-               resolver try the next PointerClass device instead of caching a
-               device that will make every buffered injection fail with
-               STATUS_DATA_ERROR. */
-            ((void)0);
+               MouClass queue. Remember the first extension-valid candidate as
+               provisional and keep scanning for a healthy device; a healthy
+               match is always preferred. */
             RtcioRingLog(MC_LOG_INIT, STATUS_DATA_ERROR,
                 (INT32)index, 0);
-            ObDereferenceObject(classDevice);
-            ObDereferenceObject(fileObject);
+            if (!provisionalDev) {
+                provisionalDev = classDevice;
+                provisionalFile = fileObject;
+                provisionalIndex = index;
+            } else {
+                ObDereferenceObject(classDevice);
+                ObDereferenceObject(fileObject);
+            }
             continue;
+        }
+
+        if (provisionalDev) {
+            ObDereferenceObject(provisionalDev);
+            ObDereferenceObject(provisionalFile);
+            provisionalDev = NULL;
+            provisionalFile = NULL;
         }
 
         g_mc_direct_dev = classDevice;
         g_mc_direct_file = fileObject;
-        static const CHAR deviceStem[] = "PointerClass";
-        RtlCopyMemory(g_mc_direct_name, deviceStem, sizeof(deviceStem) - 1);
-        ULONG namePosition = sizeof(deviceStem) - 1;
-        if (index >= 100) {
-            g_mc_direct_name[namePosition++] = '0' + (CHAR)(index / 100);
-            g_mc_direct_name[namePosition++] = '0' + (CHAR)((index / 10) % 10);
-        } else if (index >= 10) {
-            g_mc_direct_name[namePosition++] = '0' + (CHAR)(index / 10);
-        }
-        g_mc_direct_name[namePosition++] = '0' + (CHAR)(index % 10);
-        g_mc_direct_name[namePosition] = '\0';
+        RtcioSetDirectName(index);
         g_mc_direct_ok = 1;
+        InterlockedExchange(&g_mc_direct_provisional, 0);
+        InterlockedExchange64(&g_mc_provisional_at_ms, 0);
         result = STATUS_SUCCESS;
-        ((void)0);
         RtcioRingLog(MC_LOG_INIT, STATUS_SUCCESS, (INT32)index,
             (INT32)snap.MaxEntries);
+    }
+
+    if (!NT_SUCCESS(result) && provisionalDev) {
+        g_mc_direct_dev = provisionalDev;
+        g_mc_direct_file = provisionalFile;
+        RtcioSetDirectName(provisionalIndex);
+        g_mc_direct_ok = 1;
+        InterlockedExchange(&g_mc_direct_provisional, 1);
+        InterlockedExchange64(&g_mc_provisional_at_ms, RtcioInterruptNowMs());
+        provisionalDev = NULL;
+        provisionalFile = NULL;
+        result = STATUS_SUCCESS;
+        RtcioRingLog(MC_LOG_PROVISIONAL, STATUS_DATA_ERROR,
+            (INT32)provisionalIndex, 0);
     }
 
     if (!NT_SUCCESS(result)) {
         RtcioRingLog(MC_LOG_ERROR, result,
             (INT32)MC_MAX_POINTER_CLASS_INDEX, 0);
-        ((void)0);
     }
 
     ObDereferenceObject(mouDrv);
@@ -998,6 +1259,8 @@ static VOID RtcioClearDirectLocked(void)
     g_mc_direct_file = NULL;
     g_mc_direct_name[0] = '\0';
     g_mc_direct_ok = 0;
+    InterlockedExchange(&g_mc_direct_provisional, 0);
+    InterlockedExchange64(&g_mc_provisional_at_ms, 0);
     if (device) {
         if (device->DeviceExtension)
             RtcioResetLearningLocked((PUCHAR)device->DeviceExtension);
@@ -1014,9 +1277,9 @@ static BOOLEAN RtcioGetDirectReferences(
     ExAcquireFastMutex(&g_mc_direct_mtx);
     if (InterlockedExchange(&g_mc_reselect_pending, 0))
         RtcioClearDirectLocked();
-    if (!g_mc_direct_ok || !g_mc_direct_dev || !g_mc_direct_file) {
-        ULONGLONG qpc = 0;
-        const LONG64 now = (LONG64)(KeQueryInterruptTimePrecise(&qpc) / 10000ULL);
+    const LONG64 now = RtcioInterruptNowMs();
+    const BOOLEAN cacheOk = g_mc_direct_ok && g_mc_direct_dev && g_mc_direct_file;
+    if (!cacheOk) {
         if (now < InterlockedCompareExchange64(
                 &g_mc_resolve_retry_after_ms, 0, 0)) {
             ExReleaseFastMutex(&g_mc_direct_mtx);
@@ -1028,7 +1291,6 @@ static BOOLEAN RtcioGetDirectReferences(
                 now + MC_RESOLVE_RETRY_MS);
             if (InterlockedExchange(&g_mc_resolve_failure_logged, 1) == 0) {
                 RtcioRingLog(MC_LOG_ERROR, resolveStatus, 0, 0);
-                ((void)0);
             }
             ExReleaseFastMutex(&g_mc_direct_mtx);
             return FALSE;
@@ -1038,6 +1300,46 @@ static BOOLEAN RtcioGetDirectReferences(
             ((void)0);
         }
         InterlockedExchange64(&g_mc_resolve_retry_after_ms, 0);
+    } else if (InterlockedCompareExchange(&g_mc_direct_provisional, 0, 0)) {
+        const LONG64 provisionalAt = InterlockedCompareExchange64(
+            &g_mc_provisional_at_ms, 0, 0);
+        if (now - provisionalAt >= (LONG64)MC_PROVISIONAL_RETRY_MS &&
+            now >= InterlockedCompareExchange64(
+                &g_mc_resolve_retry_after_ms, 0, 0)) {
+            /* The cached device was accepted without a readable queue. Try
+               to upgrade to a healthy candidate, but on failure restore the
+               provisional cache untouched so the same device resumes the
+               instant its queue heals. */
+            PDEVICE_OBJECT oldDev = g_mc_direct_dev;
+            PFILE_OBJECT oldFile = g_mc_direct_file;
+            CHAR oldName[32] = {};
+            RtlCopyMemory(oldName, g_mc_direct_name, sizeof(oldName));
+            g_mc_direct_dev = NULL;
+            g_mc_direct_file = NULL;
+            g_mc_direct_name[0] = '\0';
+            g_mc_direct_ok = 0;
+            InterlockedExchange(&g_mc_direct_provisional, 0);
+            InterlockedExchange64(&g_mc_provisional_at_ms, 0);
+            const NTSTATUS upgradeStatus = RtcioResolveDirectLocked();
+            if (!NT_SUCCESS(upgradeStatus)) {
+                g_mc_direct_dev = oldDev;
+                g_mc_direct_file = oldFile;
+                RtlCopyMemory(g_mc_direct_name, oldName, sizeof(g_mc_direct_name));
+                g_mc_direct_ok = 1;
+                InterlockedExchange(&g_mc_direct_provisional, 1);
+                InterlockedExchange64(&g_mc_provisional_at_ms, provisionalAt);
+                InterlockedExchange64(&g_mc_resolve_retry_after_ms,
+                    now + MC_PROVISIONAL_RETRY_MS);
+            } else {
+                if (oldDev) {
+                    if (oldDev->DeviceExtension)
+                        RtcioResetLearningLocked((PUCHAR)oldDev->DeviceExtension);
+                    ObDereferenceObject(oldDev);
+                }
+                if (oldFile) ObDereferenceObject(oldFile);
+                InterlockedExchange64(&g_mc_resolve_retry_after_ms, 0);
+            }
+        }
     }
     ObReferenceObject(g_mc_direct_dev);
     ObReferenceObject(g_mc_direct_file);
@@ -1178,6 +1480,8 @@ static NTSTATUS RtcioInjectDirectBatch(PDEVICE_OBJECT device, const CHAR *device
         NTSTATUS completionStatus = STATUS_SUCCESS;
         BOOLEAN deliveredToIrp = FALSE;
         BOOLEAN wroteRing = FALSE;
+        RTCIO_QUEUE_DIAG readDiag = {};
+        BOOLEAN readFailed = FALSE;
         KIRQL irql;
         PKSPIN_LOCK queueLock = (PKSPIN_LOCK)(ext + MC_OFF_SPINLOCK);
         /* Spin limit (item 1): if the MouClass spinlock is contended, back off
@@ -1197,8 +1501,9 @@ static NTSTATUS RtcioInjectDirectBatch(PDEVICE_OBJECT device, const CHAR *device
         KeAcquireSpinLock(queueLock, &irql);
         __try {
             RTCIO_QUEUE_STATE state = {};
-            if (!RtcioReadQueueStateLocked(ext, &state)) {
+            if (!RtcioReadQueueStateLocked(ext, &state, &readDiag)) {
                 completionStatus = STATUS_DATA_ERROR;
+                readFailed = TRUE;
             } else {
                 LIST_ENTRY *pending = (LIST_ENTRY *)(ext + MC_OFF_PENDING_IRP);
                 if (!pendingChecked && !IsListEmpty(pending)) {
@@ -1258,6 +1563,7 @@ static NTSTATUS RtcioInjectDirectBatch(PDEVICE_OBJECT device, const CHAR *device
             completionStatus = GetExceptionCode();
         }
         KeReleaseSpinLock(queueLock, irql);
+        if (readFailed) RtcioRingLogQueueDiag(&readDiag);
 
         if (completeIrp) {
             completeIrp->IoStatus.Status = completionStatus;
@@ -1666,6 +1972,14 @@ static NTSTATUS RtcioInjectMoves(const RTCIO_MOVE *moves, ULONG requested,
         requested, consumed, freeCapacity);
 
     if (st == STATUS_DATA_ERROR) {
+        if (InterlockedCompareExchange(&g_mc_direct_provisional, 0, 0)) {
+            /* Provisional cache: the class device's extension is valid but
+               its queue is momentarily unreadable. Keep the cache and report
+               DATA_ERROR; the next injection retries the same device, so aim
+               resumes the moment the queue heals. RtcioGetDirectReferences
+               still re-resolves periodically for a healthy replacement. */
+            RtcioRingLog(MC_LOG_REJECT, STATUS_DATA_ERROR, (INT32)*consumed, 1);
+        } else {
         /* The cached class device no longer exposes a readable MouClass
            queue, i.e. the device object was torn down or re-created
            underneath us (HID re-enumeration, wireless dongle power cycle,
@@ -1688,6 +2002,7 @@ static NTSTATUS RtcioInjectMoves(const RTCIO_MOVE *moves, ULONG requested,
                 requested, consumed, freeCapacity);
         } else {
             st = STATUS_NOT_FOUND;
+        }
         }
     }
 
@@ -1737,17 +2052,25 @@ static NTSTATUS RtcioDoProbeWork(RTCIO_PROBE_OUT *out, ULONG_PTR *information)
     PFILE_OBJECT   oldDirectFile = NULL;
     CHAR           oldDirectName[32] = {};
     BOOLEAN        oldDirectUsable = FALSE;
+    LONG           oldDirectProvisional = 0;
+    LONG64         oldDirectProvisionalAt = 0;
     ExAcquireFastMutex(&g_mc_direct_mtx);
     oldDirectDev  = g_mc_direct_dev;
     oldDirectFile = g_mc_direct_file;
     oldDirectUsable = (g_mc_direct_ok != 0 && oldDirectDev != NULL &&
                        oldDirectFile != NULL);
+    oldDirectProvisional = InterlockedCompareExchange(
+        &g_mc_direct_provisional, 0, 0);
+    oldDirectProvisionalAt = InterlockedCompareExchange64(
+        &g_mc_provisional_at_ms, 0, 0);
     if (oldDirectUsable)
         RtlCopyMemory(oldDirectName, g_mc_direct_name, sizeof(oldDirectName));
     g_mc_direct_dev  = NULL;
     g_mc_direct_file = NULL;
     g_mc_direct_name[0] = '\0';
     g_mc_direct_ok = 0;
+    InterlockedExchange(&g_mc_direct_provisional, 0);
+    InterlockedExchange64(&g_mc_provisional_at_ms, 0);
     ExReleaseFastMutex(&g_mc_direct_mtx);
 
     /* Flush callback cache */
@@ -1786,6 +2109,8 @@ static NTSTATUS RtcioDoProbeWork(RTCIO_PROBE_OUT *out, ULONG_PTR *information)
         g_mc_direct_file = oldDirectFile;
         RtlCopyMemory(g_mc_direct_name, oldDirectName, sizeof(g_mc_direct_name));
         g_mc_direct_ok = 1;
+        InterlockedExchange(&g_mc_direct_provisional, oldDirectProvisional);
+        InterlockedExchange64(&g_mc_provisional_at_ms, oldDirectProvisionalAt);
         oldDirectDev = NULL;
         oldDirectFile = NULL;
         directUsable = TRUE;

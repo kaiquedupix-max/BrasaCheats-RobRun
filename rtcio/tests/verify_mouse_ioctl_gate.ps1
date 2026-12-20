@@ -5,8 +5,8 @@ $abiPath = Join-Path $PSScriptRoot '..\rtcio_abi.h'
 $source = [System.IO.File]::ReadAllText((Resolve-Path $sourcePath))
 $abi = [System.IO.File]::ReadAllText((Resolve-Path $abiPath))
 
-if ($abi -notmatch '#define RTCIO_BUILD_ID\s+4101u') {
-    throw 'Driver build ID must be 4101.'
+if ($abi -notmatch '#define RTCIO_BUILD_ID\s+4102u') {
+    throw 'Driver build ID must be 4102.'
 }
 
 $handlerStart = $source.IndexOf('static NTSTATUS HandleIoctl(')
@@ -35,7 +35,7 @@ if ($probeStart -lt 0 -or $probeEnd -lt 0) {
 }
 
 Write-Output 'PASS: mouse-input IOCTL handlers are dispatched.'
-Write-Output 'PASS: driver build ID is 4101.'
+Write-Output 'PASS: driver build ID is 4102.'
 
 $unloadStart = $source.LastIndexOf('VOID DriverUnloadDummy(')
 if ($unloadStart -lt 0) {

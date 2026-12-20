@@ -29,7 +29,7 @@ if not exist "build_logs" mkdir "build_logs"
 set "LOG=%ROOT%\build_logs\build_loader.log"
 set "STAGE21=%ROOT%\recon\stage21\BrasaCheats_RobRun_Stage21_loader.exe"
 echo [BUILD] %DATE% %TIME% > "%LOG%"
-echo [BUILD] RR-Studio overlay + build-4101 ABI-v3 NvvHci loader.>> "%LOG%"
+echo [BUILD] RR-Studio overlay + build-4102 ABI-v3 NvvHci loader.>> "%LOG%"
 echo [VERSION] !NEW_VER!>> "%LOG%"
 
 set "OVERLAY_SOURCE=%RR_OVERLAY_SOURCE%"

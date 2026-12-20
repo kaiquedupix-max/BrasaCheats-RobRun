@@ -73,7 +73,7 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM,
 #define IOCTL_RTCIO_GET_VERSION RTCIO_IOCTL(0x845)
 #define IOCTL_RTCIO_VERSION IOCTL_RTCIO_GET_VERSION
 #define IOCTL_RTCIO_QUEUE_CAP RTCIO_IOCTL(0x84A)
-#define RTCIO_BUILD_ID 4101u
+#define RTCIO_BUILD_ID 4102u
 #define RTCIO_ABI_VERSION 3u
 #pragma pack(push, 1)
 typedef struct _RTCIO_VERSION_INFO {
@@ -648,7 +648,7 @@ static bool query_driver_version(KDRV_VERSION_INFO *version,
     // Probe order matters: the image embedded in resource 110 is the NvvHci
     // build, so try that ABI first. \\.\RtcIo is the same RTCIO ABI under the
     // pre-4101 device name, kept only so a still-running build 4100 can be
-    // identified and migrated to the signed 4101 image. Kdrv4Mc is the last
+    // identified and migrated to the signed 4102 image. Kdrv4Mc is the last
     // legacy fallback. All three answer with the same 73-byte layout.
     struct Probe { const wchar_t *path; DWORD ioctl; bool rtcio; };
     static const Probe probes[] = {
@@ -759,7 +759,7 @@ static bool driver_version_matches(void) {
 
 // ---------------------------------------------------------------------------
 // Driver install + service lifecycle.
-// The current source package targets NvvHci build 4101 / ABI 3.
+// The current source package targets NvvHci build 4102 / ABI 3.
 // The version and direct-queue checks validate the running driver, but cannot
 // make an unsigned image loadable. This handoff never installs or starts it.
 //
@@ -1631,7 +1631,7 @@ static bool start_installed_driver_only(void) {
         g_last_driver_version.build_id != RTCIO_BUILD_ID) {
         if (install_or_update_signed_driver(true)) {
             g_driver_reboot_required = true;
-            post_driver_log("Driver 4101 staged; reboot required before it can load.");
+            post_driver_log("Driver 4102 staged; reboot required before it can load.");
             log_driver_identity(
                 "[DRIVER] start-only: old build %u left running; build %u configured for next boot",
                 (unsigned)g_last_driver_version.build_id,
@@ -1736,7 +1736,7 @@ static bool start_signed_driver(void) {
                 return false;
             }
             g_driver_reboot_required = true;
-            post_driver_log("Driver 4101 staged; reboot required before it can load.");
+            post_driver_log("Driver 4102 staged; reboot required before it can load.");
             log_driver_identity(
                 "[DRIVER] old build %u left running; build %u configured for next boot",
                 (unsigned)activeVersion.build_id, (unsigned)RTCIO_BUILD_ID);
@@ -1889,7 +1889,7 @@ static bool start_signed_driver(void) {
             (unsigned)g_last_driver_version.build_id, (unsigned)RTCIO_BUILD_ID);
         if (install_or_update_signed_driver(true)) {
             g_driver_reboot_required = true;
-            post_driver_log("Driver 4101 staged; reboot required before it can load.");
+            post_driver_log("Driver 4102 staged; reboot required before it can load.");
             SetLastError(ERROR_SUCCESS_REBOOT_REQUIRED);
             return false;
         }

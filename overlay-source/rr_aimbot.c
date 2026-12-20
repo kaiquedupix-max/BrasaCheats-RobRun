@@ -1257,6 +1257,30 @@ void rr_aimbot_tick(unsigned snapshot_seq, DWORD snapshot_at,
         }
     }
 
+    /* Recovery guard: while the aim key is held and the SM is not healthy,
+     * re-arm through the focus toggle every ~400 ms so a transient resolver
+     * outage recovers without releasing the button. VERIFIED is healthy;
+     * BUILD_MISMATCH and NO_DRIVER are terminal. */
+    {
+        static DWORD last_auto_rearm;
+        static DWORD last_auto_rearm_log;
+        const char* st = rr_drv_inject_state_name();
+        const int unhealthy = strcmp(st, "VERIFIED") != 0 &&
+            strcmp(st, "BUILD_MISMATCH") != 0 &&
+            strcmp(st, "NO_DRIVER") != 0;
+        if (held && focused && b && !b->menu_open && unhealthy &&
+            (DWORD)(now - last_auto_rearm) >= 400u) {
+            last_auto_rearm = now;
+            rr_drv_set_inject_focused(0);
+            rr_drv_set_inject_focused(1);
+            if ((DWORD)(now - last_auto_rearm_log) >= 2000u) {
+                last_auto_rearm_log = now;
+                aimlogf("auto-rearm reason=aim-held state-was=%s", st);
+                AIM_HKLOG("aim: auto-rearm reason=aim-held state-was=%s", st);
+            }
+        }
+    }
+
     /* Gate diagnostic: log every 500 ms so the log always shows current state. */
     if (b && b->aa_on && (DWORD)(now - last_diag) > 500) {
         last_diag = now;
