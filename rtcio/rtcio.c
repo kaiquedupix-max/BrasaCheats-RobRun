@@ -323,7 +323,7 @@ static ULONG RtcioQpcElapsedUs(LARGE_INTEGER start, LARGE_INTEGER end)
                               x=unread_ms, y=automatic reselect count            */
 #define MC_LOG_SCAN_REJECT 8 /* aligned candidate slots rejected; six packed offsets */
 #define MC_LOG_SCAN_NAME   9 /* lower-device name chunk; status=depth, x=char offset */
-/* Queue-snapshot diagnostics (build 4102+). Every rejected snapshot records the
+/* Queue-snapshot diagnostics (build 4103+). Every rejected snapshot records the
  * raw extension fields and the exact validation branch that failed, so a live
  * outage can be explained without rebuilding:
  *   MC_LOG_QUEUE     status=reason x=Base.lo y=Base.hi p0=QueueSize p1=InputCount
@@ -890,12 +890,25 @@ static VOID RtcioResetLearningLocked(PUCHAR ext)
     KeReleaseSpinLock((PKSPIN_LOCK)(ext + MC_OFF_SPINLOCK), irql);
 }
 
+/* MouClass can leave the read pointer at Base + QueueSize after consuming the
+ * last ring slot. That position is equivalent to Base for the circular queue,
+ * so normalize it before pointer comparisons. */
+static ULONG_PTR RtcioNormalizeQueueRead(const RTCIO_QUEUE_STATE *state)
+{
+    const ULONG_PTR base = (ULONG_PTR)state->Base;
+    const ULONG_PTR end = base + state->QueueSize;
+    const ULONG_PTR read = (ULONG_PTR)state->Read;
+    return read == end ? base : read;
+}
+
 static VOID RtcioLearnRealExtraLocked(const RTCIO_QUEUE_STATE *state)
 {
     const ULONG entrySize = sizeof(MOUSE_INPUT_DATA);
     const ULONG_PTR base = (ULONG_PTR)state->Base;
     const ULONG_PTR end = base + state->QueueSize;
+    const ULONG_PTR readPtr = RtcioNormalizeQueueRead(state);
     ULONG_PTR cursor = (ULONG_PTR)g_mc_sample_read;
+    if (cursor == end) cursor = base;
 
     if (!cursor && state->MaxEntries <= MC_MAX_TRACKED_SLOTS) {
         /* First snapshot of this device: the ring still holds the last real
@@ -922,12 +935,12 @@ static VOID RtcioLearnRealExtraLocked(const RTCIO_QUEUE_STATE *state)
     /* Slots between the previous and the current read pointer were consumed
        since the last snapshot. The write pointer can never pass the read
        pointer, so they still hold what was written for them. */
-    if (cursor && cursor != (ULONG_PTR)state->Read &&
+    if (cursor && cursor != readPtr &&
         cursor >= base && cursor < end && (cursor - base) % entrySize == 0 &&
         state->MaxEntries <= MC_MAX_TRACKED_SLOTS) {
-        const ULONG count = (ULONG_PTR)state->Read >= cursor
-            ? (ULONG)(((ULONG_PTR)state->Read - cursor) / entrySize)
-            : (ULONG)((end - cursor + (ULONG_PTR)state->Read - base) / entrySize);
+        const ULONG count = readPtr >= cursor
+            ? (ULONG)((readPtr - cursor) / entrySize)
+            : (ULONG)((end - cursor + readPtr - base) / entrySize);
         if (count < state->MaxEntries - 1) {
             __try {
                 for (ULONG i = 0; i < count; i++) {
@@ -948,7 +961,7 @@ static VOID RtcioLearnRealExtraLocked(const RTCIO_QUEUE_STATE *state)
             } __except (EXCEPTION_EXECUTE_HANDLER) {}
         }
     }
-    g_mc_sample_read = state->Read;
+    g_mc_sample_read = (PMOUSE_INPUT_DATA)readPtr;
 }
 
 /* Caller holds the MouClass queue spinlock. Pointer distance is authoritative.
@@ -1023,7 +1036,7 @@ static BOOLEAN RtcioReadQueueStateLocked(PUCHAR ext, RTCIO_QUEUE_STATE *state,
         if (diag) diag->Reason = MC_QF_WRITE_RANGE;
         return FALSE;
     }
-    if (read < base || read >= end) {
+    if (read < base || read > end) {
         if (diag) diag->Reason = MC_QF_READ_RANGE;
         return FALSE;
     }
@@ -1415,7 +1428,7 @@ static VOID RtcioCheckRingConsumption(PDEVICE_OBJECT device, const CHAR *deviceN
 
     RTCIO_QUEUE_STATE state = {};
     if (!RtcioSnapshotQueue(device, &state)) return;
-    if (state.Read != g_mc_ring_read_at_write) {
+    if (RtcioNormalizeQueueRead(&state) != (ULONG_PTR)g_mc_ring_read_at_write) {
         InterlockedExchange64(&g_mc_ring_pending_since_ms, 0);
         InterlockedExchange(&g_mc_stall_strikes, 0);
         InterlockedIncrement(&g_mc_consumed_entries);
@@ -1544,7 +1557,7 @@ static NTSTATUS RtcioInjectDirectBatch(PDEVICE_OBJECT device, const CHAR *device
                     const ULONG_PTR end = base + state.QueueSize;
                     ULONG_PTR next = write + sizeof(MOUSE_INPUT_DATA);
                     if (next >= end) next = base;
-                    if (next != (ULONG_PTR)state.Read) {
+                    if (next != RtcioNormalizeQueueRead(&state)) {
                         RtlCopyMemory((PVOID)write, &entries[index],
                             sizeof(MOUSE_INPUT_DATA));
                         *(PMOUSE_INPUT_DATA *)(ext + MC_OFF_WRITE_PTR) =
@@ -1552,7 +1565,8 @@ static NTSTATUS RtcioInjectDirectBatch(PDEVICE_OBJECT device, const CHAR *device
                         *(ULONG *)(ext + MC_OFF_INPUT_COUNT) = state.Used + 1;
                         if (state.MaxEntries <= MC_MAX_TRACKED_SLOTS)
                             g_mc_injected_slot[(write - base) / sizeof(MOUSE_INPUT_DATA)] = 1;
-                        if (!ringWritten) g_mc_ring_read_at_write = state.Read;
+                        if (!ringWritten) g_mc_ring_read_at_write =
+                            (PMOUSE_INPUT_DATA)RtcioNormalizeQueueRead(&state);
                         ringWritten++;
                         wroteRing = TRUE;
                     }

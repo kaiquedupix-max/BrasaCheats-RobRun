@@ -1,4 +1,4 @@
-/* rr_mem.c - NvvHci (RTCIO build 4102) IOCTL transport and target-module lookup.
+/* rr_mem.c - NvvHci (RTCIO build 4103) IOCTL transport and target-module lookup.
  *
  * The NvvHci (nvvhci.sys) image exposes \Device\NvvHci and the RTCIO_IOCTL set.
  * Every request is a packed 4096-byte RTCIO_CMD exchanged through
@@ -26,7 +26,7 @@
 
 /* ---- RtcIo ABI (mirror of rtcio/rtcio_abi.h, user mode) ------------------ */
 
-#define RTCIO_BUILD_ID      4102u
+#define RTCIO_BUILD_ID      4103u
 #define RTCIO_ABI_VERSION   3u
 #define RTCIO_CMD_MAX       4096u
 #define RTCIO_RESERVED_MAX  (RTCIO_CMD_MAX - 56u)   /* 4040 bytes            */

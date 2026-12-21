@@ -17,7 +17,7 @@
 #define IOCTL_RTCIO_STATS            RTCIO_IOCTL(0x851)
 
 #define RTCIO_ABI_VERSION   3u
-#define RTCIO_BUILD_ID      4102u
+#define RTCIO_BUILD_ID      4103u
 #define RTCIO_MOVE_MAGIC    0x4D565752u
 #define RTCIO_MAX_MOVES     64u
 #define RTCIO_RING_SIZE     65536u

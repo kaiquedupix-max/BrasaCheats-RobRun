@@ -5,8 +5,8 @@ $abiPath = Join-Path $PSScriptRoot '..\rtcio_abi.h'
 $source = [System.IO.File]::ReadAllText((Resolve-Path $sourcePath))
 $abi = [System.IO.File]::ReadAllText((Resolve-Path $abiPath))
 
-if ($abi -notmatch '#define RTCIO_BUILD_ID\s+4102u') {
-    throw 'Driver build ID must be 4102.'
+if ($abi -notmatch '#define RTCIO_BUILD_ID\s+4103u') {
+    throw 'Driver build ID must be 4103.'
 }
 if ($source -notmatch '#define MC_MAX_POINTER_CLASS_INDEX\s+256u') {
     throw 'Resolver must scan a bounded range of 256 PointerClass indices.'
@@ -47,7 +47,7 @@ if (-not $probe.Contains('return STATUS_INSUFFICIENT_RESOURCES;')) {
     throw 'PROBE must preserve queue-full deferral handling.'
 }
 
-Write-Output 'PASS: driver build ID is 4102.'
+Write-Output 'PASS: driver build ID is 4103.'
 Write-Output 'PASS: resolver scans PointerClass00 through PointerClass255.'
 Write-Output 'PASS: exhausted scans emit a diagnostic.'
 Write-Output 'PASS: PROBE preserves its detached cache or a concurrently resolved direct cache.'

@@ -118,3 +118,37 @@ without steering.
 The source and loader target build 4100. Do not replace the currently signed
 4099 payload with this unsigned candidate. Rebuild and embed only after an
 authorized, currently valid signing certificate is available.
+
+## Build 4103 - signed, deployed with loader 1.0.198
+
+Build 4103 fixes the aimbot outage where every direct injection returned
+`STATUS_DATA_ERROR (0xC000003E)` after several minutes of healthy input.
+
+Live ring evidence from build 4102 showed the cached `PointerClass` device
+still validating, but the queue snapshot rejecting with reason 9
+(`MC_QF_READ_RANGE`): `Write == Base`, `Read == Base + QueueSize` and
+`InputCount == 0`. MouClass leaves the read pointer at the end of the buffer
+after consuming the final slot; that is the wrapped equivalent of `Base` for
+the circular queue, not an invalid pointer. The old check `read >= end`
+rejected it, so the driver never wrote another entry and the queue could not
+recover until a physical mouse packet moved the read pointer.
+
+Build 4103 accepts `read == end`, normalizes it to `Base` for learning,
+stall-detection and write-guard comparisons, and keeps `usedBytes`/`Free`
+based on the circular distance. A previously failing session recovered after
+a real packet for exactly this reason; the fix lets the aimbot resume without
+requiring physical mouse movement.
+
+- Signed candidate: `build\driver-4103-signed\rtcio.sys`
+- Matching PDB: `build\driver-4103-unsigned\rtcio.pdb`
+- Bytes: 56,776
+- SHA-256: `6CE0346DB6C9CD08324C824AFD414B704F8958557157E19AACA3FC0C4D721FDB`
+- Signature state: **Valid**, Kingteller, timestamped by BrasaCheats TSA Fixed
+- Loader: `1.0.198` (SHA-256
+  `519105534326C442B45D3F3281881C7F6A33E4D1712CEC574C0C8A1D27110036`)
+- Overlay embedded resource 104 SHA-256:
+  `0A2692EADC04E1423A772E8E3D3B61D01FF0EE3EF8A2FA79A3598D2FCFE13AD2`
+- Deployment: `/api/version` reports `1.0.198`, version row `id=182`,
+  `is_current=1`, published as
+  `BrasaCheats_Loader_v1.0.198-1797863330377.exe`.
+

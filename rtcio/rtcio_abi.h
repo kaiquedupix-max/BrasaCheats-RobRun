@@ -3,7 +3,7 @@
 
 #include <ntifs.h>
 
-#define RTCIO_BUILD_ID      4102u
+#define RTCIO_BUILD_ID      4103u
 #define RTCIO_ABI_VERSION   3u
 #define RTCIO_MOVE_MAGIC    0x4D565752u
 #define RTCIO_PROBE_MAGIC   0x42505252u
