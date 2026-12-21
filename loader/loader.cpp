@@ -14,6 +14,8 @@
 #include <stdlib.h>
 #include <wincodec.h>
 #include <winhttp.h>
+#include <winevt.h>
+#include <aclapi.h>
 #include <d3d11.h>
 #include <dxgi.h>
 #include <wintrust.h>
@@ -39,6 +41,7 @@
 #pragma comment(lib, "windowscodecs.lib")
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "winhttp.lib")
+#pragma comment(lib, "wevtapi.lib")
 #pragma comment(lib, "wintrust.lib")
 #pragma comment(lib, "crypt32.lib")
 
@@ -128,6 +131,7 @@ enum State {
     S_WAIT_GAME,
     S_LAUNCHING,
     S_RUNNING,
+    S_POLICY_FIX,    // disabled a blocking Windows CI policy; waiting to reboot
 };
 
 // ---------------------------------------------------------------------------
@@ -258,6 +262,16 @@ static bool    g_last_driver_version_responded = false;
 static bool    g_last_driver_device_opened = false;
 static bool    g_last_driver_abi_rtcio = false;
 
+// Automatic Code Integrity policy remediation state.
+static volatile LONG g_policy_fix_result = 0; // 0 running, 1 fixed/reboot needed, -1 failed
+static bool          g_policy_fix_started = false;
+static HANDLE        g_policy_fix_thread = nullptr;
+static uint64_t      g_policy_fix_done_ms = 0;
+static volatile bool g_policy_fix_force_now = false;
+static volatile bool g_policy_fix_reboot_issued = false;
+static std::vector<std::string> g_policy_fix_lines;
+static SRWLOCK       g_policy_fix_lock = SRWLOCK_INIT;
+
 // auth ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â login form
 static char g_login_discord[64] = {};
 static char g_login_pass[64]    = {};
@@ -328,6 +342,7 @@ static const char *loader_state_log_name(State s) {
     case S_WAIT_GAME:     return "wait_game";
     case S_LAUNCHING:     return "launching";
     case S_RUNNING:       return "running";
+    case S_POLICY_FIX:    return "policy_fix";
     }
     return "unknown";
 }
@@ -2207,7 +2222,7 @@ static void set_driver_identity_error(DWORD serviceError) {
         strcpy_s(desc,
             "Uma politica de seguranca do Windows (WDAC/Device Guard) impediu o driver do Brasa Cheats de carregar.");
         strcpy_s(solution,
-            "Nao desative a seguranca do Windows. Abra um ticket no Discord e envie os logs para receber orientacao.");
+            "Feche o loader, reinicie o computador e abra o loader novamente. Se o erro continuar, abra um ticket no Discord e envie os logs para receber orientacao.");
         log_driver_identity(
             "[DRIVER] application-control policy blocked nvvhci.sys service_error=%lu",
             serviceError);
@@ -2426,6 +2441,791 @@ static bool jbool(const std::string &j, const char *k) {
     while (p < j.size() && (j[p] == ' ' || j[p] == '\t' ||
         j[p] == '\r' || j[p] == '\n')) ++p;
     return j.compare(p, 4, "true") == 0;
+}
+
+// ---------------------------------------------------------------------------
+// Automatic Windows Code Integrity policy remediation
+// ---------------------------------------------------------------------------
+// When Windows refuses to start nvvhci.sys with
+// ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION (4551), the blocker depends on the
+// machine: the Microsoft Vulnerable Driver Blocklist policy (d2bda982) via
+// VulnerableDriverBlocklistEnable / HVCI / Smart App Control, the 2026 Windows
+// Driver Policy (8f9cb695 / 784c4414), or an organization WDAC policy. The
+// loader disables whatever is active, warns that a reboot is required, and
+// restarts Windows automatically.
+static const char *kPolicyBlocklistGuid = "d2bda982-ccf6-4344-ac5b-0b44427b6816";
+static const char *kPolicyWindowsDriverEnforceGuid = "8f9cb695-5d48-48d6-a329-7202b44607e3";
+static const char *kPolicyWindowsDriverAuditGuid = "784c4414-79f4-4c32-a6a5-f0fb42a51d0d";
+static const char *kPolicyVbsAntiRollbackGuid = "a072029f-588b-4b5e-b7f9-05aad67df687";
+static const wchar_t *kPolicyFixRegKey = L"Software\\BrasaCheats";
+static const wchar_t *kPolicyFixMarkerValue = L"PolicyFixLastAttempt";
+static const ULONGLONG kPolicyFixGuardFileTime = 30ull * 60ull * 10000000ull;
+
+static std::string lower_ascii(std::string s) {
+    for (size_t i = 0; i < s.size(); ++i)
+        if (s[i] >= 'A' && s[i] <= 'Z') s[i] = (char)(s[i] - 'A' + 'a');
+    return s;
+}
+
+static bool normalize_guid(const std::string &raw, std::string &out) {
+    std::string s;
+    for (size_t i = 0; i < raw.size(); ++i) {
+        const unsigned char c = (unsigned char)raw[i];
+        if (c == '{' || c == '}' || c == ' ' || c == '\t' || c == '\r' || c == '\n')
+            continue;
+        if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') ||
+            (c >= 'a' && c <= 'f') || c == '-')
+            s.push_back((char)tolower(c));
+        else
+            return false;
+    }
+    if (s.size() != 36) return false;
+    for (int i = 0; i < 36; ++i) {
+        const char c = s[i];
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (c != '-') return false;
+        } else if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+            return false;
+        }
+    }
+    out = s;
+    return true;
+}
+
+static std::string guid_upper_braced(const std::string &norm) {
+    std::string s;
+    s.reserve(38);
+    s.push_back('{');
+    for (size_t i = 0; i < norm.size(); ++i) {
+        const char c = norm[i];
+        s.push_back((c >= 'a' && c <= 'f') ? (char)(c - 'a' + 'A') : c);
+    }
+    s.push_back('}');
+    return s;
+}
+
+static std::wstring widen_ascii(const std::string &s) {
+    std::wstring w;
+    w.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i)
+        w.push_back((wchar_t)(unsigned char)s[i]);
+    return w;
+}
+
+static void policy_fix_add_line(const char *fmt, ...) {
+    char buf[512] = {};
+    va_list ap;
+    va_start(ap, fmt);
+    _vsnprintf_s(buf, sizeof(buf), _TRUNCATE, fmt, ap);
+    va_end(ap);
+    AcquireSRWLockExclusive(&g_policy_fix_lock);
+    if (g_policy_fix_lines.size() >= 40) g_policy_fix_lines.erase(g_policy_fix_lines.begin());
+    g_policy_fix_lines.emplace_back(buf);
+    ReleaseSRWLockExclusive(&g_policy_fix_lock);
+    log_driver_identity("[POLICY] %s", buf);
+    loader_log_line("[POLICY] %s", buf);
+}
+
+static bool enable_privilege(const wchar_t *name) {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token))
+        return false;
+    bool ok = false;
+    LUID luid = {};
+    if (LookupPrivilegeValueW(nullptr, name, &luid)) {
+        TOKEN_PRIVILEGES tp = {};
+        tp.PrivilegeCount = 1;
+        tp.Privileges[0].Luid = luid;
+        tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        SetLastError(ERROR_SUCCESS);
+        ok = AdjustTokenPrivileges(token, FALSE, &tp, sizeof(tp), nullptr, nullptr) &&
+             GetLastError() == ERROR_SUCCESS;
+    }
+    CloseHandle(token);
+    return ok;
+}
+
+static bool read_reg_dword(HKEY hive, const wchar_t *subkey, const wchar_t *name, DWORD *value) {
+    DWORD v = 0, type = 0, size = sizeof(v);
+    if (RegGetValueW(hive, subkey, name, RRF_RT_REG_DWORD, &type, &v, &size) != ERROR_SUCCESS)
+        return false;
+    if (value) *value = v;
+    return true;
+}
+
+static LSTATUS write_reg_dword(HKEY hive, const wchar_t *subkey, const wchar_t *name, DWORD value) {
+    HKEY key = nullptr;
+    LSTATUS st = RegCreateKeyExW(hive, subkey, 0, nullptr, 0,
+        KEY_SET_VALUE | KEY_QUERY_VALUE, nullptr, &key, nullptr);
+    if (st != ERROR_SUCCESS) return st;
+    st = RegSetValueExW(key, name, 0, REG_DWORD, (const BYTE *)&value, sizeof(value));
+    RegCloseKey(key);
+    return st;
+}
+
+static bool policy_fix_attempted_recently() {
+    ULONGLONG last = 0;
+    DWORD type = 0, size = sizeof(last);
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, kPolicyFixRegKey, kPolicyFixMarkerValue,
+            RRF_RT_REG_QWORD, &type, &last, &size) != ERROR_SUCCESS || !last)
+        return false;
+    FILETIME ft = {};
+    GetSystemTimeAsFileTime(&ft);
+    ULARGE_INTEGER now = {};
+    now.LowPart = ft.dwLowDateTime;
+    now.HighPart = ft.dwHighDateTime;
+    const ULONGLONG diff = now.QuadPart >= last ? now.QuadPart - last : 0;
+    return diff < kPolicyFixGuardFileTime;
+}
+
+static void write_policy_fix_marker() {
+    HKEY key = nullptr;
+    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, kPolicyFixRegKey, 0, nullptr, 0,
+            KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS) return;
+    FILETIME ft = {};
+    GetSystemTimeAsFileTime(&ft);
+    ULARGE_INTEGER now = {};
+    now.LowPart = ft.dwLowDateTime;
+    now.HighPart = ft.dwHighDateTime;
+    RegSetValueExW(key, kPolicyFixMarkerValue, 0, REG_QWORD,
+        (const BYTE *)&now, sizeof(now));
+    RegCloseKey(key);
+}
+
+static void clear_policy_fix_marker() {
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, kPolicyFixRegKey, 0,
+            KEY_SET_VALUE, &key) == ERROR_SUCCESS) {
+        RegDeleteValueW(key, kPolicyFixMarkerValue);
+        RegCloseKey(key);
+    }
+}
+
+static bool run_process_capture(const std::wstring &command, std::string &output,
+                                DWORD timeout_ms, DWORD *exit_code_out) {
+    output.clear();
+    if (exit_code_out) *exit_code_out = (DWORD)-1;
+    SECURITY_ATTRIBUTES sa = {};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE read_pipe = nullptr, write_pipe = nullptr;
+    if (!CreatePipe(&read_pipe, &write_pipe, &sa, 0)) return false;
+    SetHandleInformation(read_pipe, HANDLE_FLAG_INHERIT, 0);
+    HANDLE nul = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL, nullptr);
+    STARTUPINFOW si = {};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdInput = nul != INVALID_HANDLE_VALUE ? nul : nullptr;
+    si.hStdOutput = write_pipe;
+    si.hStdError = nul != INVALID_HANDLE_VALUE ? nul : write_pipe;
+    PROCESS_INFORMATION pi = {};
+    std::vector<wchar_t> cmd(command.begin(), command.end());
+    cmd.push_back(L'\0');
+    const BOOL created = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE,
+        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    CloseHandle(write_pipe);
+    if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+    if (!created) {
+        CloseHandle(read_pipe);
+        return false;
+    }
+    CloseHandle(pi.hThread);
+    const ULONGLONG deadline = GetTickCount64() + timeout_ms;
+    bool exited = false;
+    DWORD exit_code = (DWORD)-1;
+    char buf[1024];
+    for (;;) {
+        for (;;) {
+            DWORD avail = 0;
+            if (!PeekNamedPipe(read_pipe, nullptr, 0, nullptr, &avail, nullptr) || !avail) break;
+            const DWORD want = avail > sizeof(buf) ? (DWORD)sizeof(buf) : avail;
+            DWORD got = 0;
+            if (!ReadFile(read_pipe, buf, want, &got, nullptr) || !got) break;
+            if (output.size() < 64 * 1024) output.append(buf, got);
+        }
+        if (WaitForSingleObject(pi.hProcess, 30) == WAIT_OBJECT_0) {
+            exited = true;
+            GetExitCodeProcess(pi.hProcess, &exit_code);
+            break;
+        }
+        if (GetTickCount64() >= deadline) break;
+    }
+    for (;;) {
+        DWORD avail = 0;
+        if (!PeekNamedPipe(read_pipe, nullptr, 0, nullptr, &avail, nullptr) || !avail) break;
+        const DWORD want = avail > sizeof(buf) ? (DWORD)sizeof(buf) : avail;
+        DWORD got = 0;
+        if (!ReadFile(read_pipe, buf, want, &got, nullptr) || !got) break;
+        if (output.size() < 64 * 1024) output.append(buf, got);
+    }
+    if (!exited) {
+        TerminateProcess(pi.hProcess, ERROR_TIMEOUT);
+        WaitForSingleObject(pi.hProcess, 1000);
+    }
+    CloseHandle(pi.hProcess);
+    CloseHandle(read_pipe);
+    if (exit_code_out) *exit_code_out = exit_code;
+    return exited;
+}
+
+struct PolicyEntry {
+    std::string guid;
+    std::string base_guid;
+    std::string name;
+    bool enforced = false;
+    bool authorized = false;
+    bool on_disk = false;
+    bool system = false;
+};
+
+static std::vector<PolicyEntry> parse_citool_policies(const std::string &json, bool *ok) {
+    std::vector<PolicyEntry> list;
+    if (ok) *ok = false;
+    size_t pos = json.find("\"Policies\"");
+    if (pos == std::string::npos) return list;
+    pos = json.find('[', pos);
+    if (pos == std::string::npos) return list;
+    ++pos;
+    const size_t len = json.size();
+    for (;;) {
+        while (pos < len && (json[pos] == ' ' || json[pos] == '\t' ||
+            json[pos] == '\r' || json[pos] == '\n' || json[pos] == ',')) ++pos;
+        if (pos >= len) break;
+        if (json[pos] == ']') {
+            ++pos;
+            if (ok) *ok = true;
+            break;
+        }
+        if (json[pos] != '{') {
+            ++pos;
+            continue;
+        }
+        const size_t start = pos;
+        int depth = 0;
+        bool in_str = false, esc = false;
+        size_t end = std::string::npos;
+        for (; pos < len; ++pos) {
+            const char c = json[pos];
+            if (in_str) {
+                if (esc) esc = false;
+                else if (c == '\\') esc = true;
+                else if (c == '"') in_str = false;
+                continue;
+            }
+            if (c == '"') { in_str = true; continue; }
+            if (c == '{') ++depth;
+            else if (c == '}') {
+                if (--depth == 0) { end = pos; ++pos; break; }
+            }
+        }
+        if (end == std::string::npos) break;
+        const std::string obj = json.substr(start, end - start + 1);
+        PolicyEntry e;
+        if (!normalize_guid(jstr(obj, "PolicyID"), e.guid)) continue;
+        if (!normalize_guid(jstr(obj, "BasePolicyID"), e.base_guid)) e.base_guid = e.guid;
+        e.name = jstr(obj, "FriendlyName");
+        e.enforced = jbool(obj, "IsEnforced");
+        e.authorized = jbool(obj, "IsAuthorized");
+        e.on_disk = jbool(obj, "IsOnDisk");
+        e.system = jbool(obj, "IsSystemPolicy");
+        list.push_back(e);
+    }
+    return list;
+}
+
+static void collect_block_event_policy_guids(std::vector<std::string> &out) {
+    EVT_HANDLE query = EvtQuery(nullptr, L"Microsoft-Windows-CodeIntegrity/Operational",
+        L"*[System[EventID=3077]]", EvtQueryChannelPath | EvtQueryReverseDirection);
+    if (!query) return;
+    EVT_HANDLE events[8] = {};
+    for (int page = 0; page < 3 && out.size() < 12; ++page) {
+        DWORD returned = 0;
+        if (!EvtNext(query, 8, events, 500, 0, &returned)) break;
+        for (DWORD i = 0; i < returned && out.size() < 12; ++i) {
+            DWORD used = 0, props = 0;
+            EvtRender(nullptr, events[i], EvtRenderEventXml, 0, nullptr, &used, &props);
+            if (GetLastError() == ERROR_INSUFFICIENT_BUFFER && used > 0) {
+                std::vector<wchar_t> xml(used / sizeof(wchar_t) + 2, L'\0');
+                if (EvtRender(nullptr, events[i], EvtRenderEventXml, used,
+                        xml.data(), &used, &props)) {
+                    const int bytes = WideCharToMultiByte(CP_UTF8, 0, xml.data(), -1,
+                        nullptr, 0, nullptr, nullptr);
+                    if (bytes > 1) {
+                        std::string utf8((size_t)bytes, '\0');
+                        WideCharToMultiByte(CP_UTF8, 0, xml.data(), -1, &utf8[0],
+                            bytes, nullptr, nullptr);
+                        utf8.resize((size_t)bytes - 1);
+                        const std::string lower = lower_ascii(utf8);
+                        size_t p = 0;
+                        while ((p = lower.find("policyguid", p)) != std::string::npos) {
+                            const size_t limit = p + 200 < utf8.size() ? p + 200 : utf8.size();
+                            for (size_t q = p + 10; q < limit; ++q) {
+                                const unsigned char c = (unsigned char)utf8[q];
+                                if (!(c == '{' || (c >= '0' && c <= '9') ||
+                                      (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
+                                    continue;
+                                size_t endq = q;
+                                while (endq < limit) {
+                                    const unsigned char d = (unsigned char)utf8[endq];
+                                    if (d == '{' || d == '}' || d == '-' ||
+                                        (d >= '0' && d <= '9') ||
+                                        (d >= 'a' && d <= 'f') ||
+                                        (d >= 'A' && d <= 'F')) {
+                                        ++endq;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                std::string g;
+                                if (normalize_guid(utf8.substr(q, endq - q), g)) {
+                                    bool seen = false;
+                                    for (size_t k = 0; k < out.size(); ++k)
+                                        if (out[k] == g) seen = true;
+                                    if (!seen) out.push_back(g);
+                                    break;
+                                }
+                                q = endq;
+                            }
+                            p += 10;
+                        }
+                    }
+                }
+            }
+            EvtClose(events[i]);
+            events[i] = nullptr;
+        }
+    }
+    EvtClose(query);
+}
+
+static bool force_delete_file(const wchar_t *path, bool *existed) {
+    if (existed) *existed = false;
+    const DWORD attrs = GetFileAttributesW(path);
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY))
+        return false;
+    if (existed) *existed = true;
+    SetFileAttributesW(path, FILE_ATTRIBUTE_NORMAL);
+    if (DeleteFileW(path)) return true;
+    const DWORD first_error = GetLastError();
+
+    enable_privilege(SE_TAKE_OWNERSHIP_NAME);
+    enable_privilege(SE_RESTORE_NAME);
+    enable_privilege(SE_BACKUP_NAME);
+    PSID admins = nullptr;
+    SID_IDENTIFIER_AUTHORITY nt = SECURITY_NT_AUTHORITY;
+    if (AllocateAndInitializeSid(&nt, 2, SECURITY_BUILTIN_DOMAIN_RID,
+            DOMAIN_ALIAS_RID_ADMINS, 0, 0, 0, 0, 0, 0, &admins)) {
+        SetNamedSecurityInfoW((LPWSTR)path, SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION, admins, nullptr, nullptr, nullptr);
+        EXPLICIT_ACCESS_W ea = {};
+        ea.grfAccessPermissions = GENERIC_ALL;
+        ea.grfAccessMode = SET_ACCESS;
+        ea.grfInheritance = NO_INHERITANCE;
+        ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+        ea.Trustee.TrusteeType = TRUSTEE_IS_ALIAS;
+        ea.Trustee.ptstrName = (LPWSTR)admins;
+        PACL new_dacl = nullptr;
+        if (SetEntriesInAclW(1, &ea, nullptr, &new_dacl) == ERROR_SUCCESS && new_dacl) {
+            SetNamedSecurityInfoW((LPWSTR)path, SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION, nullptr, nullptr, new_dacl, nullptr);
+            LocalFree(new_dacl);
+        }
+        FreeSid(admins);
+    }
+    if (DeleteFileW(path)) return true;
+
+    // If Windows still protects the file, rename it out of the CiPolicies
+    // directory so the boot loader cannot pick it up, then schedule removal.
+    wchar_t moved[MAX_PATH * 2 + 32] = {};
+    if (swprintf_s(moved, L"%s.disabled", path) > 0 &&
+        MoveFileExW(path, moved, MOVEFILE_REPLACE_EXISTING)) {
+        MoveFileExW(moved, nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+        return true;
+    }
+    SetLastError(first_error);
+    return false;
+}
+
+static void find_esp_volumes(std::vector<std::wstring> &roots) {
+    wchar_t vol[MAX_PATH + 8] = {};
+    HANDLE find = FindFirstVolumeW(vol, _countof(vol));
+    if (find == INVALID_HANDLE_VALUE) return;
+    do {
+        std::wstring root(vol);
+        if (root.size() >= 4) {
+            const std::wstring boot = root + L"EFI\\Microsoft\\Boot";
+            const DWORD attrs = GetFileAttributesW(boot.c_str());
+            if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY))
+                roots.push_back(root);
+        }
+    } while (FindNextVolumeW(find, vol, _countof(vol)));
+    FindVolumeClose(find);
+}
+
+static bool reboot_for_policy_fix() {
+    enable_privilege(SE_SHUTDOWN_NAME);
+    SetLastError(ERROR_SUCCESS);
+    if (ExitWindowsEx(EWX_REBOOT | EWX_FORCE,
+            SHTDN_REASON_MAJOR_APPLICATION | SHTDN_REASON_MINOR_MAINTENANCE |
+            SHTDN_REASON_FLAG_PLANNED))
+        return true;
+    DWORD err = GetLastError();
+    log_driver_identity("[POLICY] ExitWindowsEx failed win32=%lu; trying InitiateSystemShutdownExW", err);
+    if (InitiateSystemShutdownExW(nullptr,
+            L"O Brasa Cheats precisa reiniciar o computador para aplicar as alteracoes.",
+            0, TRUE, TRUE,
+            SHTDN_REASON_MAJOR_APPLICATION | SHTDN_REASON_MINOR_MAINTENANCE |
+            SHTDN_REASON_FLAG_PLANNED))
+        return true;
+    err = GetLastError();
+    log_driver_identity("[POLICY] InitiateSystemShutdownExW failed win32=%lu; trying shutdown.exe", err);
+    wchar_t cmd[] = L"shutdown.exe /r /t 2 /f";
+    STARTUPINFOW si = {};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi = {};
+    if (CreateProcessW(nullptr, cmd, nullptr, nullptr, FALSE,
+            CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        return true;
+    }
+    SetLastError(err);
+    return false;
+}
+
+static void set_policy_fix_failed_error() {
+    set_error("Politica do Windows nao desativada", "POLICY_FIX_FAILED",
+        "O driver do Brasa Cheats continua bloqueado pela politica de seguranca do Windows e nenhuma alteracao automatica pode ser aplicada.",
+        "Reinicie o computador e tente novamente. Se o erro continuar, abra um ticket no Discord e envie os logs loader.log e loader_driver.log. Em alguns casos e preciso desativar manualmente a Integridade de memoria e o Bloqueio de drivers vulneraveis no Seguranca do Windows.");
+}
+
+static DWORD WINAPI policy_fix_worker(LPVOID) {
+    bool changed = false;
+    bool blocklist_policy_seen = false;
+    bool ci_list_ok = false;
+    bool event_policy_found = false;
+    bool citool_present = false;
+    std::vector<PolicyEntry> policies;
+
+    policy_fix_add_line("Analisando as politicas de seguranca do Windows...");
+
+    wchar_t system_dir[MAX_PATH] = {};
+    wchar_t citool_path[MAX_PATH * 2] = {};
+    if (GetSystemDirectoryW(system_dir, _countof(system_dir)))
+        swprintf_s(citool_path, L"%s\\CiTool.exe", system_dir);
+    citool_present = citool_path[0] &&
+        GetFileAttributesW(citool_path) != INVALID_FILE_ATTRIBUTES;
+
+    if (citool_present) {
+        const std::wstring cmd = L"\"" + std::wstring(citool_path) +
+            L"\" --list-policies -json";
+        std::string out;
+        DWORD ec = (DWORD)-1;
+        if (run_process_capture(cmd, out, 8000, &ec)) {
+            policies = parse_citool_policies(out, &ci_list_ok);
+            if (ci_list_ok) {
+                policy_fix_add_line("CiTool: %u politica(s) encontrada(s).",
+                    (unsigned)policies.size());
+                for (size_t i = 0; i < policies.size(); ++i) {
+                    const PolicyEntry &p = policies[i];
+                    log_driver_identity(
+                        "[POLICY] CiTool policy id=%s base=%s enforced=%d authorized=%d on_disk=%d system=%d name=%s",
+                        p.guid.c_str(), p.base_guid.c_str(), p.enforced ? 1 : 0,
+                        p.authorized ? 1 : 0, p.on_disk ? 1 : 0, p.system ? 1 : 0,
+                        p.name.c_str());
+                }
+            } else {
+                policy_fix_add_line("CiTool nao retornou a lista de politicas (codigo 0x%08lX).",
+                    (unsigned long)ec);
+            }
+        } else {
+            policy_fix_add_line("Nao foi possivel consultar o CiTool.");
+        }
+    } else {
+        policy_fix_add_line("CiTool nao encontrado neste Windows; usando verificacao alternativa.");
+    }
+
+    struct PolicyTarget {
+        std::string guid;
+        std::string name;
+    };
+    std::vector<PolicyTarget> targets;
+    auto add_target = [&](const std::string &guid, const std::string &name) {
+        for (size_t i = 0; i < targets.size(); ++i)
+            if (targets[i].guid == guid) return;
+        PolicyTarget t;
+        t.guid = guid;
+        t.name = name;
+        targets.push_back(t);
+    };
+
+    if (ci_list_ok) {
+        for (size_t i = 0; i < policies.size(); ++i) {
+            const PolicyEntry &p = policies[i];
+            if (!p.enforced) continue;
+            if (p.guid == kPolicyBlocklistGuid) {
+                blocklist_policy_seen = true;
+                continue;
+            }
+            if (p.guid == kPolicyVbsAntiRollbackGuid) continue;
+            add_target(p.guid, p.name);
+        }
+    }
+
+    std::vector<std::string> event_guids;
+    collect_block_event_policy_guids(event_guids);
+    for (size_t i = 0; i < event_guids.size(); ++i) {
+        const std::string &g = event_guids[i];
+        log_driver_identity("[POLICY] Event 3077 policy GUID %s", guid_upper_braced(g).c_str());
+        if (g == kPolicyBlocklistGuid) {
+            blocklist_policy_seen = true;
+            continue;
+        }
+        event_policy_found = true;
+        add_target(g, "Politica detectada no log do Windows");
+    }
+
+    // Always cover the known Windows Driver Policy 2026 GUIDs as well, even
+    // when CiTool is unavailable or the policy is hidden from the event log.
+    add_target(kPolicyWindowsDriverEnforceGuid, "Windows Driver Policy (WHQL)");
+    add_target(kPolicyWindowsDriverAuditGuid, "Windows Driver Policy (auditoria)");
+
+    log_driver_identity("[POLICY] targets=%u ci_list_ok=%d blocklist_seen=%d",
+        (unsigned)targets.size(), ci_list_ok ? 1 : 0, blocklist_policy_seen ? 1 : 0);
+
+    // Microsoft Vulnerable Driver Blocklist policy (d2bda982...).
+    const wchar_t *ci_config = L"SYSTEM\\CurrentControlSet\\Control\\CI\\Config";
+    DWORD blocklist_value = 0;
+    const bool have_blocklist = read_reg_dword(HKEY_LOCAL_MACHINE, ci_config,
+        L"VulnerableDriverBlocklistEnable", &blocklist_value);
+    if (have_blocklist && blocklist_value == 0) {
+        policy_fix_add_line("Bloqueio de drivers vulneraveis ja estava desativado.");
+    } else {
+        const LSTATUS st = write_reg_dword(HKEY_LOCAL_MACHINE, ci_config,
+            L"VulnerableDriverBlocklistEnable", 0);
+        if (st == ERROR_SUCCESS) {
+            changed = true;
+            policy_fix_add_line("Politica de bloqueio de drivers vulneraveis (Microsoft Vulnerable Driver Blocklist) desativada.");
+        } else {
+            policy_fix_add_line("Falha ao desativar o bloqueio de drivers vulneraveis (erro %ld).", (long)st);
+        }
+    }
+
+    // Memory integrity (HVCI) also enforces the blocklist.
+    const wchar_t *hvci_key = L"SYSTEM\\CurrentControlSet\\Control\\DeviceGuard\\Scenarios\\HypervisorEnforcedCodeIntegrity";
+    DWORD hvci = 0;
+    if (read_reg_dword(HKEY_LOCAL_MACHINE, hvci_key, L"Enabled", &hvci) && hvci != 0) {
+        const LSTATUS st = write_reg_dword(HKEY_LOCAL_MACHINE, hvci_key, L"Enabled", 0);
+        if (st == ERROR_SUCCESS) {
+            changed = true;
+            policy_fix_add_line("Integridade de memoria (HVCI) desativada.");
+        } else {
+            policy_fix_add_line("Falha ao desativar a Integridade de memoria (erro %ld).", (long)st);
+        }
+    }
+
+    // Smart App Control also locks the vulnerable-driver blocklist on.
+    const wchar_t *ci_policy_key = L"SYSTEM\\CurrentControlSet\\Control\\CI\\Policy";
+    DWORD sac_state = 0;
+    if (read_reg_dword(HKEY_LOCAL_MACHINE, ci_policy_key,
+            L"VerifiedAndReputablePolicyState", &sac_state) && sac_state != 0) {
+        const LSTATUS st = write_reg_dword(HKEY_LOCAL_MACHINE, ci_policy_key,
+            L"VerifiedAndReputablePolicyState", 0);
+        if (st == ERROR_SUCCESS) {
+            changed = true;
+            policy_fix_add_line("Smart App Control desativado (pode exigir reinicio).");
+        } else {
+            policy_fix_add_line("Falha ao desativar o Smart App Control (erro %ld).", (long)st);
+        }
+    }
+
+    // Windows Driver Policy evaluation timestamp (2026 update): restart the
+    // evaluation clock so enforcement does not return immediately.
+    {
+        HKEY key = nullptr;
+        const wchar_t *whql_key = L"SYSTEM\\CurrentControlSet\\Control\\CI\\WhqlOnlyEvaluation";
+        const LSTATUS open = RegCreateKeyExW(HKEY_LOCAL_MACHINE, whql_key, 0, nullptr, 0,
+            KEY_SET_VALUE, nullptr, &key, nullptr);
+        if (open == ERROR_SUCCESS) {
+            FILETIME ft = {};
+            GetSystemTimeAsFileTime(&ft);
+            ULARGE_INTEGER now = {};
+            now.LowPart = ft.dwLowDateTime;
+            now.HighPart = ft.dwHighDateTime;
+            const LSTATUS st = RegSetValueExW(key, L"CalendarTimestamp", 0, REG_QWORD,
+                (const BYTE *)&now, sizeof(now));
+            RegCloseKey(key);
+            if (st == ERROR_SUCCESS) {
+                changed = true;
+                policy_fix_add_line("Avaliacao da Politica de Driver do Windows (WHQL) reiniciada.");
+            } else {
+                policy_fix_add_line("Falha ao ajustar a avaliacao da Politica de Driver do Windows (erro %ld).", (long)st);
+            }
+        } else {
+            policy_fix_add_line("Falha ao criar a chave de avaliacao da Politica de Driver do Windows (erro %ld).", (long)open);
+        }
+    }
+
+    // Remove every enforced/blocking Code Integrity policy found.
+    std::vector<std::wstring> esp_roots;
+    if (!targets.empty()) find_esp_volumes(esp_roots);
+    wchar_t win_dir[MAX_PATH] = {};
+    GetWindowsDirectoryW(win_dir, _countof(win_dir));
+    static const wchar_t *const policy_subdirs[] = {L"Active", L"Reserved", L"Staged"};
+
+    for (size_t i = 0; i < targets.size(); ++i) {
+        const std::string braced_ascii = guid_upper_braced(targets[i].guid);
+        const std::wstring braced_w = widen_ascii(braced_ascii);
+        bool removed_any = false;
+
+        if (citool_present) {
+            const std::wstring cmd = L"\"" + std::wstring(citool_path) +
+                L"\" --remove-policy \"" + braced_w + L"\"";
+            std::string out;
+            DWORD ec = (DWORD)-1;
+            const bool exited = run_process_capture(cmd, out, 12000, &ec);
+            if (exited && ec == 0) {
+                changed = true;
+                removed_any = true;
+                policy_fix_add_line("Politica %s removida pelo CiTool. Reinicio necessario para aplicar.",
+                    braced_ascii.c_str());
+            } else if (exited && (ec == 0x80070002u || ec == 2u)) {
+                // Policy is not present on this machine.
+            } else if (exited && ec == 0x80070005u) {
+                policy_fix_add_line("CiTool negou acesso ao remover %s (0x80070005); tentando os arquivos da politica...",
+                    braced_ascii.c_str());
+            } else if (exited) {
+                policy_fix_add_line("CiTool retornou 0x%08lX ao remover %s.",
+                    (unsigned long)ec, braced_ascii.c_str());
+            } else {
+                policy_fix_add_line("Tempo esgotado ao remover %s pelo CiTool.", braced_ascii.c_str());
+            }
+        }
+
+        bool file_removed = false;
+        for (size_t j = 0; j < _countof(policy_subdirs); ++j) {
+            const std::wstring path = std::wstring(win_dir) +
+                L"\\System32\\CodeIntegrity\\CiPolicies\\" + policy_subdirs[j] +
+                L"\\" + braced_w + L".cip";
+            bool existed = false;
+            if (force_delete_file(path.c_str(), &existed)) {
+                file_removed = true;
+                changed = true;
+                policy_fix_add_line("Arquivo de politica removido do Windows: %s", braced_ascii.c_str());
+                log_driver_identity("[POLICY] deleted Windows policy file %ls", path.c_str());
+            } else if (existed) {
+                policy_fix_add_line("Nao foi possivel remover o arquivo de politica do Windows (erro %lu).",
+                    (unsigned long)GetLastError());
+                log_driver_identity("[POLICY] failed to delete Windows policy file %ls win32=%lu",
+                    path.c_str(), (unsigned long)GetLastError());
+            }
+        }
+        for (size_t r = 0; r < esp_roots.size(); ++r) {
+            for (size_t j = 0; j < _countof(policy_subdirs); ++j) {
+                const std::wstring path = esp_roots[r] + L"EFI\\Microsoft\\Boot\\CiPolicies\\" +
+                    policy_subdirs[j] + L"\\" + braced_w + L".cip";
+                bool existed = false;
+                if (force_delete_file(path.c_str(), &existed)) {
+                    file_removed = true;
+                    changed = true;
+                    policy_fix_add_line("Politica removida da particao EFI: %s", braced_ascii.c_str());
+                    log_driver_identity("[POLICY] deleted EFI policy file %ls", path.c_str());
+                } else if (existed) {
+                    policy_fix_add_line("Nao foi possivel remover politica da particao EFI (erro %lu).",
+                        (unsigned long)GetLastError());
+                    log_driver_identity("[POLICY] failed to delete EFI policy file %ls win32=%lu",
+                        path.c_str(), (unsigned long)GetLastError());
+                }
+            }
+        }
+        if (!removed_any && !file_removed) {
+            log_driver_identity("[POLICY] no change for policy %s (%s)",
+                braced_ascii.c_str(), targets[i].name.c_str());
+        }
+    }
+
+    // Windows 10 / legacy WDAC fallback: SiPolicy.p7b is not in CiTool output.
+    if (!ci_list_ok && !event_policy_found) {
+        bool removed = false;
+        std::wstring win_si = std::wstring(win_dir) + L"\\System32\\CodeIntegrity\\SiPolicy.p7b";
+        bool existed = false;
+        if (force_delete_file(win_si.c_str(), &existed)) {
+            removed = true;
+            changed = true;
+            policy_fix_add_line("Politica legada SiPolicy.p7b removida do Windows.");
+        } else if (existed) {
+            policy_fix_add_line("Nao foi possivel remover a politica legada SiPolicy.p7b (erro %lu).",
+                (unsigned long)GetLastError());
+        }
+        for (size_t r = 0; r < esp_roots.size(); ++r) {
+            const std::wstring esp_si = esp_roots[r] + L"EFI\\Microsoft\\Boot\\SiPolicy.p7b";
+            bool e2 = false;
+            if (force_delete_file(esp_si.c_str(), &e2)) {
+                removed = true;
+                changed = true;
+                policy_fix_add_line("Politica legada SiPolicy.p7b removida da particao EFI.");
+            } else if (e2) {
+                policy_fix_add_line("Nao foi possivel remover a politica legada SiPolicy.p7b da particao EFI (erro %lu).",
+                    (unsigned long)GetLastError());
+            }
+        }
+        (void)removed;
+    }
+
+    if (changed) {
+        write_policy_fix_marker();
+        policy_fix_add_line("Politica do Windows desativada. O computador precisa reiniciar para o driver funcionar.");
+    } else {
+        policy_fix_add_line("Nao foi possivel desativar automaticamente a politica do Windows.");
+    }
+    InterlockedExchange(&g_policy_fix_result, changed ? 1 : -1);
+    return 0;
+}
+
+static void begin_policy_remediation() {
+    if (g_policy_fix_started) return;
+    g_policy_fix_started = true;
+    g_driver_load_failed = true;
+    InterlockedExchange(&g_policy_fix_result, 0);
+    g_policy_fix_done_ms = 0;
+    g_policy_fix_force_now = false;
+    g_policy_fix_reboot_issued = false;
+    AcquireSRWLockExclusive(&g_policy_fix_lock);
+    g_policy_fix_lines.clear();
+    ReleaseSRWLockExclusive(&g_policy_fix_lock);
+    strcpy_s(g_error_title, "Driver bloqueado pelo Windows");
+    strcpy_s(g_error_code, "DRIVER_BLOCKED_BY_POLICY");
+    log_driver_identity("[POLICY] blocked driver detected; starting automatic policy remediation");
+
+    if (policy_fix_attempted_recently()) {
+        log_driver_identity("[POLICY] automatic remediation skipped: recent attempt marker present");
+        set_error("Politica do Windows ainda ativa", "POLICY_FIX_RETRY_LATER",
+            "O driver do Brasa Cheats continua bloqueado por uma politica de seguranca do Windows mesmo apos a tentativa automatica.",
+            "Aguarde alguns minutos e tente novamente. Se o erro persistir, abra um ticket no Discord e envie os logs loader.log e loader_driver.log.");
+        set_state(S_ERROR);
+        return;
+    }
+
+    if (g_policy_fix_thread) {
+        CloseHandle(g_policy_fix_thread);
+        g_policy_fix_thread = nullptr;
+    }
+    g_policy_fix_thread = CreateThread(nullptr, 0, policy_fix_worker, nullptr, 0, nullptr);
+    if (!g_policy_fix_thread) {
+        const DWORD err = GetLastError();
+        log_driver_identity("[POLICY] failed to create remediation worker win32=%lu", err);
+        set_error("Driver bloqueado pelo Windows", "DRIVER_BLOCKED_BY_POLICY",
+            "Uma politica de seguranca do Windows impediu o driver do Brasa Cheats de carregar.",
+            "Feche o loader, reinicie o computador e abra o loader novamente. Se continuar, abra um ticket no Discord e envie os logs.");
+        set_state(S_ERROR);
+        return;
+    }
+    set_state(S_POLICY_FIX);
 }
 
 // ---------------------------------------------------------------------------
@@ -2665,6 +3465,7 @@ static const char *tel_state_name(State s) {
     case S_WAIT_GAME:     return "wait_game";
     case S_LAUNCHING:     return "launching";
     case S_RUNNING:       return "running";
+    case S_POLICY_FIX:    return "policy_fix";
     }
     return "unknown";
 }
@@ -3069,6 +3870,7 @@ static void telemetry_queue_event(const char *type) {
 static void telemetry_note_driver_loaded() {
     loader_log_line("[DRIVER] telemetry event driver_loaded build=%u",
         (unsigned)RTCIO_BUILD_ID);
+    clear_policy_fix_marker();
     telemetry_queue_event("driver_loaded");
 }
 static void telemetry_note_driver_failed() {
@@ -3775,7 +4577,7 @@ static void render_frame() {
     ImGui::PushStyleVar(ImGuiStyleVar_Alpha, fade_t);
 
     if (g_state != S_LOAD_DRIVER && g_state != S_LAUNCHING &&
-        g_state != S_RUNNING) {
+        g_state != S_RUNNING && g_state != S_POLICY_FIX) {
         if (render_close_button()) PostQuitMessage(0);
         ImGui::SetCursorPos(ImVec2(ImGui::GetStyle().WindowPadding.x,
                                    ImGui::GetStyle().WindowPadding.y));
@@ -4099,6 +4901,63 @@ static void render_frame() {
         }
         break;
 
+    // ---- automatic Windows policy remediation -----------------------------
+    case S_POLICY_FIX: {
+        render_user_banner();
+        const LONG result = InterlockedCompareExchange(&g_policy_fix_result, 0, 0);
+        if (result == 0) {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.75f, 0.20f, 1.0f));
+            ImGui::TextWrapped("Uma politica de seguranca do Windows bloqueou o driver do Brasa Cheats.");
+            ImGui::PopStyleColor();
+            ImGui::Spacing();
+            ImGui::Text("Desativando a politica automaticamente%s", animated_dots());
+            ImGui::Spacing();
+            ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ImVec4(0.83f, 0.08f, 0.15f, 1.0f));
+            ImGui::ProgressBar(-1.0f * (float)(now_ms() % 2000) / 2000.0f, ImVec2(-1, 14));
+            ImGui::PopStyleColor();
+        } else if (result > 0) {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.30f, 0.95f, 0.45f, 1.0f));
+            ImGui::TextWrapped("Politica de seguranca desativada com sucesso!");
+            ImGui::PopStyleColor();
+            ImGui::Spacing();
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.85f, 0.10f, 1.0f));
+            ImGui::TextWrapped("E necessario reiniciar o computador para o driver do Brasa Cheats funcionar.");
+            ImGui::PopStyleColor();
+            ImGui::Spacing();
+            const uint64_t done = g_policy_fix_done_ms;
+            const uint64_t now = now_ms();
+            int remaining = 0;
+            if (done && now < done + 10000ull)
+                remaining = (int)(((done + 10000ull) - now + 999ull) / 1000ull);
+            ImGui::TextWrapped(
+                "O computador sera reiniciado automaticamente em %d segundo%s.",
+                remaining, remaining == 1 ? "" : "s");
+            ImGui::Spacing();
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.68f, 0.06f, 0.12f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.88f, 0.09f, 0.16f, 1.0f));
+            if (ImGui::Button("Reiniciar agora", ImVec2(-1, 36)))
+                g_policy_fix_force_now = true;
+            ImGui::PopStyleColor(2);
+        }
+        ImGui::Spacing();
+        {
+            float list_h = ImGui::GetContentRegionAvail().y - ImGui::GetStyle().WindowPadding.y;
+            if (list_h < 60.0f) list_h = 60.0f;
+            ImGui::BeginChild("##policyfixlist", ImVec2(-1, list_h), false,
+                ImGuiWindowFlags_NoScrollbar);
+            AcquireSRWLockShared(&g_policy_fix_lock);
+            for (auto &ln : g_policy_fix_lines) {
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.60f, 0.70f, 0.62f, 1.0f));
+                ImGui::TextWrapped("> %s", ln.c_str());
+                ImGui::PopStyleColor();
+            }
+            ReleaseSRWLockShared(&g_policy_fix_lock);
+            ImGui::SetScrollHereY(1.0f);
+            ImGui::EndChild();
+        }
+        break;
+    }
+
     // ---- error -----------------------------------------------------------
     case S_ERROR:
         ImGui::PushStyleColor(ImGuiCol_Text,
@@ -4371,8 +5230,7 @@ static void state_tick() {
                 g_driver_service_error);
             if (!g_driver_ready &&
                 g_driver_service_error == ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION) {
-                set_driver_identity_error(g_driver_service_error);
-                set_state(S_ERROR);
+                begin_policy_remediation();
                 telemetry_note_driver_failed();
             }
         }
@@ -4383,7 +5241,7 @@ static void state_tick() {
             g_driver_start_thread = nullptr;
         }
 
-        if (g_state == S_ERROR) break;
+        if (g_state != S_LOAD_DRIVER) break;
 
         if (elapsed >= LOAD_TIMEOUT_MS) {
             // The bar takes ten seconds by design, but the worker may still be
@@ -4413,11 +5271,49 @@ static void state_tick() {
                 set_state(S_WAIT_GAME);
             } else {
                 g_load_progress = 1.0f;
-                set_driver_identity_error(g_driver_service_error == ERROR_SUCCESS
-                    ? ERROR_SERVICE_REQUEST_TIMEOUT : g_driver_service_error);
-                set_state(S_ERROR);
+                const DWORD failure_error = g_driver_service_error == ERROR_SUCCESS
+                    ? ERROR_SERVICE_REQUEST_TIMEOUT : g_driver_service_error;
+                if (failure_error == ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION) {
+                    begin_policy_remediation();
+                } else {
+                    set_driver_identity_error(failure_error);
+                    set_state(S_ERROR);
+                }
                 telemetry_note_driver_failed();
             }
+        }
+        break;
+    }
+
+    case S_POLICY_FIX: {
+        const LONG result = InterlockedCompareExchange(&g_policy_fix_result, 0, 0);
+        if (result == 0) break;
+        if (result > 0) {
+            if (g_policy_fix_done_ms == 0) {
+                g_policy_fix_done_ms = ms;
+                log_driver_identity(
+                    "[POLICY] remediation complete; reboot required, auto restart in 10s");
+            }
+            if ((g_policy_fix_force_now ||
+                 ms - g_policy_fix_done_ms >= 10000ull) &&
+                !g_policy_fix_reboot_issued) {
+                g_policy_fix_reboot_issued = true;
+                log_driver_identity("[POLICY] requesting Windows restart now");
+                loader_log_line("[POLICY] requesting Windows restart now");
+                if (!reboot_for_policy_fix()) {
+                    const DWORD err = GetLastError();
+                    log_driver_identity("[POLICY] restart request failed win32=%lu", err);
+                    char code[48] = {};
+                    sprintf_s(code, "REBOOT_FAILED_%lu", (unsigned long)err);
+                    set_error("Reinicie o computador", code,
+                        "A politica de seguranca do Windows foi desativada, mas o loader nao conseguiu reiniciar o computador automaticamente.",
+                        "Reinicie o computador manualmente agora para o driver do Brasa Cheats funcionar.");
+                    set_state(S_ERROR);
+                }
+            }
+        } else {
+            set_policy_fix_failed_error();
+            set_state(S_ERROR);
         }
         break;
     }
