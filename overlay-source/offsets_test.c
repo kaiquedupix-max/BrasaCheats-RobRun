@@ -14,7 +14,7 @@ REQUIRE(RR_OFF_BATTLE_ROTATION, 0x40);
 REQUIRE(RR_BUILD_CINEMACHINE_BRAIN_STATE, 0x90);
 REQUIRE(RR_BUILD_CAMERA_STATE_LENS_FOV, 0x00);
 REQUIRE(RR_BUILD_CAMERA_STATE_RAW_POSITION, 0x70);
-/* 2026-12-18 dump: nickname is a raw string on the slot model; slot data holds
+/* 2026-12-22 dump: nickname is a raw string on the slot model; slot data holds
  * public ID 0x28, clan tag 0x30, and EOS product user ID 0x38. */
 REQUIRE(RR_OFF_SLOT_NICKNAME, 0x20);
 REQUIRE(RR_OFF_SLOT_CLAN_TAG, 0x30);

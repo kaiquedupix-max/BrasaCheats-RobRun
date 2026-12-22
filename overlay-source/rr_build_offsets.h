@@ -1,21 +1,23 @@
-/* ROB RUN / Steam 4262460 / local build fingerprinted 2026-12-18.
+/* ROB RUN / Steam 4262460 / local build fingerprinted 2026-12-22 (Steam buildid 27598886).
  * Fresh IL2CPP metadata-v39 dump from the installed x64 build:
- *   GameAssembly.dll 133274112 bytes, SHA-256
- *     4D66EDC6F5AC561E3ED59F345A90B6DAACD34BC3715090A60BBEC31B1525F910
- *   global-metadata.dat 30170608 bytes, SHA-256
- *     D4EF898CE686D9FE9175CC2A225812D5284CDCDB2ED28ABE1B6A1070700FFBD1
- *   PE timestamp 0x6B25229D, SizeOfImage 0x81F1000
- *   CodeRegistration 0x185E8D7C0, MetadataRegistration 0x186BC5EF0
+ *   GameAssembly.dll 133299200 bytes, SHA-256
+ *     BA1F6C3E1CE673A6339699D5DB6721707B1417937DC07992E5F889A75F784E22
+ *   global-metadata.dat 30177304 bytes (0x1CC7818), SHA-256
+ *     B5959723F2F09BD2200253AB4FF5D95482997F37E06A33EE7C35D49175FCDB70
+ *   PE timestamp 0x6B2A7FCF, SizeOfImage 0x81F7000
+ *   CodeRegistration 0x185E92930, MetadataRegistration 0x186BCB610
  *
- * Managed instance offsets in this file were checked against that dump.
- * Static Il2CppClass* slot RVAs are not established for this binary, so the
- * active candidates are deliberately zero (the current code uses validated
- * runtime discovery instead). Do not revive old RVAs without matching-binary
- * and live-class evidence.
+ * Managed instance offsets in this file were checked against that dump; every
+ * entry was unchanged from the 2026-12-18 build (the dump diff only moved
+ * network/config members that this overlay does not read). Static
+ * Il2CppClass* slot RVAs are not established for this binary, so the active
+ * candidates are deliberately zero (the current code uses validated runtime
+ * discovery instead). Do not revive old RVAs without matching-binary and
+ * live-class evidence.
  *
  * Unity GOM RVA is in UnityPlayer.dll, not GameAssembly.dll. The installed
- * UnityPlayer is 6000.3.29.9884414, SHA-256
- * 410852B9EFC50A720BBA9B110930E7D1AB9DBB00F35499B4F84E3D1172F093F1;
+ * UnityPlayer is byte-identical to the 2026-12-18 build: 6000.3.29.9884414,
+ * SHA-256 410852B9EFC50A720BBA9B110930E7D1AB9DBB00F35499B4F84E3D1172F093F1;
  * keep its candidate separate from the GameAssembly fingerprint above.
  */
 #ifndef RR_BUILD_OFFSETS_H

@@ -1,10 +1,13 @@
 /* Instance field offsets re-verified against the IL2CPP dump of the build
- * installed on 2026-12-18 (IL2CPP metadata 39; GameAssembly 133,274,112 bytes,
- * PE timestamp 0x6B25229D, SizeOfImage 0x81F1000; CodeRegistration
- * 0x185E8D7C0, MetadataRegistration 0x186BC5EF0). The static-field RVAs in
- * rr_build_offsets.h remain disabled until re-derived for this exact binary.
+ * installed on 2026-12-22 (IL2CPP metadata 39; GameAssembly 133,299,200 bytes,
+ * PE timestamp 0x6B2A7FCF, SizeOfImage 0x81F7000; CodeRegistration
+ * 0x185E92930, MetadataRegistration 0x186BCB610). Every entry below was
+ * unchanged from the 2026-12-18 build; the dump diff only moved network/config
+ * members (ConnectUpdater, NetworkConfig, GameConfigJsonContext, GameConfig)
+ * that this overlay does not read. The static-field RVAs in rr_build_offsets.h
+ * remain disabled until re-derived for this exact binary.
  *
- * Findings of that re-check:
+ * Findings of the 2026-12-18 re-check (still true in the 2026-12-22 dump):
  *   - BattleCharacterSlotData.EOSProductUserId moved 0x40 -> 0x38; .ClanTag
  *     sits at 0x30, so the old "Nickname 0x30" entry was already stale.
  *   - BattleCharacterSlotModel.Nickname is a plain string at 0x20.

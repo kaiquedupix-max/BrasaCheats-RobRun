@@ -4,9 +4,9 @@
 
 The active implementation is Stage 21's `snapshot_writer.c` plus the included `live_verified_reader_stage20.c`; the latter's filename is historical.
 
-The writer records `WRITER_OFFSETS_VERSION="20261218"`, GameAssembly SHA-256 `4d66edc6f5ac561e3ed59f345a90b6daacd34bc3715090a60bbec31b1525f910`, PE timestamp `0x6B25229D`, and `SizeOfImage=0x81F1000`. The metadata hash `d4ef898ce686d9fe9175cc2a225812d5284cdcdb2ed28abe1b6a1070700ffbd1` is advisory in the current source: a mismatch logs a warning but does not revoke the GameAssembly gate. UnityPlayer identity is logged but is not the current offset gate. Dump notes identify a local dump from the installed build using Il2CppDumper (net8.0), captured `2026-12-18 11:30`.
+The writer records `WRITER_OFFSETS_VERSION="20261222"`, GameAssembly SHA-256 `ba1f6c3e1ce673a6339699d5db6721707b1417937dc07992e5f889a75f784e22`, PE timestamp `0x6B2A7FCF`, and `SizeOfImage=0x81F7000`. The metadata hash `b5959723f2f09bd2200253ab4ff5d95482997f37e06a33ee7c35d49175fcdb70` is advisory in the current source: a mismatch logs a warning but does not revoke the GameAssembly gate. UnityPlayer identity is logged but is not the current offset gate. Dump notes identify a local dump from the installed build using Il2CppDumper (net8.0), captured `2026-12-22 17:41`; the 2026-12-22 dump diff changed only network/config fields (ConnectUpdater, NetworkConfig, GameConfigJsonContext, GameConfig, new UDP challenge classes), so all overlay offsets and the UnityPlayer GOM RVA stayed unchanged.
 
-The metadata loader requires magic `0xFAB11BAF`, version `0x27`, and minimum size `META_SIZE=0x1CC5DF0`. These are build/version constraints, not generic IL2CPP constants.
+The metadata loader requires magic `0xFAB11BAF`, version `0x27`, and minimum size `META_SIZE=0x1CC7818`. These are build/version constraints, not generic IL2CPP constants.
 
 ## Offset families and provenance
 

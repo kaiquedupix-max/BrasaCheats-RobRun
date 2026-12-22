@@ -1,7 +1,8 @@
-/* robrun_offsets.h - instance field offsets for the 2026-12-18 build.
- * Re-verified against a fresh IL2CPP dump (metadata 39) on 2026-12-18; every
- * entry below matched the installed GameAssembly. Static-field RVAs remain
- * disabled in rr_build_offsets.h until re-derived for this exact binary.
+/* robrun_offsets.h - instance field offsets for the 2026-12-22 build.
+ * Re-verified against a fresh IL2CPP dump (metadata 39) on 2026-12-22; every
+ * entry below matched the installed GameAssembly (unchanged from 2026-12-18).
+ * Static-field RVAs remain disabled in rr_build_offsets.h until re-derived
+ * for this exact binary.
  */
 #ifndef ROBRUN_OFFSETS_H
 #define ROBRUN_OFFSETS_H

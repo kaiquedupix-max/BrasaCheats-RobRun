@@ -50,9 +50,15 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM,
 #define IDR_BRASA_LOGO   101
 #define IDR_OVERLAY      104
 
-#define LOADER_W         410
-#define LOADER_H         340
+#define LOADER_W         640
+#define LOADER_H         410
 #define DRAG_H           58
+// DPI scale applied to the whole UI (1.0 at 96 DPI, 1.25 at 125%, 1.5 at 150%...).
+// The layout stays authored in 640x410 logical units; the window, swap chain and
+// every draw call are rendered at physical resolution so text stays pixel-crisp.
+static float g_ui_scale = 1.0f;
+static int   g_win_w    = LOADER_W;
+static int   g_win_h    = LOADER_H;
 #define GAME_EXE         L"ROB RUN.exe"
 #define DEVICE_NAME      L"\\\\.\\Kdrv4Mc"
 #define DRIVER_SERVICE   L"nvvhci"
@@ -104,7 +110,7 @@ static const char kLoaderVersionMarker[] = LOADER_VERSION_MARKER;
 // into a caller-supplied stack buffer, so a `strings` dump of the loader does
 // not reveal the host or the endpoints a cracker would try to spoof. Each
 // accessor needs a wchar_t buffer >= the literal length (host <= 24, paths <= 20).
-static const wchar_t* api_host    (wchar_t* b) { return OBFW(b, L"guerrafriarust.com.br"); }
+static const wchar_t* api_host    (wchar_t* b) { return OBFW(b, L"brasa.legitbaratinho.xyz"); }
 static const wchar_t* api_login   (wchar_t* b) { return OBFW(b, L"/api/login"); }
 static const wchar_t* api_register(wchar_t* b) { return OBFW(b, L"/api/register"); }
 static const wchar_t* api_status  (wchar_t* b) { return OBFW(b, L"/api/loader/status"); }
@@ -4429,607 +4435,7 @@ static bool load_logo() {
     return g_logo_srv != nullptr;
 }
 
-// ---------------------------------------------------------------------------
-// Theme
-// ---------------------------------------------------------------------------
-static void set_red_theme() {
-    ImGuiStyle &s = ImGui::GetStyle();
-    s.WindowRounding    = 10.0f; s.ChildRounding   = 8.0f;
-    s.FrameRounding     =  5.0f; s.PopupRounding   = 7.0f;
-    s.ScrollbarRounding =  5.0f; s.GrabRounding    = 5.0f;
-    s.WindowPadding     = ImVec2(13, 11);
-    s.FramePadding      = ImVec2(8, 5);
-    s.ItemSpacing       = ImVec2(8, 6);
-    s.WindowBorderSize  = 1.0f;
-    ImVec4 *c = s.Colors;
-    c[ImGuiCol_Text]             = ImVec4(0.94f,0.93f,0.92f,1.00f);
-    c[ImGuiCol_TextDisabled]     = ImVec4(0.55f,0.53f,0.54f,1.00f);
-    c[ImGuiCol_WindowBg]         = ImVec4(0.055f,0.055f,0.065f,1.00f);
-    c[ImGuiCol_ChildBg]          = ImVec4(0.085f,0.085f,0.10f, 1.00f);
-    c[ImGuiCol_PopupBg]          = ImVec4(0.09f, 0.085f,0.095f,1.00f);
-    c[ImGuiCol_Border]           = ImVec4(0.78f,0.06f,0.12f,0.92f);
-    c[ImGuiCol_FrameBg]          = ImVec4(0.14f,0.14f,0.16f,1.00f);
-    c[ImGuiCol_FrameBgHovered]   = ImVec4(0.25f,0.10f,0.12f,1.00f);
-    c[ImGuiCol_FrameBgActive]    = ImVec4(0.34f,0.08f,0.12f,1.00f);
-    c[ImGuiCol_CheckMark]        = ImVec4(1.00f,0.10f,0.18f,1.00f);
-    c[ImGuiCol_SliderGrab]       = ImVec4(0.83f,0.08f,0.15f,1.00f);
-    c[ImGuiCol_SliderGrabActive] = ImVec4(1.00f,0.16f,0.23f,1.00f);
-    c[ImGuiCol_Button]           = ImVec4(0.18f,0.17f,0.19f,1.00f);
-    c[ImGuiCol_ButtonHovered]    = ImVec4(0.38f,0.07f,0.12f,1.00f);
-    c[ImGuiCol_ButtonActive]     = ImVec4(0.65f,0.04f,0.10f,1.00f);
-    c[ImGuiCol_Header]           = ImVec4(0.32f,0.06f,0.10f,0.72f);
-    c[ImGuiCol_HeaderHovered]    = ImVec4(0.48f,0.07f,0.12f,0.90f);
-    c[ImGuiCol_HeaderActive]     = ImVec4(0.68f,0.04f,0.11f,0.95f);
-    c[ImGuiCol_TitleBg]          = ImVec4(0.075f,0.075f,0.085f,1.00f);
-    c[ImGuiCol_TitleBgActive]    = ImVec4(0.11f, 0.085f,0.095f,1.00f);
-    c[ImGuiCol_TitleBgCollapsed] = ImVec4(0.075f,0.075f,0.085f,0.85f);
-    c[ImGuiCol_ScrollbarBg]      = ImVec4(0.055f,0.055f,0.065f,1.00f);
-    c[ImGuiCol_ScrollbarGrab]    = ImVec4(0.30f,0.06f,0.10f,1.00f);
-    c[ImGuiCol_Separator]        = ImVec4(0.78f,0.06f,0.12f,0.60f);
-    c[ImGuiCol_SeparatorHovered] = ImVec4(0.78f,0.06f,0.12f,0.90f);
-    c[ImGuiCol_SeparatorActive]  = ImVec4(0.90f,0.08f,0.14f,1.00f);
-}
-
-// ---------------------------------------------------------------------------
-// Render helpers
-// ---------------------------------------------------------------------------
-static void render_logo_centered(float target_h = 44.0f) {
-    if (!g_logo_srv || !g_logo_w || !g_logo_h) return;
-    float scale = target_h / (float)g_logo_h;
-    float w = (float)g_logo_w * scale;
-    float avail = ImGui::GetContentRegionAvail().x;
-    ImGui::SetCursorPosX(ImGui::GetStyle().WindowPadding.x + (avail - w) * 0.5f);
-    ImGui::Image((ImTextureID)(intptr_t)g_logo_srv, ImVec2(w, target_h));
-}
-
-static const char *animated_dots() {
-    static const char *d[] = {"", ".", "..", "..."};
-    return d[(int)(now_ms() / 400) % 4];
-}
-
-static bool render_close_button() {
-    ImGuiIO &io   = ImGui::GetIO();
-    float btn_sz  = 18.0f;
-    float pad     = 8.0f;
-    ImVec2 pos    = ImVec2(io.DisplaySize.x - btn_sz - pad, pad);
-    ImGui::SetCursorPos(pos);
-    ImGui::PushStyleColor(ImGuiCol_Button,        ImVec4(0,0,0,0));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.70f,0.06f,0.12f,0.80f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonActive,  ImVec4(0.90f,0.06f,0.12f,1.00f));
-    bool clicked = ImGui::Button("x##close", ImVec2(btn_sz, btn_sz));
-    ImGui::PopStyleColor(3);
-    return clicked;
-}
-
-static const char *friendly_plan_label(const char *plan) {
-    if (!plan || !plan[0]) return "";
-    if (!_stricmp(plan, "permanent")) return "Plano permanente";
-    if (!_stricmp(plan, "admin"))     return "Plano administrador";
-    if (!_stricmp(plan, "standard"))  return "Plano padrao";
-    if (!_stricmp(plan, "30d"))       return "Plano de 30 dias";
-    if (!_stricmp(plan, "7d"))        return "Plano de 7 dias";
-    if (!_stricmp(plan, "1d"))        return "Plano de 1 dia";
-    return plan;
-}
-
-// Draw avatar + username + days when logged in (shown in states after validation)
-static void render_user_banner() {
-    if (!g_username[0]) return;
-    ImGui::Spacing();
-    float avail = ImGui::GetContentRegionAvail().x;
-    float avatar_sz = 44.0f;
-    // avatar on left
-    ImGui::BeginGroup();
-    if (g_avatar_srv && g_avatar_w && g_avatar_h) {
-        // circular clip via invisible button overlay trick ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â just show square for now
-        ImGui::Image((ImTextureID)(intptr_t)g_avatar_srv, ImVec2(avatar_sz, avatar_sz));
-    } else {
-        // placeholder circle-ish square
-        ImVec2 p = ImGui::GetCursorScreenPos();
-        ImGui::GetWindowDrawList()->AddRectFilled(p,
-            ImVec2(p.x + avatar_sz, p.y + avatar_sz),
-            IM_COL32(140, 20, 30, 255), avatar_sz * 0.5f);
-        char init[3] = {g_username[0], 0};
-        ImVec2 ts = ImGui::CalcTextSize(init);
-        ImGui::GetWindowDrawList()->AddText(
-            ImVec2(p.x + (avatar_sz - ts.x) * 0.5f, p.y + (avatar_sz - ts.y) * 0.5f),
-            IM_COL32(255,255,255,255), init);
-        ImGui::Dummy(ImVec2(avatar_sz, avatar_sz));
-    }
-    ImGui::EndGroup();
-    ImGui::SameLine(0, 10);
-    ImGui::BeginGroup();
-    ImGui::TextColored(ImVec4(0.95f, 0.92f, 0.90f, 1.0f), "%s", g_username);
-    if (g_plan[0])
-        ImGui::TextDisabled("%s", friendly_plan_label(g_plan));
-    ImGui::TextColored(ImVec4(0.30f, 0.95f, 0.45f, 1.0f),
-        "%d dia%s restante%s", g_days, g_days == 1 ? "" : "s", g_days == 1 ? "" : "s");
-    ImGui::EndGroup();
-    ImGui::Spacing();
-    ImGui::Separator();
-    ImGui::Spacing();
-}
-
-// ---------------------------------------------------------------------------
-// Render frame
-// ---------------------------------------------------------------------------
-static void render_frame() {
-    ImGuiIO &io = ImGui::GetIO();
-    ImGui::SetNextWindowPos(ImVec2(0, 0));
-    ImGui::SetNextWindowSize(io.DisplaySize);
-    ImGui::Begin("##root", nullptr,
-        ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
-        ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoScrollbar);
-
-    // gradient top bar
-    {
-        ImDrawList *dl = ImGui::GetWindowDrawList();
-        ImVec2 wpos   = ImGui::GetWindowPos();
-        dl->AddRectFilledMultiColor(
-            wpos, ImVec2(wpos.x + LOADER_W, wpos.y + 2),
-            IM_COL32(200,20,35,255), IM_COL32(200,20,35,255),
-            IM_COL32(0,0,0,0),       IM_COL32(0,0,0,0));
-    }
-
-    // fade-in alpha per state
-    float fade_t = (float)(now_ms() - g_state_enter_ms) / 280.0f;
-    if (fade_t > 1.0f) fade_t = 1.0f;
-    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, fade_t);
-
-    if (g_state != S_LOAD_DRIVER && g_state != S_LAUNCHING &&
-        g_state != S_RUNNING && g_state != S_POLICY_FIX) {
-        if (render_close_button()) PostQuitMessage(0);
-        ImGui::SetCursorPos(ImVec2(ImGui::GetStyle().WindowPadding.x,
-                                   ImGui::GetStyle().WindowPadding.y));
-    }
-
-    render_logo_centered(40.0f);
-    ImGui::Dummy(ImVec2(0, 1));
-    {
-        const char *t = (g_state == S_REGISTER) ? "Criar Conta" : "Brasa Cheats";
-        float tx = ImGui::GetStyle().WindowPadding.x +
-            (ImGui::GetContentRegionAvail().x - ImGui::CalcTextSize(t).x) * 0.5f;
-        ImGui::SetCursorPosX(tx);
-        ImGui::TextColored(ImVec4(0.95f, 0.10f, 0.18f, 1.0f), "%s", t);
-    }
-    ImGui::Separator();
-    ImGui::Spacing();
-
-    switch (g_state) {
-
-    // ---- startup check ---------------------------------------------------
-    case S_STARTUP_CHECK:
-        ImGui::Spacing();
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.70f, 0.70f, 0.72f, 1.0f));
-        ImGui::Text("Conectando ao servidor%s", animated_dots());
-        ImGui::PopStyleColor();
-        ImGui::Spacing();
-        ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ImVec4(0.83f, 0.08f, 0.15f, 1.0f));
-        ImGui::ProgressBar(-1.0f * (float)(now_ms() % 2000) / 2000.0f, ImVec2(-1, 8));
-        ImGui::PopStyleColor();
-        break;
-
-    // ---- connected -------------------------------------------------------
-    case S_CONNECTED: {
-        render_user_banner();
-        // refresh prereqs every 1500ms
-        if (!g_prereq.last_ms || now_ms()-g_prereq.last_ms>1500) refresh_prereqs();
-        const PrereqResult &p = g_prereq;
-        bool all_ok = g_windows_compatible &&
-            p.vcrt && p.defender && p.game_closed;
-
-        // helper: one checklist row
-        auto chk_row = [](const char *label, bool ok) {
-            ImGui::PushStyleColor(ImGuiCol_Text,
-                ok ? ImVec4(0.30f,0.95f,0.45f,1.0f) : ImVec4(0.95f,0.25f,0.25f,1.0f));
-            ImGui::Text("%s  %s", ok ? "[OK]" : "[!!]", label);
-            ImGui::PopStyleColor();
-        };
-
-        chk_row(g_windows_compat_label, g_windows_compatible);
-        chk_row("Visual C++ (runtime) instalado",        p.vcrt);
-        chk_row("Protecao do Windows Defender desativada", p.defender);
-        chk_row("ROB RUN fechado",                       p.game_closed);
-
-        if (!all_ok) {
-            ImGui::Spacing();
-            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.70f, 0.70f, 0.72f, 1.0f));
-            ImGui::TextWrapped("Corrija os itens com [!!] para liberar o botao INICIAR.");
-            ImGui::PopStyleColor();
-        }
-        ImGui::Spacing();
-        if (all_ok) {
-            ImGui::PushStyleColor(ImGuiCol_Button,        ImVec4(0.68f,0.06f,0.12f,1.0f));
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.88f,0.09f,0.16f,1.0f));
-            if (ImGui::Button("INICIAR", ImVec2(-1, 36))) set_state(S_KEYBIND);
-            ImGui::PopStyleColor(2);
-        } else {
-            ImGui::BeginDisabled(true);
-            ImGui::Button("INICIAR", ImVec2(-1, 36));
-            ImGui::EndDisabled();
-        }
-        break;
-    }
-
-    case S_KEYBIND: {
-        // Keys the user may pick. Excludes modifiers, Escape, Enter, etc.
-        static const struct { int vk; } kPickable[] = {
-            {VK_INSERT},{VK_DELETE},{VK_HOME},{VK_END},{VK_PRIOR},{VK_NEXT},
-            {VK_F1},{VK_F2},{VK_F3},{VK_F4},{VK_F5},{VK_F6},
-            {VK_F7},{VK_F8},{VK_F9},{VK_F10},{VK_F11},{VK_F12},
-            {'A'},{'B'},{'C'},{'D'},{'E'},{'F'},{'G'},{'H'},{'I'},{'J'},{'K'},
-            {'L'},{'M'},{'N'},{'O'},{'P'},{'Q'},{'R'},{'S'},{'T'},{'U'},{'V'},
-            {'W'},{'X'},{'Y'},{'Z'},
-            {VK_NUMPAD0},{VK_NUMPAD1},{VK_NUMPAD2},{VK_NUMPAD3},{VK_NUMPAD4},
-            {VK_NUMPAD5},{VK_NUMPAD6},{VK_NUMPAD7},{VK_NUMPAD8},{VK_NUMPAD9},
-        };
-        // Poll for a fresh keydown (ignore keys already held when the screen appeared)
-        static bool prev_down[sizeof(kPickable)/sizeof(kPickable[0])] = {};
-        for (int i = 0; i < (int)(sizeof(kPickable)/sizeof(kPickable[0])); ++i) {
-            bool down = (GetAsyncKeyState(kPickable[i].vk) & 0x8000) != 0;
-            if (down && !prev_down[i]) g_menu_vk = kPickable[i].vk; // new press
-            prev_down[i] = down;
-        }
-
-        render_user_banner();
-        ImGui::Spacing();
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.70f, 0.70f, 0.72f, 1.0f));
-        ImGui::TextWrapped("Escolha a tecla que vai abrir e fechar o menu do Brasa Cheats dentro do jogo.");
-        ImGui::Spacing();
-        ImGui::PopStyleColor();
-
-        // Big key display
-        char label[32];
-        snprintf(label, sizeof(label), "  [ %s ]  ", menu_vk_name(g_menu_vk));
-        ImGui::PushStyleColor(ImGuiCol_Button,        ImVec4(0.14f,0.14f,0.18f,1.0f));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.14f,0.14f,0.18f,1.0f));
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive,  ImVec4(0.14f,0.14f,0.18f,1.0f));
-        ImGui::PushStyleColor(ImGuiCol_Text,          ImVec4(1.0f,  0.85f, 0.1f, 1.0f));
-        ImGui::Button(label, ImVec2(-1, 44));
-        ImGui::PopStyleColor(4);
-
-        ImGui::Spacing();
-        ImGui::PushStyleColor(ImGuiCol_Button,        ImVec4(0.68f,0.06f,0.12f,1.0f));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.88f,0.09f,0.16f,1.0f));
-        if (ImGui::Button("CONFIRMAR", ImVec2(-1, 36))) {
-            save_menu_key(g_menu_vk);
-            begin_launch_status_check();
-        }
-        ImGui::PopStyleColor(2);
-        break;
-    }
-
-    case S_LAUNCH_STATUS:
-        render_user_banner();
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.70f, 0.70f, 0.72f, 1.0f));
-        ImGui::Text("Verificando se o servico esta disponivel%s", animated_dots());
-        ImGui::PopStyleColor();
-        if (g_launch_status_done && strcmp(g_launch_status, "online") != 0) {
-            ImGui::Spacing();
-            ImGui::TextWrapped("Estamos em manutencao. O loader sera liberado assim que o servico voltar.");
-            if (g_launch_status_msg[0]) ImGui::TextWrapped("%s", g_launch_status_msg);
-        }
-        break;
-
-    // ---- updating --------------------------------------------------------
-    case S_UPDATING:
-        ImGui::Spacing();
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.85f, 0.1f, 1.0f));
-        ImGui::Text("Baixando e instalando a atualizacao v%s%s", g_update_version, animated_dots());
-        ImGui::PopStyleColor();
-        ImGui::Spacing();
-        ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ImVec4(0.83f, 0.08f, 0.15f, 1.0f));
-        ImGui::ProgressBar(-1.0f * (float)(now_ms() % 2000) / 2000.0f, ImVec2(-1, 18));
-        ImGui::PopStyleColor();
-        if (g_update_err[0]) {
-            ImGui::Spacing();
-            ImGui::TextColored(ImVec4(1.0f, 0.30f, 0.30f, 1.0f), "%s", g_update_err);
-        }
-        break;
-
-    // ---- login -----------------------------------------------------------
-    case S_LOGIN: {
-        // pulsing red button color
-        float pulse = 0.5f + 0.5f * sinf((float)now_ms() * 0.0025f);
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.60f, 0.60f, 0.62f, 1.0f));
-        ImGui::Text("ID DO DISCORD");
-        ImGui::PopStyleColor();
-        ImGui::SetNextItemWidth(-1);
-        bool eu = ImGui::InputText("##lu", g_login_discord, sizeof(g_login_discord),
-            ImGuiInputTextFlags_EnterReturnsTrue);
-        ImGui::Spacing();
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.60f, 0.60f, 0.62f, 1.0f));
-        ImGui::Text("SENHA");
-        ImGui::PopStyleColor();
-        ImGui::SetNextItemWidth(-1);
-        bool ep = ImGui::InputText("##lp", g_login_pass, sizeof(g_login_pass),
-            ImGuiInputTextFlags_Password | ImGuiInputTextFlags_EnterReturnsTrue);
-        ImGui::Spacing();
-        // main ENTRAR button with pulse glow
-        float r = 0.72f + pulse * 0.12f;
-        ImGui::PushStyleColor(ImGuiCol_Button,        ImVec4(r, 0.06f, 0.12f, 1.0f));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.92f, 0.09f, 0.16f, 1.0f));
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive,  ImVec4(1.0f,  0.04f, 0.10f, 1.0f));
-        bool login_ok = ImGui::Button("ENTRAR", ImVec2(-1, 36));
-        ImGui::PopStyleColor(3);
-        if ((login_ok || eu || ep) && g_login_discord[0] && g_login_pass[0]) start_login();
-        if (g_auth_err[0]) {
-            ImGui::Spacing();
-            ImGui::TextColored(ImVec4(1.0f, 0.30f, 0.30f, 1.0f), "%s", g_auth_err);
-        }
-        if (g_update_notice[0]) {
-            ImGui::Spacing();
-            ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.20f, 1.0f), "%s",
-                g_update_notice);
-        }
-        ImGui::Spacing(); ImGui::Separator(); ImGui::Spacing();
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.48f, 0.48f, 0.50f, 1.0f));
-        ImGui::Text("Ainda nao tem conta?");
-        ImGui::PopStyleColor();
-        ImGui::SameLine();
-        ImGui::PushStyleColor(ImGuiCol_Button,        ImVec4(0,0,0,0));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0,0,0,0));
-        ImGui::PushStyleColor(ImGuiCol_Text,          ImVec4(0.4f, 0.7f, 1.0f, 1.0f));
-        if (ImGui::SmallButton("Criar conta")) {
-            g_auth_err[0] = 0;
-            set_state(S_REGISTER);
-        }
-        ImGui::PopStyleColor(3);
-        break;
-    }
-
-    // ---- register --------------------------------------------------------
-    case S_REGISTER: {
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.60f, 0.60f, 0.62f, 1.0f));
-        ImGui::Text("CHAVE DE ACESSO");
-        ImGui::PopStyleColor();
-        ImGui::SetNextItemWidth(-1);
-        ImGui::InputText("##rk", g_reg_key, sizeof(g_reg_key));
-        ImGui::Spacing();
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.60f, 0.60f, 0.62f, 1.0f));
-        ImGui::Text("ID DO DISCORD");
-        ImGui::PopStyleColor();
-        ImGui::SetNextItemWidth(-1);
-        ImGui::InputText("##rd", g_reg_discord, sizeof(g_reg_discord));
-        ImGui::Spacing();
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.60f, 0.60f, 0.62f, 1.0f));
-        ImGui::Text("SENHA");
-        ImGui::PopStyleColor();
-        ImGui::SetNextItemWidth(-1);
-        bool ep2 = ImGui::InputText("##rp", g_reg_pass, sizeof(g_reg_pass),
-            ImGuiInputTextFlags_Password | ImGuiInputTextFlags_EnterReturnsTrue);
-        ImGui::Spacing();
-        ImGui::PushStyleColor(ImGuiCol_Button,        ImVec4(0.68f, 0.06f, 0.12f, 1.0f));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.88f, 0.09f, 0.16f, 1.0f));
-        bool reg_ok = ImGui::Button("CADASTRAR", ImVec2(-1, 34));
-        ImGui::PopStyleColor(2);
-        if ((reg_ok || ep2) && g_reg_key[0] && g_reg_discord[0] && g_reg_pass[0])
-            start_register();
-        if (g_auth_err[0]) {
-            ImGui::Spacing();
-            ImGui::TextColored(ImVec4(1.0f, 0.30f, 0.30f, 1.0f), "%s", g_auth_err);
-        }
-        ImGui::Spacing(); ImGui::Separator(); ImGui::Spacing();
-        ImGui::PushStyleColor(ImGuiCol_Button,        ImVec4(0,0,0,0));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0,0,0,0));
-        ImGui::PushStyleColor(ImGuiCol_Text,          ImVec4(0.48f, 0.48f, 0.50f, 1.0f));
-        if (ImGui::SmallButton("< Voltar")) {
-            g_auth_err[0] = 0;
-            set_state(S_LOGIN);
-        }
-        ImGui::PopStyleColor(3);
-        break;
-    }
-
-    // ---- validating ------------------------------------------------------
-    case S_VALIDATING: {
-        ImGui::Spacing();
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.70f, 0.70f, 0.72f, 1.0f));
-        const char *vtxt = g_is_registering ? "Criando conta" : "Autenticando";
-        ImGui::Text("%s%s", vtxt, animated_dots());
-        ImGui::PopStyleColor();
-        ImGui::Spacing();
-        ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ImVec4(0.83f, 0.08f, 0.15f, 1.0f));
-        ImGui::ProgressBar(-1.0f * (float)(now_ms() % 2000) / 2000.0f, ImVec2(-1, 8));
-        ImGui::PopStyleColor();
-        break;
-    }
-
-    // ---- game already open -----------------------------------------------
-    case S_GAME_RUNNING:
-        render_user_banner();
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.85f, 0.1f, 1.0f));
-        ImGui::TextWrapped("O ROB RUN ja esta aberto.");
-        ImGui::PopStyleColor();
-        ImGui::Spacing();
-        ImGui::TextWrapped("Feche o jogo e abra o loader novamente para continuar.");
-        ImGui::Spacing(); ImGui::Separator(); ImGui::Spacing();
-        if (ImGui::Button("Fechar", ImVec2(-1, 0))) PostQuitMessage(0);
-        break;
-
-    // ---- loading driver --------------------------------------------------
-    case S_LOAD_DRIVER:
-        render_user_banner();
-        if (g_driver_load_failed) {
-            if (g_driver_reboot_required ||
-                g_driver_service_error == ERROR_SUCCESS_REBOOT_REQUIRED) {
-                ImGui::PushStyleColor(ImGuiCol_Text,
-                    ImVec4(1.0f, 0.75f, 0.20f, 1.0f));
-                ImGui::TextWrapped(
-                    "O driver do Brasa Cheats foi atualizado, mas so funciona depois de reiniciar o computador.");
-                ImGui::PopStyleColor();
-                ImGui::Spacing();
-                ImGui::TextWrapped(
-                    "Feche o loader, reinicie o computador e abra o loader novamente.");
-            } else {
-                ImGui::PushStyleColor(ImGuiCol_Text,
-                    ImVec4(1.0f, 0.30f, 0.30f, 1.0f));
-                ImGui::TextWrapped("Nao foi possivel iniciar o driver do Brasa Cheats.");
-                ImGui::PopStyleColor();
-                ImGui::Spacing();
-                ImGui::TextWrapped(
-                    "Detalhes tecnicos foram salvos no arquivo loader_driver.log.");
-            }
-            ImGui::Spacing();
-            ImGui::Text("Codigo do erro: %lu", g_driver_service_error);
-            ImGui::Spacing();
-            ImGui::TextWrapped(
-                "Abra um ticket no Discord e envie os arquivos de log para receber ajuda.");
-            ImGui::Spacing();
-            { char db[28]; ImGui::TextColored(ImVec4(0.4f, 0.7f, 1.0f, 1.0f), "%s",
-                discord_url(db)); }
-            break;
-        }
-        ImGui::Text("Carregando o driver do Brasa Cheats%s", animated_dots());
-        ImGui::Spacing();
-        ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ImVec4(0.83f, 0.08f, 0.15f, 1.0f));
-        ImGui::ProgressBar(g_load_progress, ImVec2(-1, 18));
-        ImGui::PopStyleColor();
-        ImGui::Spacing();
-        {
-            float list_h = ImGui::GetContentRegionAvail().y - ImGui::GetStyle().WindowPadding.y;
-            if (list_h < 60.0f) list_h = 60.0f;
-            ImGui::BeginChild("##loadlist", ImVec2(-1, list_h), false,
-                ImGuiWindowFlags_NoScrollbar);
-            for (auto &ln : g_load_lines) {
-                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.60f, 0.70f, 0.62f, 1.0f));
-                ImGui::Text("> %s", ln.c_str());
-                ImGui::PopStyleColor();
-            }
-            ImGui::SetScrollHereY(1.0f);
-            ImGui::EndChild();
-        }
-        break;
-
-    // ---- automatic Windows policy remediation -----------------------------
-    case S_POLICY_FIX: {
-        render_user_banner();
-        const LONG result = InterlockedCompareExchange(&g_policy_fix_result, 0, 0);
-        if (result == 0) {
-            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.75f, 0.20f, 1.0f));
-            ImGui::TextWrapped("Uma politica de seguranca do Windows bloqueou o driver do Brasa Cheats.");
-            ImGui::PopStyleColor();
-            ImGui::Spacing();
-            ImGui::Text("Desativando a politica automaticamente%s", animated_dots());
-            ImGui::Spacing();
-            ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ImVec4(0.83f, 0.08f, 0.15f, 1.0f));
-            ImGui::ProgressBar(-1.0f * (float)(now_ms() % 2000) / 2000.0f, ImVec2(-1, 14));
-            ImGui::PopStyleColor();
-        } else if (result > 0) {
-            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.30f, 0.95f, 0.45f, 1.0f));
-            ImGui::TextWrapped("Politica de seguranca desativada com sucesso!");
-            ImGui::PopStyleColor();
-            ImGui::Spacing();
-            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.85f, 0.10f, 1.0f));
-            ImGui::TextWrapped("E necessario reiniciar o computador para o driver do Brasa Cheats funcionar.");
-            ImGui::PopStyleColor();
-            ImGui::Spacing();
-            const uint64_t done = g_policy_fix_done_ms;
-            const uint64_t now = now_ms();
-            int remaining = 0;
-            if (done && now < done + 10000ull)
-                remaining = (int)(((done + 10000ull) - now + 999ull) / 1000ull);
-            ImGui::TextWrapped(
-                "O computador sera reiniciado automaticamente em %d segundo%s.",
-                remaining, remaining == 1 ? "" : "s");
-            ImGui::Spacing();
-            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.68f, 0.06f, 0.12f, 1.0f));
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.88f, 0.09f, 0.16f, 1.0f));
-            if (ImGui::Button("Reiniciar agora", ImVec2(-1, 36)))
-                g_policy_fix_force_now = true;
-            ImGui::PopStyleColor(2);
-        }
-        ImGui::Spacing();
-        {
-            float list_h = ImGui::GetContentRegionAvail().y - ImGui::GetStyle().WindowPadding.y;
-            if (list_h < 60.0f) list_h = 60.0f;
-            ImGui::BeginChild("##policyfixlist", ImVec2(-1, list_h), false,
-                ImGuiWindowFlags_NoScrollbar);
-            AcquireSRWLockShared(&g_policy_fix_lock);
-            for (auto &ln : g_policy_fix_lines) {
-                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.60f, 0.70f, 0.62f, 1.0f));
-                ImGui::TextWrapped("> %s", ln.c_str());
-                ImGui::PopStyleColor();
-            }
-            ReleaseSRWLockShared(&g_policy_fix_lock);
-            ImGui::SetScrollHereY(1.0f);
-            ImGui::EndChild();
-        }
-        break;
-    }
-
-    // ---- error -----------------------------------------------------------
-    case S_ERROR:
-        ImGui::PushStyleColor(ImGuiCol_Text,
-            ImVec4(1.0f, 0.30f, 0.30f, 1.0f));
-        ImGui::TextWrapped("%s",
-            g_error_title[0] ? g_error_title : "Nao foi possivel continuar");
-        ImGui::PopStyleColor();
-        if (g_error_code[0]) {
-            ImGui::Spacing();
-            ImGui::Text("Codigo do erro: %s", g_error_code);
-        }
-        if (g_error_desc[0]) {
-            ImGui::Spacing();
-            ImGui::PushStyleColor(ImGuiCol_Text,
-                ImVec4(0.85f, 0.75f, 0.75f, 1.0f));
-            ImGui::TextWrapped("%s", g_error_desc);
-            ImGui::PopStyleColor();
-        }
-        if (g_error_solution[0]) {
-            ImGui::Spacing(); ImGui::Separator(); ImGui::Spacing();
-            ImGui::TextColored(ImVec4(0.90f, 0.85f, 0.40f, 1.0f),
-                "Como resolver:");
-            ImGui::Spacing();
-            ImGui::TextWrapped("%s", g_error_solution);
-        }
-        ImGui::Spacing(); ImGui::Separator(); ImGui::Spacing();
-        ImGui::PushStyleColor(ImGuiCol_Text,
-            ImVec4(0.55f, 0.53f, 0.54f, 1.0f));
-        ImGui::TextWrapped("Ainda com problemas? Abra um ticket no Discord:");
-        ImGui::PopStyleColor();
-        ImGui::SameLine();
-        { char db[28]; ImGui::TextColored(ImVec4(0.4f, 0.7f, 1.0f, 1.0f), "%s",
-            discord_url(db)); }
-        ImGui::Spacing();
-        if (ImGui::Button("Fechar", ImVec2(-1, 0))) PostQuitMessage(0);
-        break;
-
-    // ---- waiting for game ------------------------------------------------
-    case S_WAIT_GAME:
-        render_user_banner();
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.70f, 0.70f, 0.72f, 1.0f));
-        ImGui::Text("Agora abra o ROB RUN para continuar%s", animated_dots());
-        ImGui::PopStyleColor();
-        ImGui::Spacing();
-        ImGui::TextWrapped("O Brasa Cheats vai abrir automaticamente dentro do jogo.");
-        break;
-
-    // ---- launching -------------------------------------------------------
-    case S_LAUNCHING:
-        render_user_banner();
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.70f, 0.70f, 0.72f, 1.0f));
-        ImGui::Text("Abrindo o Brasa Cheats dentro do jogo%s", animated_dots());
-        ImGui::PopStyleColor();
-        break;
-
-    default: break;
-    }
-
-    // Keep driver build details off the generic driver-failure screen.
-    if (!g_driver_load_failed) {
-        char ver[48];
-        snprintf(ver, sizeof(ver), "v" LOADER_VERSION "  drv-%u", RTCIO_BUILD_ID);
-        ImVec2 ts = ImGui::CalcTextSize(ver);
-        ImGui::SetCursorPos(ImVec2(
-            ImGui::GetWindowWidth()  - ts.x - ImGui::GetStyle().WindowPadding.x,
-            ImGui::GetWindowHeight() - ts.y - ImGui::GetStyle().WindowPadding.y));
-        ImGui::TextDisabled("%s", ver);
-    }
-
-    ImGui::PopStyleVar(); // fade alpha
-    ImGui::End();
-}
+#include "loader_ui.h"
 
 // ---------------------------------------------------------------------------
 // State machine tick
@@ -5409,8 +4815,8 @@ static void state_tick() {
 // ---------------------------------------------------------------------------
 static bool init_d3d() {
     DXGI_SWAP_CHAIN_DESC scd{};
-    scd.BufferDesc.Width  = LOADER_W;
-    scd.BufferDesc.Height = LOADER_H;
+    scd.BufferDesc.Width  = (UINT)g_win_w;
+    scd.BufferDesc.Height = (UINT)g_win_h;
     scd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     scd.SampleDesc.Count  = 1;
     scd.BufferUsage       = DXGI_USAGE_RENDER_TARGET_OUTPUT;
@@ -5460,13 +4866,14 @@ static LRESULT CALLBACK wnd_proc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
         ScreenToClient(hw, &pt);
         // exclude close button area (top-right 36px) from drag zone
-        if (pt.y >= 0 && pt.y < DRAG_H && pt.x < LOADER_W - 36) return HTCAPTION;
+        if (pt.y >= 0 && pt.y < (int)(DRAG_H * g_ui_scale) &&
+            pt.x < g_win_w - (int)(64 * g_ui_scale)) return HTCAPTION;
         return HTCLIENT;
     }
     case WM_GETMINMAXINFO: {
         MINMAXINFO *m = (MINMAXINFO*)lp;
-        m->ptMinTrackSize = { LOADER_W, LOADER_H };
-        m->ptMaxTrackSize = { LOADER_W, LOADER_H };
+        m->ptMinTrackSize = { g_win_w, g_win_h };
+        m->ptMaxTrackSize = { g_win_w, g_win_h };
         return 0;
     }
     case WM_USER + 2: {
@@ -5597,15 +5004,37 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     wc.lpszClassName = L"NvvHciLoader";
     RegisterClassExW(&wc);
 
-    const int cx = (GetSystemMetrics(SM_CXSCREEN) - LOADER_W) / 2;
-    const int cy = (GetSystemMetrics(SM_CYSCREEN) - LOADER_H) / 2;
+    // Render at the physical pixel size of the monitor (the manifest declares
+    // PerMonitorV2 DPI awareness). Without this Windows bitmap-stretches the
+    // 640x410 window on 125%/150% displays and everything looks blurry.
+    {
+        UINT dpi = 96;
+        if (HMODULE u32 = GetModuleHandleW(L"user32.dll")) {
+            typedef UINT(WINAPI *PFN_GetDpiForSystem)(void);
+            PFN_GetDpiForSystem p = (PFN_GetDpiForSystem)GetProcAddress(u32, "GetDpiForSystem");
+            if (p) dpi = p();
+        }
+        g_ui_scale = (float)dpi / 96.0f;
+        // The authored 640x410 layout uses 7.5-13px text, which is too small to
+        // stay crisp with ImGui's unhinted glyph rasterizer on a 96 DPI screen.
+        // Never render below 1.25x: on 100% displays the loader opens at 800x512
+        // with ~10-17px glyphs; on 125%+ displays it follows the monitor DPI.
+        if (g_ui_scale < 1.25f) g_ui_scale = 1.25f;
+        if (g_ui_scale > 3.0f) g_ui_scale = 3.0f;
+        g_win_w = (int)(LOADER_W * g_ui_scale + 0.5f);
+        g_win_h = (int)(LOADER_H * g_ui_scale + 0.5f);
+        loader_log_line("[UI] dpi=%u scale=%.3f window=%dx%d", (unsigned)dpi, g_ui_scale, g_win_w, g_win_h);
+    }
+
+    const int cx = (GetSystemMetrics(SM_CXSCREEN) - g_win_w) / 2;
+    const int cy = (GetSystemMetrics(SM_CYSCREEN) - g_win_h) / 2;
 #if defined(BRASA_DIAGNOSTIC_LOADER)
     const wchar_t *window_title = L"NvvHci - Diagnostico de Leitura";
 #else
     const wchar_t *window_title = L"Brasa Cheats";
 #endif
     g_hwnd = CreateWindowExW(WS_EX_APPWINDOW, L"NvvHciLoader", window_title,
-        WS_POPUP, cx, cy, LOADER_W, LOADER_H,
+        WS_POPUP, cx, cy, g_win_w, g_win_h,
         nullptr, nullptr, hInst, nullptr);
     if (!g_hwnd) {
         cleanup_temp_payloads(false);
@@ -5630,6 +5059,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     ImGuiIO &io = ImGui::GetIO(); io.IniFilename = nullptr;
     ImGui_ImplWin32_Init(g_hwnd);
     ImGui_ImplDX11_Init(g_device, g_ctx);
+    loader_ui_load_fonts();
     set_red_theme();
     load_logo();
 
@@ -5643,7 +5073,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     // image is fully initialised, so a memory dump cannot be rebuilt.
     prot::antidump();
 
-    static const float CLEAR[4] = { 0.055f, 0.055f, 0.065f, 1.0f };
+    static const float CLEAR[4] = { 10.0f / 255.0f, 8.0f / 255.0f, 10.0f / 255.0f, 1.0f };
     MSG msg{};
     while (true) {
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {

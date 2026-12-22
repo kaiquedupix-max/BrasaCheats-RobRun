@@ -4070,7 +4070,7 @@ static int read_camera(RR_CAMERA* cam) {
             memcpy(&cam->right, buf + (RR_OFF_CAM_RIGHT - RR_OFF_CAM_POS), sizeof(RR_V3));
             memcpy(&cam->up, buf + (RR_OFF_CAM_UP - RR_OFF_CAM_POS), sizeof(RR_V3));
             cam->fov = g_fov;
-            /* In the 2026-12-18 v39 dump, m_CameraState is inline at +0x90
+            /* In the 2026-12-22 v39 dump, m_CameraState is inline at +0x90
              * and Lens.FieldOfView is at state offset 0. Read the current
              * blended lens directly; RawPosition is a different pose stage
              * and must not gate FOV updates during camera corrections. */

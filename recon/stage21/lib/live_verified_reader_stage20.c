@@ -26,18 +26,18 @@ typedef char cmd_reserved_offset_check[(offsetof(CMD, reserved) == 0x38) ? 1 : -
 #define IOCTL_READ 0x222104
 #define IOCTL_REGISTER_PID 0x222110
 #define MAX_READ 0x0FC0
-/* Regenerated for the installed ROB RUN build (2026-12-18) and its matching
-   GameAssembly.dll + global-metadata.dat (metadata 0x1CC5DF0, 30,170,608
+/* Regenerated for the installed ROB RUN build (2026-12-22) and its matching
+   GameAssembly.dll + global-metadata.dat (metadata 0x1CC7818, 30,177,304
    bytes). The header is a list of (offset,size,count) triples after
    sanity+version; the string table is triple #2. */
-#define META_SIZE 0x1CC5DF0ULL
+#define META_SIZE 0x1CC7818ULL
 /* Historical metadata layout only. Stage20 offset resolution must not read
    this guessed TypeDef table or infer a stride from it. */
 #define TYPEDEF_OFFSET 0x2F0930U
 #define TYPEDEF_STRIDE 664U
 #define TYPEDEF_COUNT 37592U
-#define STRING_OFFSET 0x11475CU
-#define STRING_SIZE 0x51F7C2U
+#define STRING_OFFSET 0x1149B4U
+#define STRING_SIZE 0x51FD84U
 #define MAX_FIELDS 512
 #define MAX_ENTITIES 8192
 #define MAX_DUMPS 64

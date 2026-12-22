@@ -98,13 +98,13 @@ static BOOL WINAPI writer_counted_device_io_control(HANDLE h, DWORD code,
 /* Defect: offsets must be refused when the running GameAssembly differs from the retained dump build. */
 #define WRITER_IOCTL_MODULES 0x22210Cu
 #define WRITER_MAX_MODULES 53u
-#define WRITER_OFFSETS_VERSION "20261218"
+#define WRITER_OFFSETS_VERSION "20261222"
 #define WRITER_EXPECTED_GAMEASSEMBLY_SHA256 \
-    "4d66edc6f5ac561e3ed59f345a90b6daacd34bc3715090a60bbec31b1525f910"
+    "ba1f6c3e1ce673a6339699d5db6721707b1417937dc07992e5f889a75f784e22"
 #define WRITER_EXPECTED_METADATA_SHA256 \
-    "d4ef898ce686d9fe9175cc2a225812d5284cdcdb2ed28abe1b6a1070700ffbd1"
+    "b5959723f2f09bd2200253ab4ff5d95482997f37e06a33ee7c35d49175fcdb70"
 #define WRITER_DUMP_REPOSITORY "local/installed-build"
-#define WRITER_DUMPED_AT "2026-12-18 11:30"
+#define WRITER_DUMPED_AT "2026-12-22 17:41"
 #define WRITER_DUMP_TOOL "Il2CppDumper-net8.0"
 #pragma pack(push,1)
 typedef struct { ULONGLONG base; ULONG size; CHAR name[64]; } WriterModuleEntry;
@@ -713,7 +713,7 @@ static int writer_runtime_module_fingerprint(LiveGameState *section)
     log_line("[OFFSETS] module GameAssembly.dll base=0x%llX image=0x%X timestamp=0x%08lX text_rva=0x%X text_size=0x%X text_sha256=%s.",
         game_assembly->base,game.image_size,game.timestamp,game.text_rva,
         game.text_size,game.text_sha256);
-    log_line("[CAM:DIAG:BUILD] GameAssembly timestamp=0x%08lX SizeOfImage=0x%X battle_model_ti=0x745E278 cmcore_ti=0x74EBFF0.",
+    log_line("[CAM:DIAG:BUILD] GameAssembly timestamp=0x%08lX SizeOfImage=0x%X battle_model_ti=0x7464430 cmcore_ti=0x74F2150.",
         game.timestamp,game.image_size);
     log_line("[OFFSETS] module UnityPlayer.dll base=0x%llX image=0x%X timestamp=0x%08lX text_rva=0x%X text_size=0x%X text_sha256=%s.",
         unity_player->base,unity.image_size,unity.timestamp,unity.text_rva,
@@ -839,13 +839,13 @@ typedef struct {
    live image. Patterns are from the installed GameAssembly; raycast patterns
    are long enough to disambiguate the repeated 32-byte PhysicsScene prefix. */
 static const WriterAcceptedSignature writer_accepted_signatures[]={
-    {0xBA10B0,"SetRotation","40534883EC40F30F10251E301B05488D542420F30F1005F92F1B05488BD9F30F1151144533C0F30F114910F30F115918488D4C2430F30F59D4F30F59CCF30F59"},
-    {0x5031E70,"ProcessActiveCamera","48897C241055488DAC2400FCFFFF4881EC00050000803DA86E8B0200488BF90F29B424F00400000F28F1752B488D0D15434602E888AD60FB488D0D41A14B02E8"},
-    {0x50322B0,"PushStateToUnityCamera","48895C24184889742420574881EC70010000803D6C6A8B0200488BDA488BF1752B488D0D189D4B02E853A960FB488D0D8C694B02E847A960FB488D0DD8774102"},
-    {0x50333B0,"OutputCamera","48895C2408574883EC20803D69598B0200488BD9752B488D0D3B6A4002E85E9860FB488D0D37084502E8529860FB488D0D8B584B02E8469860FBC60539598B02"},
-    {0x58B7800,"Transform.get_position","48895C2410574883EC20803D7F9E030200488BFA488BD97513488D0D6886C501E80B54D8FAC605649E03020133C04889038943084885FF74524889742430488B"},
-    {0x407D210,"PhysicsRaycaster.Raycast","4C8BDC49895B0849896B10498973185741544155415641574881EC80000000488BBC24F8000000498BF10F29742470498BE8488BDA4C8BF14885FF0F846C0100"},
-    {0x41A5720,"PhysicsSceneModel.Raycast","48895C240848896C24104889742418574883EC60803DEEB1730300498BF9498BF0488BEA488BD97513488D0DB8993603E8DB7449FCC605CDB17303014C8B4328"}
+    {0xBA10B0,"SetRotation","40534883EC40F30F10251E801B05488D542420F30F1005F97F1B05488BD9F30F1151144533C0F30F114910F30F115918488D4C2430F30F59D4F30F59CCF30F59"},
+    {0x5036780,"ProcessActiveCamera","48897C241055488DAC2400FCFFFF4881EC00050000803D388A8B0200488BF90F29B424F00400000F28F1752B488D0DB55B4602E8D86460FB488D0D91B94B02E8"},
+    {0x5036BC0,"PushStateToUnityCamera","48895C24184889742420574881EC70010000803DFC858B0200488BDA488BF1752B488D0D68B54B02E8A36060FB488D0D5C834B02E8976060FB488D0DA8A74102"},
+    {0x5037CC0,"OutputCamera","48895C2408574883EC20803DF9748B0200488BD9752B488D0D8B824002E8AE4F60FB488D0D9F384502E8A24F60FB488D0D5B724B02E8964F60FBC605C9748B02"},
+    {0x58BC110,"Transform.get_position","48895C2410574883EC20803D0FBA030200488BFA488BD97513488D0DB8BEC501E85B0BD8FAC605F4B903020133C04889038943084885FF74524889742430488B"},
+    {0x407EBE0,"PhysicsRaycaster.Raycast","4C8BDC49895B0849896B10498973185741544155415641574881EC80000000488BBC24F8000000498BF10F29742470498BE8488BDA4C8BF14885FF0F846C0100"},
+    {0x41A70F0,"PhysicsSceneModel.Raycast","48895C240848896C24104889742418574883EC60803DA6FC730300498BF9498BF0488BEA488BD97513488D0DE8E33603E86B5B49FCC60585FC7303014C8B4328"}
 };
 
 static int writer_match_hex_signature(ULONGLONG address,const char *hex)
@@ -1190,10 +1190,10 @@ static int writer_validate_current_dump_typeinfo(char failed_hop[96])
 {
     typedef struct { ULONG rva; const char *name; } DumpTypeInfo;
     static const DumpTypeInfo entries[]={
-        {0x745E278U,"BattleModel"},
-        {0x745AFA0U,"BattleEntitiesUpdater"},
-        {0x7456DA8U,"BattleCharacterSlotModel"},
-        {0x74EBFF0U,"CinemachineCore"}
+        {0x7464430U,"BattleModel"},
+        {0x7461120U,"BattleEntitiesUpdater"},
+        {0x745CF08U,"BattleCharacterSlotModel"},
+        {0x74F2150U,"CinemachineCore"}
     };
     if(failed_hop) failed_hop[0]=0;
     writer_dump_typeinfo_valid=0;
@@ -12698,7 +12698,7 @@ static void writer_log_active_brains(void)
     static ULONG last_count;
     ULONGLONG now=GetTickCount64();
     if(last_log_ms&&now-last_log_ms<250) return;
-    const ULONG core_rva=0x74EBFF0U;
+    const ULONG core_rva=0x74F2150U;
     ULONGLONG core=writer_dump_typeinfo_classes[3];
     /* Lazy fallback: TypeInfo might be unloaded at startup; use runtime class lookup */
     if(!core) {
@@ -12818,7 +12818,7 @@ static void writer_log_phase0_identity(void)
     static ULONGLONG last_base;
     if(!writer_game_assembly_base||
         last_base==writer_game_assembly_base) return;
-    const ULONG battle_rva=0x745E278U,core_rva=0x74EBFF0U;
+    const ULONG battle_rva=0x7464430U,core_rva=0x74F2150U;
     ULONGLONG current_battle=0,current_core=0;
     char current_battle_name[96]="?",current_core_name[96]="?";
     int battle_ok=read_u64(writer_game_assembly_base+battle_rva,
