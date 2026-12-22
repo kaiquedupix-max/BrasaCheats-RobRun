@@ -1246,10 +1246,14 @@ void rr_aimbot_tick(unsigned snapshot_seq, DWORD snapshot_at,
 
     /* Button re-press while driver SM is unhealthy: force REARMING so the
      * first inject of the new aim session is not silently refused by the
-     * DEAD backoff timer. */
+     * DEAD backoff timer. UNPROBED has no failed state to recover: toggling
+     * focus there is a no-op and can cancel the first in-flight probe. */
     if (held_rising && focused) {
         const char* st = rr_drv_inject_state_name();
-        if (st[0] != 'V') {
+        const int rearmable =
+            strcmp(st, "DEAD") == 0 || strcmp(st, "REARMING") == 0 ||
+            strcmp(st, "DEGRADED") == 0 || strcmp(st, "NO_DRIVER") == 0;
+        if (rearmable) {
             rr_drv_set_inject_focused(0);
             rr_drv_set_inject_focused(1);
             aimlogf("force-rearm reason=button-press state-was=%s", st);
@@ -1257,18 +1261,20 @@ void rr_aimbot_tick(unsigned snapshot_seq, DWORD snapshot_at,
         }
     }
 
-    /* Recovery guard: while the aim key is held and the SM is not healthy,
+    /* Recovery guard: while the aim key is held and the SM is unhealthy,
      * re-arm through the focus toggle every ~400 ms so a transient resolver
-     * outage recovers without releasing the button. VERIFIED is healthy;
-     * BUILD_MISMATCH and NO_DRIVER are terminal. */
+     * outage recovers without releasing the button. Only states that the
+     * refocus handler actually re-arms are eligible: VERIFIED has nothing to
+     * recover, UNPROBED is the normal pre-first-inject gate and must not be
+     * disturbed, and BUILD_MISMATCH/NO_DRIVER are terminal. */
     {
         static DWORD last_auto_rearm;
         static DWORD last_auto_rearm_log;
         const char* st = rr_drv_inject_state_name();
-        const int unhealthy = strcmp(st, "VERIFIED") != 0 &&
-            strcmp(st, "BUILD_MISMATCH") != 0 &&
-            strcmp(st, "NO_DRIVER") != 0;
-        if (held && focused && b && !b->menu_open && unhealthy &&
+        const int rearmable =
+            strcmp(st, "DEAD") == 0 || strcmp(st, "REARMING") == 0 ||
+            strcmp(st, "DEGRADED") == 0 || strcmp(st, "NO_DRIVER") == 0;
+        if (held && focused && b && !b->menu_open && rearmable &&
             (DWORD)(now - last_auto_rearm) >= 400u) {
             last_auto_rearm = now;
             rr_drv_set_inject_focused(0);
@@ -1325,10 +1331,13 @@ void rr_aimbot_tick(unsigned snapshot_seq, DWORD snapshot_at,
     DWORD elapsed = now - last_update;
     if (snapshot_seq == last_snapshot || elapsed < 8u) return;
     /* A focus/background pause is not a giant servo timestep. Start the
-     * reacquired aim session with one normal-sized step, not a stale delta. */
+     * reacquired aim session with one normal-sized step, not a stale delta.
+     * The first tick after process start has last_update == 0 and would log
+     * the uptime as a fake stale_elapsed; it still uses the normal step. */
     if (elapsed > 80u) {
-        aimlogf("aim-time-reset stale_elapsed=%lu use=8ms",
-                (unsigned long)elapsed);
+        if (last_update != 0)
+            aimlogf("aim-time-reset stale_elapsed=%lu use=8ms",
+                    (unsigned long)elapsed);
         elapsed = 8u;
         steer.carry_x = steer.carry_y = 0.0f;
     }

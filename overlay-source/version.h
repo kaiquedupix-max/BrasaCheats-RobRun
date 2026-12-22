@@ -3,8 +3,9 @@
  * Updated by tools/bump_version.ps1 â€” do not edit manually. */
 #ifndef RR_VERSION_H
 #define RR_VERSION_H
-#define RR_VERSION "1.0.206"
+#define RR_VERSION "1.0.207"
 #endif
+
 
 
 
