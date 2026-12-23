@@ -1,4 +1,6 @@
-/* Standalone owned-window test: no game, driver, hooks or input. */
+/* Standalone owned-window test: no game, driver, hooks or input.
+ * Capture-exclusion affinity is disabled by design (EAC flags it), so the
+ * helper must always report disabled and leave the window at WDA_NONE. */
 #include "rr_capture.h"
 #include <stdio.h>
 
@@ -12,15 +14,15 @@ int main(void) {
 #define CHECK(condition, label) do { int ok = !!(condition); \
     printf("[%s] %s\n", ok ? "PASS" : "FAIL", label); failures += !ok; } while (0)
     CHECK(rr_capture_update(window, 0, &state) == 0 &&
-        GetWindowDisplayAffinity(window, &actual) && actual == WDA_NONE, "off restores normal capture");
-    CHECK(rr_capture_update(window, 1, &state) == 1 &&
-        GetWindowDisplayAffinity(window, &actual) && actual == WDA_EXCLUDEFROMCAPTURE,
-        "on requests and verifies exact exclusion value");
-    CHECK(rr_capture_update(window, 1, &state) == 1, "unchanged setting stays enabled");
+        GetWindowDisplayAffinity(window, &actual) && actual == WDA_NONE, "off leaves normal capture");
+    CHECK(rr_capture_update(window, 1, &state) == 0 &&
+        GetWindowDisplayAffinity(window, &actual) && actual == WDA_NONE,
+        "on never sets WDA_EXCLUDEFROMCAPTURE");
+    CHECK(rr_capture_update(window, 1, &state) == 0, "unchanged setting stays disabled");
     CHECK(rr_capture_update(window, 0, &state) == 0 &&
-        GetWindowDisplayAffinity(window, &actual) && actual == WDA_NONE, "disable restores capture");
-    CHECK(rr_capture_update(NULL, 1, &invalid) == -1, "invalid window reports failure");
-    CHECK(rr_capture_update(window, 0, &invalid) == 0, "changed request recovers from failure");
+        GetWindowDisplayAffinity(window, &actual) && actual == WDA_NONE, "disable leaves capture normal");
+    CHECK(rr_capture_update(NULL, 1, &invalid) == 0, "NULL window is harmless no-op");
+    CHECK(rr_capture_update(window, 0, &invalid) == 0, "changed request stays disabled");
     DestroyWindow(window);
     printf("No game process accessed. Discord not tested.\n");
     return failures ? 1 : 0;

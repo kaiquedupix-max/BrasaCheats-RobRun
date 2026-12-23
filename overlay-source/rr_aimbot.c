@@ -948,19 +948,24 @@ static int aimbot_move_mouse(int dx, int dy, AIM_MOVE_COUNTS* counts) {
 
 /* --- Adaptive calibration ------------------------------------------------ */
 
-/* A single queued packet's camera rotation is observed over several ticks
- * (game/render pipeline latency), while consecutive packets overlap in any
- * two-frame window. The old estimator compared a two-frame yaw delta against
- * one frame's counts, so the sample swung by 2-3x whenever the aimbot was
- * moving steadily and repeatedly tripped the out-of-band reseed path.
+/* A single queued packet's camera rotation shows up in the camera snapshot
+ * several ticks later (queue -> driver -> game frame -> overlay snapshot).
+ * The fixed pipeline lag is only an estimate: while the servo is still
+ * converging or the target is accelerating, counts decay or grow across the
+ * window, so a one-tick lag misalignment multiplies the ratio by e^(dt/tau)
+ * -- with the default smoothing time constant (~17 ms) and an 8 ms tick that
+ * is ~1.6x per tick, which is why prod logs showed repeated 2-4x cpr reseeds
+ * and aa_aim_cal swinging between 330 and 900 in a single session.
  *
- * Instead, sum counts and yaw over the same long window with a fixed pipeline
- * lag. Boundary misalignment is at most one frame out of twelve and only
- * unidirectional movement is accepted, which makes the ratio stable enough
- * to converge aa_aim_cal instead of thrashing it. */
-#define CAL_WIN_FRAMES  12
+ * The lag cancels out completely during steady tracking, where both counts
+ * per tick and camera yaw rate are constant. So only steady windows are
+ * accepted: a long (24-tick) window, unidirectional counts with no sign
+ * flips, first- and second-half count totals within 30%, no per-tick count
+ * spike above 1.6x the mean, and a minimum total rotation. Transients are
+ * skipped instead of corrupting the estimate. */
+#define CAL_WIN_FRAMES  24
 #define CAL_PIPE_LAG    2
-#define CAL_RING_SLOTS  16
+#define CAL_RING_SLOTS  32
 #define CAL_RING_AT(idx) \
     ring[(((idx) % CAL_RING_SLOTS) + CAL_RING_SLOTS) % CAL_RING_SLOTS]
 
@@ -1048,8 +1053,11 @@ static void aimbot_adapt_cal(int consumed_mx, int consumed_path,
         if (dt < 4u || dt > 40u) return;
     }
 
-    /* Camera yaw rotation across the whole window, unwrapped step by step. */
+    /* Camera yaw rotation across the whole window, unwrapped step by step.
+     * A reversal while counts keep one sign means external camera motion
+     * (recoil, vehicle, cutscene): skip the window. */
     float d_yaw = 0.0f;
+    int yaw_reversed = 0;
     const AIM_CAL_FRAME* prev = &CAL_RING_AT(head - CAL_WIN_FRAMES);
     for (int k = CAL_WIN_FRAMES - 1; k >= 0; --k) {
         const AIM_CAL_FRAME* cur = &CAL_RING_AT(head - k);
@@ -1057,28 +1065,63 @@ static void aimbot_adapt_cal(int consumed_mx, int consumed_path,
         if (d > 3.14159265f) d -= 6.28318530f;
         if (d < -3.14159265f) d += 6.28318530f;
         d_yaw += d;
+        if (fabsf(d) > 0.002f)
+            yaw_reversed = 1;
         prev = cur;
+    }
+    if (yaw_reversed && fabsf(d_yaw) >= 0.03f) {
+        /* Re-check direction consistency against the net rotation below. */
+        prev = &CAL_RING_AT(head - CAL_WIN_FRAMES);
+        for (int k = CAL_WIN_FRAMES - 1; k >= 0; --k) {
+            const AIM_CAL_FRAME* cur = &CAL_RING_AT(head - k);
+            float d = cur->yaw - prev->yaw;
+            if (d > 3.14159265f) d -= 6.28318530f;
+            if (d < -3.14159265f) d += 6.28318530f;
+            if (fabsf(d) > 0.002f && ((d > 0.0f) != (d_yaw > 0.0f)))
+                return;
+            prev = cur;
+        }
     }
 
     /* Counts drained over the same window, shifted by the pipeline lag. */
     int sum_mx = 0, abs_mx = 0, counts_ok = 1;
+    int max_abs_mx = 0;
+    int older_half = 0, newer_half = 0;
     const AIM_CAL_FRAME* fov_old =
         &CAL_RING_AT(head - (CAL_PIPE_LAG + CAL_WIN_FRAMES - 1));
     for (int k = CAL_PIPE_LAG; k < CAL_PIPE_LAG + CAL_WIN_FRAMES; ++k) {
         const AIM_CAL_FRAME* c = &CAL_RING_AT(head - k);
+        const int amx = c->mx < 0 ? -c->mx : c->mx;
         sum_mx += c->mx;
-        abs_mx += c->mx < 0 ? -c->mx : c->mx;
+        abs_mx += amx;
+        if (amx > max_abs_mx) max_abs_mx = amx;
+        if (k >= CAL_PIPE_LAG + CAL_WIN_FRAMES / 2)
+            older_half += amx;
+        else
+            newer_half += amx;
         if (c->mx != 0 && c->path != 2 /* INJECT_BUFFERED */)
             counts_ok = 0;
     }
     if (!counts_ok) return;
     if (fabsf(fov_deg - fov_old->fov) > 2.0f) return;
-    if (abs_mx < 30 || (sum_mx < 0 ? -sum_mx : sum_mx) < 30) return;
+    if (abs_mx < 160 || (sum_mx < 0 ? -sum_mx : sum_mx) < 160) return;
 
-    /* Mostly one direction: cancellation would amplify noise. */
-    if ((sum_mx < 0 ? -sum_mx : sum_mx) * 100 < abs_mx * 60) return;
-    if (fabsf(d_yaw) < 0.03f) return;
+    /* Unidirectional counts only: any cancellation would amplify noise. */
+    if ((sum_mx < 0 ? -sum_mx : sum_mx) != abs_mx) return;
+    if (fabsf(d_yaw) < 0.05f) return;
     if ((sum_mx > 0) != (d_yaw > 0.0f)) return;
+
+    /* Steady tracking only: counts must be consistent between the older and
+     * newer halves of the window and have no spike much larger than the
+     * window mean. Transients (initial convergence, target switch, lock
+     * loss, acceleration) fail these gates and are silently skipped. */
+    if (older_half <= 0 || newer_half <= 0) return;
+    if (older_half * 100 < newer_half * 70 ||
+        newer_half * 100 < older_half * 70) return;
+    {
+        const float mean_abs = (float)abs_mx / (float)CAL_WIN_FRAMES;
+        if ((float)max_abs_mx > mean_abs * 1.6f + 4.0f) return;
+    }
 
     const float sample = (float)(sum_mx < 0 ? -sum_mx : sum_mx) /
                          fabsf(d_yaw);

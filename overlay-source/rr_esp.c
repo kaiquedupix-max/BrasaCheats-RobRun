@@ -132,15 +132,15 @@ static volatile LONG g_present_retry;
 static volatile LONG g_game_ok = 0;
 static int g_show_footer = 1;   /* status line: useful while probing, hide once it works */
 
-/* Hotkeys can arrive through WM_HOTKEY, Raw Input, a low-level hook or
- * GetAsyncKeyState polling. Each source is logged to distinguish missing
- * input from a failed action. Held-key state and a debounce interval combine
- * duplicate deliveries into one action.
+/* Hotkeys can arrive through WM_HOTKEY, Raw Input or GetAsyncKeyState polling.
+ * No WH_KEYBOARD_LL hook is installed: EAC's 12/18/2026 audit treats
+ * low-level keyboard hooks as an input-tampering surface. Each source is
+ * logged to distinguish missing input from a failed action. Held-key state
+ * and a debounce interval combine duplicate deliveries into one action.
  */
 static int g_hk_menu = 0, g_hk_quit = 0;
-/* Menu hotkey VK passed by the loader via --menu-key=XX; falls back to INSERT. */
+/* Menu hotkey VK passed by the loader via --hk=XX; falls back to INSERT. */
 static int g_menu_vk = VK_INSERT;
-static HHOOK g_kb_hook = NULL;
 static DWORD g_hk_last[4] = { 0, 0, 0, 0 };
 /* 1 while the physical key is held. Set when a press is acted on, cleared by
  * the release. This is what makes a held key one action instead of a stream. */
@@ -180,7 +180,7 @@ static int overlay_instance_acquire(void) {
     if (enumeration_error != ERROR_NO_MORE_FILES) return -1;
 
     HANDLE mutex = CreateMutexW(NULL, TRUE,
-        L"Local\\NvvHci.OverlaySession");
+        L"Local\\BrsOverlaySession_7C1D");
     if (!mutex) return -1;
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         CloseHandle(mutex);
@@ -257,26 +257,6 @@ static void hk_deliver(int id, const char* src) {
     }
     hklogf("key id=%d src=%s act (age=%lu)", id, src, (unsigned long)age);
     hk_action(id);
-}
-
-/* Low-level hook: catches the key even when another process (the game) owns
- * the foreground and even when RegisterHotKey was refused. */
-
-static LRESULT CALLBACK kb_hook_proc(int code, WPARAM w, LPARAM l) {
-    if (code == HC_ACTION) {
-        const KBDLLHOOKSTRUCT* k = (const KBDLLHOOKSTRUCT*)l;
-        if (w == WM_KEYDOWN || w == WM_SYSKEYDOWN) {
-            int id = vk_to_id((int)k->vkCode);
-            if (id) PostMessageA(g_hwnd, WM_APP + 2, (WPARAM)id, 0);
-        } else if (w == WM_KEYUP || w == WM_SYSKEYUP) {
-            /* The release is what separates a real second press from the
-             * auto-repeat stream a held key produces. Without it, holding
-             * INSERT would repeatedly toggle the menu. */
-            int id = vk_to_id((int)k->vkCode);
-            if (id) PostMessageA(g_hwnd, WM_APP + 3, (WPARAM)id, 0);
-        }
-    }
-    return CallNextHookEx(NULL, code, w, l);
 }
 
 static int game_focused(void) {
@@ -942,17 +922,10 @@ static uint64_t frame_signature(void) {
 #undef MIXB
     return h;
 }
-static int KeyPressed(int vk, int* was) {
-    int down = (GetAsyncKeyState(vk) & 0x8000) != 0;
-    int hit = down && !*was;
-    *was = down;
-    return hit;
-}
-
 static DWORD WINAPI RenderThread(LPVOID p) {
     (void)p;
     timeBeginPeriod(1);
-    int k_ins = 0, k_end = 0;
+    int k_menu = 0, k_end = 0;
     uint64_t last_sig = 0;
     DWORD last_post = 0;
     unsigned copied_snapshot = ~0u;
@@ -962,11 +935,22 @@ static DWORD WINAPI RenderThread(LPVOID p) {
     for (;;) {
         if (InterlockedCompareExchange(&g_quit, 0, 0)) break;
 
-        if (KeyPressed(VK_INSERT, &k_ins))
-            PostMessageA(g_hwnd, WM_APP + 2, 1, 0);
-        if (KeyPressed(VK_END, &k_end)) {
-            PostMessageA(g_hwnd, WM_APP + 2, 2, 0);
-            break;
+        /* Polling is the no-hook fallback for keys another app already
+         * registered with RegisterHotKey. Use the configured menu key and
+         * report releases so a held key does not re-fire after the timeout. */
+        {
+            int menu_down = (GetAsyncKeyState(g_menu_vk) & 0x8000) != 0;
+            if (menu_down && !k_menu)
+                PostMessageA(g_hwnd, WM_APP + 2, 1, 0);
+            if (!menu_down && k_menu)
+                PostMessageA(g_hwnd, WM_APP + 3, 1, 0);
+            k_menu = menu_down;
+            int end_down = (GetAsyncKeyState(VK_END) & 0x8000) != 0;
+            if (end_down && !k_end)
+                PostMessageA(g_hwnd, WM_APP + 2, 2, 0);
+            if (!end_down && k_end)
+                PostMessageA(g_hwnd, WM_APP + 3, 2, 0);
+            k_end = end_down;
         }
 
         /* publish a render snapshot */
@@ -1071,10 +1055,10 @@ static LRESULT CALLBACK OverlayProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_HOTKEY:
         hk_deliver((int)w, "hotkey");
         return 0;
-    case WM_APP + 2:                      /* from the low-level hook */
-        hk_deliver((int)w, "hook");
+    case WM_APP + 2:                      /* from the polled hotkey fallback */
+        hk_deliver((int)w, "poll");
         return 0;
-    case WM_APP + 3:                      /* key released (low-level hook) */
+    case WM_APP + 3:                      /* key released (polled fallback) */
         hk_release((int)w);
         return 0;
     case WM_INPUT: {
@@ -1571,26 +1555,14 @@ static int run_probe(void) {
 
 /* Input test. */
 
-/* --inputtest logs events from the same low-level keyboard hook used by
- * the overlay. Compare this log with the hotkey log to narrow down where
+/* --inputtest polls the hotkey and modifier state without installing any
+ * keyboard hook. Compare this log with the hotkey log to narrow down where
  * input delivery or action handling fails.
  */
-static LRESULT CALLBACK inputtest_proc(int code, WPARAM w, LPARAM l) {
-    if (code == HC_ACTION && (w == WM_KEYDOWN || w == WM_SYSKEYDOWN)) {
-        const KBDLLHOOKSTRUCT* k = (const KBDLLHOOKSTRUCT*)l;
-        out("key vk=0x%02X %s ctrl=%d\n", (unsigned)k->vkCode,
-            vk_to_id((int)k->vkCode) ? "<hotkey>" : "",
-            (GetAsyncKeyState(VK_CONTROL) & 0x8000) ? 1 : 0);
-    }
-    return CallNextHookEx(NULL, code, w, l);
-}
-
 static int run_inputtest(int seconds) {
     if (seconds <= 0) seconds = 30;
     out("input test: %d s, press INSERT / END ...\n", seconds);
-    HHOOK h = SetWindowsHookExW(WH_KEYBOARD_LL, inputtest_proc, GetModuleHandleW(NULL), 0);
-    out("low-level hook: %s\n", h ? "installed" : "FAILED");
-    if (!h) return 1;
+    int menu_was = 0, end_was = 0, ctrl_was = 0;
     DWORD end = GetTickCount() + (DWORD)seconds * 1000;
     while (GetTickCount() < end) {
         MSG m;
@@ -1598,9 +1570,20 @@ static int run_inputtest(int seconds) {
             TranslateMessage(&m);
             DispatchMessage(&m);
         }
+        int menu_down = (GetAsyncKeyState(g_menu_vk) & 0x8000) != 0;
+        int end_down = (GetAsyncKeyState(VK_END) & 0x8000) != 0;
+        int ctrl_down = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+        if (menu_down && !menu_was)
+            out("key vk=0x%02X <hotkey> ctrl=%d\n", (unsigned)g_menu_vk, ctrl_down);
+        if (end_down && !end_was)
+            out("key vk=0x%02X <hotkey> ctrl=%d\n", (unsigned)VK_END, ctrl_down);
+        if (ctrl_down != ctrl_was)
+            out("ctrl=%d\n", ctrl_down);
+        menu_was = menu_down;
+        end_was = end_down;
+        ctrl_was = ctrl_down;
         Sleep(10);
     }
-    UnhookWindowsHookEx(h);
     out("input test done\n");
     return 0;
 }
@@ -3146,14 +3129,16 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmd, int nShow) {
     memset(&wc, 0, sizeof(wc));
     wc.lpfnWndProc = OverlayProc;
     wc.hInstance = hInst;
-    wc.lpszClassName = "NvvHciOverlay";
+    /* Do not reuse the driver's device/service name in window class or title:
+     * EAC's 12/18/2026 audit correlates overlay windows with kernel drivers. */
+    wc.lpszClassName = "BrsOverlaySurface";
     wc.hCursor = LoadCursor(NULL, IDC_ARROW);
     RegisterClassA(&wc);
 
     g_hwnd = CreateWindowExA(
         WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE |
         WS_EX_TOOLWINDOW,
-        "NvvHciOverlay", "NvvHci", WS_POPUP, 0, 0, 1, 1,
+        "BrsOverlaySurface", "", WS_POPUP, 0, 0, 1, 1,
         NULL, NULL, hInst, NULL);
     if (!g_hwnd) return 4;
 
@@ -3190,18 +3175,17 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmd, int nShow) {
      * covers the keys another application already registered. */
     g_hk_menu = RegisterHotKey(g_hwnd, 1, MOD_NOREPEAT, g_menu_vk) ? 1 : 0;
     g_hk_quit = RegisterHotKey(g_hwnd, 2, MOD_NOREPEAT, VK_END) ? 1 : 0;
-    g_kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, kb_hook_proc, GetModuleHandleW(NULL), 0);
     if (!mode_menu && !mode_demo) { sync_game_window(); SetTimer(g_hwnd, 18, 500, NULL); }
     int raw_ok = raw_input_on();
     br_menu_set_raw_wheel(raw_ok);
-    hklogf("init menu_key=0x%02X(%s) hk_menu=%d END=%d llhook=%d rawinput=%d",
+    hklogf("init menu_key=0x%02X(%s) hk_menu=%d END=%d rawinput=%d",
            g_menu_vk,
            g_menu_vk == VK_INSERT ? "Insert" :
            g_menu_vk == VK_DELETE ? "Delete" :
            g_menu_vk == VK_HOME   ? "Home"   :
            g_menu_vk == VK_PRIOR  ? "PgUp"   :
            g_menu_vk == VK_NEXT   ? "PgDn"   : "custom",
-           g_hk_menu, g_hk_quit, g_kb_hook ? 1 : 0, raw_ok);
+           g_hk_menu, g_hk_quit, raw_ok);
 
     if (!mode_menu) g_read_thread = CreateThread(NULL, 0, ReadThread, NULL, 0, NULL);
     if (!mode_menu) g_render_thread = CreateThread(NULL, 0, RenderThread, NULL, 0, NULL);

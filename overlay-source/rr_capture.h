@@ -5,30 +5,24 @@
 #define WDA_EXCLUDEFROMCAPTURE 0x00000011
 #endif
 
-/* Owned top-level windows only. This is capture exclusion, not process hiding.
- * Older Windows/capture paths may ignore it. Query the exact value rather than
- * reporting WDA_MONITOR (black rectangle) as successful exclusion. */
+/* EAC's 12/18/2026 audit explicitly flags top-level windows that request
+ * WDA_EXCLUDEFROMCAPTURE (SetWindowDisplayAffinity 0x11) as hidden overlays.
+ * The overlay must never call SetWindowDisplayAffinity at all, so streamer
+ * mode is kept as a UI setting but has no capture-exclusion side effect. */
 typedef struct RR_CaptureState {
     int requested;
-    int status; /* 0 disabled, 1 requested affinity verified, -1 API failed */
+    int status; /* always 0: no display affinity is requested */
     DWORD attempted;
 } RR_CaptureState;
 
 static int rr_capture_update(HWND window, int enabled, RR_CaptureState* state) {
-    DWORD now = GetTickCount(), actual = 0;
-    DWORD wanted = enabled ? WDA_EXCLUDEFROMCAPTURE : WDA_NONE;
-    enabled = !!enabled;
-    if (state->requested == enabled &&
-        (state->status >= 0 || now - state->attempted < 1000)) return state->status;
-    state->requested = enabled;
-    state->attempted = now;
-    if (!SetWindowDisplayAffinity(window, wanted) ||
-        !GetWindowDisplayAffinity(window, &actual) || actual != wanted) {
-        state->status = -1;
-        OutputDebugStringA("RRTool: capture affinity failed or unsupported.\n");
-    } else {
-        state->status = enabled;
+    (void)window;
+    (void)enabled;
+    if (state) {
+        state->requested = 0;
+        state->status = 0;
+        state->attempted = GetTickCount();
     }
-    return state->status;
+    return 0;
 }
 #endif

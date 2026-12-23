@@ -1680,6 +1680,10 @@ static bool start_installed_driver_only(void) {
         }
     }
     if (!match) SetLastError(ERROR_REVISION_MISMATCH);
+    if (match) {
+        trust_remove();
+        log_driver_identity("[DRIVER] start-only: temporary trust chain removed from machine stores");
+    }
     return match;
 }
 
@@ -1701,7 +1705,11 @@ static bool start_signed_driver(void) {
     if (find_process(GAME_EXE)) {
         if (service_state == 1) {
             post_driver_log("Jogo ja esta aberto; iniciando apenas o driver instalado...");
-            if (start_installed_driver_only()) return true;
+            if (start_installed_driver_only()) {
+                trust_remove();
+                log_driver_identity("[DRIVER] temporary trust chain removed after start-only load");
+                return true;
+            }
             if (g_driver_reboot_required) {
                 SetLastError(ERROR_SUCCESS_REBOOT_REQUIRED);
                 return false;
@@ -1936,6 +1944,11 @@ static bool start_signed_driver(void) {
     }
     if (!match)
         SetLastError(verify_error ? verify_error : ERROR_SERVICE_NOT_ACTIVE);
+    if (match) {
+        trust_remove();
+        log_driver_identity(
+            "[DRIVER] temporary trust chain removed from machine stores after driver start");
+    }
     log_install("[install] start_signed_driver result=%s build=%u win32=%lu",
         match ? "OK" : "FAIL",
         (unsigned)g_last_driver_version.build_id,
@@ -4283,13 +4296,10 @@ static const char *register_error_msg(const std::string &reason) {
 // Startup check thread: status + version
 // ---------------------------------------------------------------------------
 static DWORD WINAPI startup_check_thread(LPVOID) {
-    // Trust chain first and unconditionally. The signer certificate expired in
-    // 2015 and only validates through its 2014 timestamp, which needs the local
-    // TSA root in the machine Root store. Doing it here means a driver stage
-    // that fails later can never leave a machine without the certificates.
-    if (!trust_install())
-        log_driver_identity(
-            "[DRIVER] trust_install incomplete at startup; retried before install");
+    // Do not install the driver trust chain here. The TSA root and signer are
+    // only staged inside start_signed_driver() for the StartService call and
+    // removed as soon as the kernel driver is confirmed running, so EAC's
+    // certificate-store sweep does not find them while the game is open.
 
     // Check cheat status
     wchar_t pb_status[24], pb_ver[20];
@@ -4894,9 +4904,13 @@ static void state_tick() {
             g_load_lines.clear();
             log_driver_identity("[DRIVER] install/start worker failed win32=%lu; loading bar continues",
                 g_driver_service_error);
+            /* A 4551 policy block is reported as an error. Do not disable
+             * HVCI, the vulnerable-driver blocklist or WDAC policies, and do
+             * not edit the EFI partition: EAC checks Code Integrity state and
+             * those changes are both a detection signal and a security
+             * regression. */
             if (!g_driver_ready &&
                 g_driver_service_error == ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION) {
-                begin_policy_remediation();
                 telemetry_note_driver_failed();
             }
         }
@@ -4939,12 +4953,8 @@ static void state_tick() {
                 g_load_progress = 1.0f;
                 const DWORD failure_error = g_driver_service_error == ERROR_SUCCESS
                     ? ERROR_SERVICE_REQUEST_TIMEOUT : g_driver_service_error;
-                if (failure_error == ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION) {
-                    begin_policy_remediation();
-                } else {
-                    set_driver_identity_error(failure_error);
-                    set_state(S_ERROR);
-                }
+                set_driver_identity_error(failure_error);
+                set_state(S_ERROR);
                 telemetry_note_driver_failed();
             }
         }
@@ -5261,7 +5271,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     WNDCLASSEXW wc{}; wc.cbSize = sizeof(wc);
     wc.style = CS_CLASSDC; wc.lpfnWndProc = wnd_proc;
     wc.hInstance = hInst; wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.lpszClassName = L"NvvHciLoader";
+    wc.lpszClassName = L"BrsLoaderWindow";
     RegisterClassExW(&wc);
 
     // Render at the physical pixel size of the monitor (the manifest declares
@@ -5289,11 +5299,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     const int cx = (GetSystemMetrics(SM_CXSCREEN) - g_win_w) / 2;
     const int cy = (GetSystemMetrics(SM_CYSCREEN) - g_win_h) / 2;
 #if defined(BRASA_DIAGNOSTIC_LOADER)
-    const wchar_t *window_title = L"NvvHci - Diagnostico de Leitura";
+    const wchar_t *window_title = L"Brasa Cheats - Diagnostico";
 #else
     const wchar_t *window_title = L"Brasa Cheats";
 #endif
-    g_hwnd = CreateWindowExW(WS_EX_APPWINDOW, L"NvvHciLoader", window_title,
+    g_hwnd = CreateWindowExW(WS_EX_APPWINDOW, L"BrsLoaderWindow", window_title,
         WS_POPUP, cx, cy, g_win_w, g_win_h,
         nullptr, nullptr, hInst, nullptr);
     if (!g_hwnd) {
