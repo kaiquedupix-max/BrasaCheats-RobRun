@@ -758,7 +758,7 @@ static DWORD WINAPI ReadThread(LPVOID p) {
         /* Check the image signature for attachment liveness. Three failed checks
          * trigger reattachment while tolerating a brief read failure.
          */
-        if ((tick % 20) == 0) {
+        if ((tick % 20) == 0 && g_rr_pid) {
             uint8_t mz[2];
             uint64_t img = rr_image_base();
             if (img && rr_read(img, mz, sizeof(mz))) {

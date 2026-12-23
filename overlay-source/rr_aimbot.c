@@ -948,40 +948,59 @@ static int aimbot_move_mouse(int dx, int dy, AIM_MOVE_COUNTS* counts) {
 
 /* --- Adaptive calibration ------------------------------------------------ */
 
+/* A single queued packet's camera rotation is observed over several ticks
+ * (game/render pipeline latency), while consecutive packets overlap in any
+ * two-frame window. The old estimator compared a two-frame yaw delta against
+ * one frame's counts, so the sample swung by 2-3x whenever the aimbot was
+ * moving steadily and repeatedly tripped the out-of-band reseed path.
+ *
+ * Instead, sum counts and yaw over the same long window with a fixed pipeline
+ * lag. Boundary misalignment is at most one frame out of twelve and only
+ * unidirectional movement is accepted, which makes the ratio stable enough
+ * to converge aa_aim_cal instead of thrashing it. */
+#define CAL_WIN_FRAMES  12
+#define CAL_PIPE_LAG    2
+#define CAL_RING_SLOTS  16
+#define CAL_RING_AT(idx) \
+    ring[(((idx) % CAL_RING_SLOTS) + CAL_RING_SLOTS) % CAL_RING_SLOTS]
+
+typedef struct {
+    float yaw;
+    float fov;
+    int mx;
+    int path;
+    unsigned attempted;
+    unsigned consumed;
+    DWORD at;
+} AIM_CAL_FRAME;
+
 static void aimbot_adapt_cal(int consumed_mx, int consumed_path,
                              const RR_CAMERA* camera,
                              int vw, int vh, float fov_deg,
                              unsigned frame_attempted, unsigned frame_consumed) {
-    static RR_V3 fwd_buf[3];
-    static int consumed_mx_buf[3];
-    static int path_buf[3];
-    static unsigned attempts_buf[3];
-    static unsigned consumed_buf[3];
-    static DWORD time_buf[3];
-    static int head = 0;
-    static int valid = 0;
+    static AIM_CAL_FRAME ring[CAL_RING_SLOTS];
+    static int head = -1;
+    static int count = 0;
     static float cpr = 0.0f;
     static int logged_enter;
     static int logged_invalid_window;
     static float cpr_reject_buf[7];
     static int cpr_reject_count;
     static DWORD cpr_reseed_at;
-
-    /* Frame-time median ring for outlier rejection (8 slots). */
-    static DWORD ft_ring[8];
-    static int ft_head = 0;
-    static int ft_valid = 0;
+    static DWORD last_log_ms;
 
     if (!logged_enter) {
         logged_enter = 1;
         aimlogf("adapt-cal-enter");
     }
 
+    float fwd_len = camera
+        ? sqrtf(camera->fwd.x * camera->fwd.x + camera->fwd.z * camera->fwd.z)
+        : 0.0f;
     if (vw < 16 || vh < 16 || !(fov_deg > 10.0f && fov_deg < 170.0f) ||
-        !camera) {
-        valid = 0;
-        ft_valid = 0;
-        ft_head = 0;
+        !camera || !(fwd_len > 0.05f)) {
+        head = -1;
+        count = 0;
         InterlockedExchange(&g_aa_phys_pending, 0);
         return;
     }
@@ -995,183 +1014,148 @@ static void aimbot_adapt_cal(int consumed_mx, int consumed_path,
                     frame_attempted, frame_consumed);
             logged_invalid_window = 1;
         }
-        valid = 0;
-        head = 0;
-        ft_valid = 0;
-        ft_head = 0;
+        head = -1;
+        count = 0;
         return;
     }
     logged_invalid_window = 0;
 
     /* Physical input since last frame? Flush and restart. */
     if (InterlockedCompareExchange(&g_aa_phys_pending, 0, 1)) {
-        valid = 0;
-        head = 0;
-        ft_valid = 0;
-        ft_head = 0;
+        head = -1;
+        count = 0;
         return;
     }
 
     DWORD now = timeGetTime();
+    head = (head + 1) % CAL_RING_SLOTS;
+    AIM_CAL_FRAME* f = &ring[head];
+    f->yaw = atan2f(camera->fwd.x, camera->fwd.z);
+    f->fov = fov_deg;
+    f->mx = consumed_mx;
+    f->path = consumed_path;
+    f->attempted = frame_attempted;
+    f->consumed = frame_consumed;
+    f->at = now;
+    if (count < CAL_RING_SLOTS) ++count;
+    if (count < CAL_WIN_FRAMES + CAL_PIPE_LAG) return;
 
-    /* Record frame time for median filter. */
-    if (valid > 0) {
-        DWORD ft = now - time_buf[head];
-        if (ft > 0 && ft < 1000) {
-            ft_ring[ft_head] = ft;
-            ft_head = (ft_head + 1) % 8;
-            if (ft_valid < 8) ft_valid++;
-        }
+    /* Reject windows that contain a frame-time outlier (hitch or pause). */
+    for (int k = 1; k <= CAL_WIN_FRAMES; ++k) {
+        const AIM_CAL_FRAME* older = &CAL_RING_AT(head - k);
+        const AIM_CAL_FRAME* newer = &CAL_RING_AT(head - k + 1);
+        DWORD dt = newer->at - older->at;
+        if (dt < 4u || dt > 40u) return;
     }
 
-    /* Advance head, store this frame. */
-    head = (head + 1) % 3;
-    fwd_buf[head] = camera->fwd;
-    consumed_mx_buf[head] = consumed_mx;
-    path_buf[head] = consumed_path;
-    attempts_buf[head] = frame_attempted;
-    consumed_buf[head] = frame_consumed;
-    time_buf[head] = now;
-    if (valid < 3) { ++valid; return; }
-
-    int old = (head + 1) % 3;   /* 2 frames ago */
-    int mid = (head + 2) % 3;   /* 1 frame ago  */
-    int mx_2ago = consumed_mx_buf[old];
-    unsigned window_attempted = 0, window_consumed = 0;
-    for (int i = 0; i < 3; ++i) {
-        window_attempted += attempts_buf[i];
-        window_consumed += consumed_buf[i];
-    }
-    if (window_consumed < window_attempted) {
-        valid = 0;
-        head = 0;
-        ft_valid = 0;
-        ft_head = 0;
-        aimlogf("adapt-cal-window-reset attempted=%u consumed=%u "
-                "reason=lag-window",
-                window_attempted, window_consumed);
-        return;
+    /* Camera yaw rotation across the whole window, unwrapped step by step. */
+    float d_yaw = 0.0f;
+    const AIM_CAL_FRAME* prev = &CAL_RING_AT(head - CAL_WIN_FRAMES);
+    for (int k = CAL_WIN_FRAMES - 1; k >= 0; --k) {
+        const AIM_CAL_FRAME* cur = &CAL_RING_AT(head - k);
+        float d = cur->yaw - prev->yaw;
+        if (d > 3.14159265f) d -= 6.28318530f;
+        if (d < -3.14159265f) d += 6.28318530f;
+        d_yaw += d;
+        prev = cur;
     }
 
-    if (mx_2ago == 0) return;
+    /* Counts drained over the same window, shifted by the pipeline lag. */
+    int sum_mx = 0, abs_mx = 0, counts_ok = 1;
+    const AIM_CAL_FRAME* fov_old =
+        &CAL_RING_AT(head - (CAL_PIPE_LAG + CAL_WIN_FRAMES - 1));
+    for (int k = CAL_PIPE_LAG; k < CAL_PIPE_LAG + CAL_WIN_FRAMES; ++k) {
+        const AIM_CAL_FRAME* c = &CAL_RING_AT(head - k);
+        sum_mx += c->mx;
+        abs_mx += c->mx < 0 ? -c->mx : c->mx;
+        if (c->mx != 0 && c->path != 2 /* INJECT_BUFFERED */)
+            counts_ok = 0;
+    }
+    if (!counts_ok) return;
+    if (fabsf(fov_deg - fov_old->fov) > 2.0f) return;
+    if (abs_mx < 30 || (sum_mx < 0 ? -sum_mx : sum_mx) < 30) return;
 
-    /* Discard if path was not BUFFERED - SERVICE has different lag. */
-    if (path_buf[old] != 2 /* INJECT_BUFFERED */) return;
+    /* Mostly one direction: cancellation would amplify noise. */
+    if ((sum_mx < 0 ? -sum_mx : sum_mx) * 100 < abs_mx * 60) return;
+    if (fabsf(d_yaw) < 0.03f) return;
+    if ((sum_mx > 0) != (d_yaw > 0.0f)) return;
 
-    /* Discard on frame-time outlier. */
-    if (ft_valid >= 4) {
-        DWORD sorted[8];
-        int n = ft_valid < 8 ? ft_valid : 8;
-        for (int i = 0; i < n; i++) sorted[i] = ft_ring[i];
-        for (int i = 1; i < n; i++) {
-            DWORD key = sorted[i];
+    const float sample = (float)(sum_mx < 0 ? -sum_mx : sum_mx) /
+                         fabsf(d_yaw);
+    if (!(sample > 50.0f && sample < 500000.0f)) return;
+
+    int reseeded = 0;
+    if (cpr <= 0.0f) {
+        cpr = sample;
+        reseeded = 1;
+    } else if (sample >= cpr * 0.75f && sample <= cpr * 1.33f) {
+        cpr = cpr * 0.85f + sample * 0.15f;
+        cpr_reject_count = 0;
+    } else {
+        /* A sensitivity change can put cpr far out of band. Require seven
+         * tightly clustered out-of-band samples before reseeding instead of
+         * chasing a single noisy window. */
+        if (cpr_reseed_at && (DWORD)(now - cpr_reseed_at) < 2000u) return;
+        cpr_reject_buf[cpr_reject_count++] = sample;
+        if (cpr_reject_count < 7) return;
+        float sorted[7];
+        memcpy(sorted, cpr_reject_buf, sizeof(sorted));
+        for (int i = 1; i < 7; ++i) {
+            float key = sorted[i];
             int j = i - 1;
             while (j >= 0 && sorted[j] > key) {
                 sorted[j + 1] = sorted[j];
-                j--;
+                --j;
             }
             sorted[j + 1] = key;
         }
-        DWORD median = sorted[n / 2];
-        DWORD ft1 = time_buf[mid] - time_buf[old];
-        DWORD ft2 = time_buf[head] - time_buf[mid];
-        if (median > 0 && (ft1 > median * 3 || ft2 > median * 3)) return;
+        cpr_reject_count = 0;
+        const float median = sorted[3];
+        if (sorted[1] < median * 0.80f || sorted[5] > median * 1.25f)
+            return;
+        cpr = median;
+        cpr_reseed_at = now;
+        reseeded = 1;
+        aimlogf("adapt-cal-reseed sample=%.0f", median);
     }
+    g_aa_cpr = cpr;
 
-    /* d_yaw: sum of per-frame deltas, each individually wrapped. */
-    float yaw_now = atan2f(fwd_buf[head].x, fwd_buf[head].z);
-    float yaw_mid = atan2f(fwd_buf[mid].x, fwd_buf[mid].z);
-    float yaw_2ago = atan2f(fwd_buf[old].x, fwd_buf[old].z);
-    float d1 = yaw_mid - yaw_2ago;
-    if (d1 > 3.14159265f) d1 -= 6.28318530f;
-    if (d1 < -3.14159265f) d1 += 6.28318530f;
-    float d2 = yaw_now - yaw_mid;
-    if (d2 > 3.14159265f) d2 -= 6.28318530f;
-    if (d2 < -3.14159265f) d2 += 6.28318530f;
-    float d_yaw = d1 + d2;
+    float fov_rad = fov_deg * 3.14159265f / 180.0f;
+    float hfov_rad = 2.0f * atanf(tanf(fov_rad * 0.5f) *
+                                  (float)vw / (float)vh);
+    float base_scale = (1080.0f / (float)vh) *
+                       (tanf(fov_rad * 0.5f) / 0.57735027f);
+    float cal_f = 500.0f * cpr * tanf(hfov_rad * 0.5f) * 2.0f /
+                  ((float)vw * base_scale);
+    int new_cal = (int)(cal_f + 0.5f);
+    if (new_cal < 10) new_cal = 10;
+    if (new_cal > 3000) new_cal = 3000;
 
-    /* Reject samples where the camera rotated >5 deg in 2 frames - this only
-     * happens during aimbot runaway and would corrupt the cpr EMA downward. */
-    if (fabsf(d_yaw) > 0.087f) return;
-
-    /* Small yaw deltas are dominated by camera-vector quantization/noise. */
-    if (abs(mx_2ago) >= 8 && fabsf(d_yaw) >= 0.008f &&
-        ((d_yaw > 0.0f) == (mx_2ago > 0))) {
-        float sample = (float)abs(mx_2ago) / fabsf(d_yaw);
-        const int sample_in_range = sample > 50.0f && sample < 500000.0f;
-        const int sample_in_band = cpr <= 0.0f ||
-            (sample >= cpr * 0.80f && sample <= cpr * 1.25f);
-        if (sample_in_range && sample_in_band) {
-            cpr_reject_count = 0;
-            cpr = (cpr <= 0.0f) ? sample : cpr * 0.95f + sample * 0.05f;
-            g_aa_cpr = cpr;
-
-            float fov_rad = fov_deg * 3.14159265f / 180.0f;
-            float hfov_rad = 2.0f * atanf(tanf(fov_rad * 0.5f) *
-                                          (float)vw / (float)vh);
-            float base_scale = (1080.0f / (float)vh) *
-                               (tanf(fov_rad * 0.5f) / 0.57735027f);
-            float cal_f = 500.0f * cpr * tanf(hfov_rad * 0.5f) * 2.0f /
-                          ((float)vw * base_scale);
-            int new_cal = (int)(cal_f + 0.5f);
-            if (new_cal < 10) new_cal = 10;
-            if (new_cal > 3000) new_cal = 3000;
-
-            /* Focus/transport recovery can yield a burst of calibration
-             * samples. Limit writes to one 1% correction per 500 ms. */
-            if (!g_aa_last_cal_write_ms ||
-                (DWORD)(now - g_aa_last_cal_write_ms) >= 500u) {
-                BR_Config* b = br_get();
-                int cur = b->aa_aim_cal > 0 ? b->aa_aim_cal : 500;
-                int max_change = cur / 100;
-                if (max_change < 1) max_change = 1;
-                int delta = new_cal - cur;
-                if (delta > max_change) delta = max_change;
-                if (delta < -max_change) delta = -max_change;
-                int blended = cur + delta;
-                if (blended < 10) blended = 10;
-                if (blended > 3000) blended = 3000;
-                if (blended != cur) {
-                    b->aa_aim_cal = blended;
-                    g_aa_last_cal_write_ms = now;
-                    aimlogf("adapt-cal cpr=%.0f meas=%d cal=%d d_yaw=%.4f lag=2",
-                            cpr, new_cal, blended, d_yaw);
-                }
-            }
-        } else if (sample_in_range) {
-            /* A bad first sample (or an in-game sensitivity change) can put
-             * cpr outside the +/-25% acceptance band forever. A single noisy
-             * measurement also lands there routinely, so re-seed only from
-             * the median of 7 consecutive out-of-band samples and rate-limit
-             * re-seeds to avoid cpr thrashing between noisy frames. */
-            if (cpr_reseed_at &&
-                (DWORD)(now - cpr_reseed_at) < 1500u) {
-                /* Cooldown after a re-seed: ignore isolated outliers. */
-            } else {
-                cpr_reject_buf[cpr_reject_count++] = sample;
-                if (cpr_reject_count >= 7) {
-                    float sorted[7];
-                    memcpy(sorted, cpr_reject_buf, sizeof(sorted));
-                    for (int i = 1; i < 7; ++i) {
-                        float key = sorted[i];
-                        int j = i - 1;
-                        while (j >= 0 && sorted[j] > key) {
-                            sorted[j + 1] = sorted[j];
-                            --j;
-                        }
-                        sorted[j + 1] = key;
-                    }
-                    const float median = sorted[3];
-                    const int median_in_band = cpr <= 0.0f ||
-                        (median >= cpr * 0.80f && median <= cpr * 1.25f);
-                    cpr_reject_count = 0;
-                    if (!median_in_band) {
-                        cpr = median;
-                        g_aa_cpr = cpr;
-                        cpr_reseed_at = now;
-                        aimlogf("adapt-cal-reseed sample=%.0f", median);
-                    }
-                }
+    /* Converge in bounded 12.5% steps at most four times per second so a
+     * wrong initial DPI baseline is corrected in a few seconds without a
+     * visible sensitivity jump. */
+    if (!g_aa_last_cal_write_ms ||
+        (DWORD)(now - g_aa_last_cal_write_ms) >= 250u) {
+        BR_Config* b = br_get();
+        int cur = b->aa_aim_cal > 0 ? b->aa_aim_cal : 500;
+        int max_change = cur / 8;
+        if (max_change < 4) max_change = 4;
+        int delta = new_cal - cur;
+        if (delta > max_change) delta = max_change;
+        if (delta < -max_change) delta = -max_change;
+        int blended = cur + delta;
+        if (blended < 10) blended = 10;
+        if (blended > 3000) blended = 3000;
+        if (blended != cur) {
+            b->aa_aim_cal = blended;
+            g_aa_last_cal_write_ms = now;
+            if (!last_log_ms || (DWORD)(now - last_log_ms) >= 500u) {
+                last_log_ms = now;
+                aimlogf("adapt-cal cpr=%.0f meas=%d cal=%d d_yaw=%.4f "
+                        "lag=%d win=%d%s",
+                        cpr, new_cal, blended, d_yaw,
+                        CAL_PIPE_LAG, CAL_WIN_FRAMES,
+                        reseeded ? " reseed=1" : "");
             }
         }
     }
@@ -1238,6 +1222,9 @@ void rr_aimbot_tick(unsigned snapshot_seq, DWORD snapshot_at,
                       path, queued);
         } else if (!focused && was_focused) {
             rr_drv_set_inject_focused(0);
+            /* A pause is not a mid-aim hitch: start the next session fresh
+             * without logging a stale elapsed time. */
+            last_update = 0;
             aimlogf("inject-suspend reason=focus-loss state=%s",
                     rr_drv_inject_state_name());
         }
@@ -1309,6 +1296,7 @@ void rr_aimbot_tick(unsigned snapshot_seq, DWORD snapshot_at,
         !players || count <= 0 || (DWORD)(now - snapshot_at) > 50u) {
         steer = (RR_AIM_STEER){0};
         last_position_at = 0;
+        last_update = 0;
         return;
     }
 
@@ -1322,6 +1310,7 @@ void rr_aimbot_tick(unsigned snapshot_seq, DWORD snapshot_at,
         }
         if (!prot_ovl_ok()) {
             steer = (RR_AIM_STEER){0};
+            last_update = 0;
             return;
         }
     }
@@ -1332,8 +1321,8 @@ void rr_aimbot_tick(unsigned snapshot_seq, DWORD snapshot_at,
     if (snapshot_seq == last_snapshot || elapsed < 8u) return;
     /* A focus/background pause is not a giant servo timestep. Start the
      * reacquired aim session with one normal-sized step, not a stale delta.
-     * The first tick after process start has last_update == 0 and would log
-     * the uptime as a fake stale_elapsed; it still uses the normal step. */
+     * Pauses (key release, menu, focus loss) reset last_update to 0 so they
+     * restart silently; only a real mid-aim hitch is logged. */
     if (elapsed > 80u) {
         if (last_update != 0)
             aimlogf("aim-time-reset stale_elapsed=%lu use=8ms",
