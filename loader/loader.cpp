@@ -116,6 +116,7 @@ static const wchar_t* api_register(wchar_t* b) { return OBFW(b, L"/api/register"
 static const wchar_t* api_status  (wchar_t* b) { return OBFW(b, L"/api/loader/status"); }
 static const wchar_t* api_version (wchar_t* b) { return OBFW(b, L"/api/version"); }
 static const wchar_t* api_telemetry(wchar_t* b) { return OBFW(b, L"/api/loader/telemetry"); }
+static const wchar_t* api_license_check(wchar_t* b) { return OBFW(b, L"/api/license/check"); }
 static const char*    discord_url (char* b)    { return OBF (b, "discord.gg/brasacheats"); }
 
 // ---------------------------------------------------------------------------
@@ -294,6 +295,23 @@ static char g_username[128]    = {};
 static char g_plan[64]         = {};
 static int  g_days             = 0;
 static char g_avatar_url[512]  = {};
+
+// License expiry enforcement: the loader closes the overlay and itself at the
+// exact moment the license expires and leaves only one expired message.
+static const char kLicenseExpiredMsg[] =
+    "Licen\303\247a expirada. Para voltar a usar o produto, compre um plano no Discord.";
+static const wchar_t kLicenseExpiredMsgW[] =
+    L"Licen\u00e7a expirada. Para voltar a usar o produto, compre um plano no Discord.";
+static volatile LONG  g_license_active = 0;
+static volatile LONG  g_license_server_expired = 0;
+static volatile LONG  g_license_expired_handled = 0;
+static LONGLONG       g_license_deadline_tick = 0;   // now_ms() deadline; 0 = none
+static LONGLONG       g_license_deadline_wall = 0;   // local UTC ms deadline; 0 = none
+static LONGLONG       g_license_expires_at_ms = 0;   // server expiry epoch ms (0 = none)
+static char           g_license_expired_reason[32] = "expired";
+static HANDLE         g_license_thread = nullptr;
+static HANDLE         g_license_wake = nullptr;
+static volatile LONG  g_license_stop = 0;
 
 // validate thread comms (written by thread, read by tick)
 static volatile bool g_val_done = false;
@@ -2448,6 +2466,20 @@ static bool jbool(const std::string &j, const char *k) {
         j[p] == '\r' || j[p] == '\n')) ++p;
     return j.compare(p, 4, "true") == 0;
 }
+static long long jll(const std::string &j, const char *k) {
+    if (!k) return 0;
+    const std::string key = std::string("\"") + k + "\"";
+    size_t p = j.find(key);
+    if (p == std::string::npos) return 0;
+    p += key.size();
+    while (p < j.size() && (j[p] == ' ' || j[p] == '\t' ||
+        j[p] == '\r' || j[p] == '\n')) ++p;
+    if (p >= j.size() || j[p++] != ':') return 0;
+    while (p < j.size() && (j[p] == ' ' || j[p] == '\t' ||
+        j[p] == '\r' || j[p] == '\n')) ++p;
+    if (p >= j.size() || j[p] == 'n' || j[p] == '"') return 0;
+    return _strtoi64(j.c_str() + p, nullptr, 10);
+}
 
 // ---------------------------------------------------------------------------
 // Automatic Windows Code Integrity policy remediation
@@ -3268,6 +3300,53 @@ static std::string http_post_body(const wchar_t *host, INTERNET_PORT port,
     return result;
 }
 
+// Short-timeout JSON POST used by the periodic license entitlement check.
+static std::string http_post_api(const wchar_t *path, const std::string &body) {
+    HINTERNET s = WinHttpOpen(L"BrasaLoader/1.0",
+        WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, 0, 0, 0);
+    if (!s) return {};
+    WinHttpSetTimeouts(s, 2500, 2500, 4000, 4000);
+    std::string result;
+    wchar_t hostb[32];
+    HINTERNET c = WinHttpConnect(s, api_host(hostb), API_PORT, 0);
+    if (c) {
+        HINTERNET q = WinHttpOpenRequest(c, L"POST", path, nullptr,
+            WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+        if (q) {
+            WinHttpAddRequestHeaders(q, L"Content-Type: application/json\r\n",
+                (DWORD)-1L, WINHTTP_ADDREQ_FLAG_ADD);
+            if (WinHttpSendRequest(q, 0, 0, (LPVOID)body.data(),
+                    (DWORD)body.size(), (DWORD)body.size(), 0) &&
+                WinHttpReceiveResponse(q, nullptr)) {
+                DWORD status = 0, slen = sizeof(status);
+                bool ok = true;
+                if (WinHttpQueryHeaders(q,
+                        WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                        WINHTTP_HEADER_NAME_BY_INDEX, &status, &slen,
+                        WINHTTP_NO_HEADER_INDEX))
+                    ok = status >= 200 && status < 300;
+                if (ok) {
+                    DWORD av = 0;
+                    while (result.size() < 4096 &&
+                           WinHttpQueryDataAvailable(q, &av) && av > 0) {
+                        char chunk[512];
+                        DWORD rd = 0;
+                        const DWORD want = av > sizeof(chunk)
+                            ? (DWORD)sizeof(chunk) : av;
+                        if (!WinHttpReadData(q, chunk, want, &rd) || rd == 0)
+                            break;
+                        result.append(chunk, rd);
+                    }
+                }
+            }
+            WinHttpCloseHandle(q);
+        }
+        WinHttpCloseHandle(c);
+    }
+    WinHttpCloseHandle(s);
+    return result;
+}
+
 static std::vector<BYTE> http_get_bytes(const std::wstring &url) {
     std::vector<BYTE> data;
     HINTERNET s = WinHttpOpen(L"BrasaLoader/1.0",
@@ -3650,6 +3729,12 @@ static std::string tel_build_payload(const char *type, bool include_logs) {
     json_add_str(out, "driver_error_code", err_code, first);
     json_add_str(out, "driver_error_message", err_msg, first);
 
+    const LONGLONG license_exp = InterlockedCompareExchange64(&g_license_expires_at_ms, 0, 0);
+    if (license_exp > 0) json_add_int(out, "license_expires_at", (long long)license_exp, first);
+    if (strcmp(type, "license_expired") == 0)
+        json_add_cstr(out, "reason",
+            g_license_expired_reason[0] ? g_license_expired_reason : "expired", first);
+
     if (include_logs) {
         if (!g_install_log_path[0]) init_install_log();
         if (!g_loader_log_path[0]) init_loader_log();
@@ -3927,6 +4012,173 @@ static void telemetry_shutdown() {
 }
 
 // ---------------------------------------------------------------------------
+// License expiry enforcement
+// ---------------------------------------------------------------------------
+static LONGLONG license_local_utc_ms() {
+    FILETIME ft = {};
+    GetSystemTimeAsFileTime(&ft);
+    ULARGE_INTEGER u = {};
+    u.LowPart = ft.dwLowDateTime;
+    u.HighPart = ft.dwHighDateTime;
+    return (LONGLONG)((u.QuadPart - 116444736000000000ULL) / 10000ULL);
+}
+
+static bool telemetry_token_copy(char *out, size_t cap) {
+    if (!out || cap < 2 || !g_tel_cs_ready) return false;
+    EnterCriticalSection(&g_tel_cs);
+    strcpy_s(out, cap, g_tel_token);
+    LeaveCriticalSection(&g_tel_cs);
+    return out[0] != 0;
+}
+
+static void license_set_deadline_from_remaining(LONGLONG remaining_ms) {
+    if (remaining_ms < 0) remaining_ms = 0;
+    InterlockedExchange64(&g_license_deadline_tick,
+        (LONGLONG)now_ms() + remaining_ms);
+    InterlockedExchange64(&g_license_deadline_wall,
+        license_local_utc_ms() + remaining_ms);
+}
+
+// Returns remaining ms, -1 when already expired, 0 for a permanent license.
+static LONGLONG license_apply_server_deadline(const std::string &resp) {
+    const long long expires_at = jll(resp, "expires_at");
+    long long server_time = jll(resp, "server_time");
+    if (server_time <= 0) server_time = (long long)license_local_utc_ms();
+    if (expires_at <= 0) {
+        InterlockedExchange64(&g_license_expires_at_ms, 0);
+        InterlockedExchange64(&g_license_deadline_tick, 0);
+        InterlockedExchange64(&g_license_deadline_wall, 0);
+        return 0;
+    }
+    const LONGLONG remaining = (LONGLONG)(expires_at - server_time);
+    InterlockedExchange64(&g_license_expires_at_ms, (LONGLONG)expires_at);
+    if (remaining <= 0) {
+        InterlockedExchange64(&g_license_deadline_tick, (LONGLONG)now_ms());
+        InterlockedExchange64(&g_license_deadline_wall, license_local_utc_ms());
+        return -1;
+    }
+    license_set_deadline_from_remaining(remaining);
+    return remaining;
+}
+
+static void license_mark_server_expired(const char *reason) {
+    if (reason && reason[0] &&
+        strlen(reason) < sizeof(g_license_expired_reason))
+        strcpy_s(g_license_expired_reason, sizeof(g_license_expired_reason), reason);
+    else
+        strcpy_s(g_license_expired_reason, sizeof(g_license_expired_reason), "expired");
+    InterlockedExchange(&g_license_server_expired, 1);
+}
+
+static DWORD WINAPI license_watch_thread(LPVOID) {
+    while (InterlockedCompareExchange(&g_license_stop, 0, 0) == 0) {
+        if (g_license_wake) WaitForSingleObject(g_license_wake, 10000);
+        else                Sleep(10000);
+        if (InterlockedCompareExchange(&g_license_stop, 0, 0) != 0) break;
+        if (InterlockedCompareExchange(&g_license_active, 0, 0) == 0) continue;
+        if (InterlockedCompareExchange(&g_license_server_expired, 0, 0) != 0) break;
+        char token[sizeof(g_tel_token)] = {};
+        if (!telemetry_token_copy(token, sizeof(token))) continue;
+        char body[256];
+        snprintf(body, sizeof(body), "{\"token\":\"%s\"}", token);
+        wchar_t pb[40];
+        const std::string resp = http_post_api(api_license_check(pb), body);
+        if (resp.empty()) continue;
+        if (jbool(resp, "valid")) {
+            const LONGLONG remaining = license_apply_server_deadline(resp);
+            if (remaining < 0) {
+                loader_log_line("[LICENSE] server check reports expiry reached; closing");
+                license_mark_server_expired("expired");
+                break;
+            }
+            continue;
+        }
+        const std::string reason = jstr(resp, "reason");
+        if (reason == "expired" || reason == "inactive" || reason == "banned" ||
+            reason == "hwid_mismatch" || reason == "user_not_found") {
+            loader_log_line("[LICENSE] server check invalid reason=%s; closing",
+                reason.c_str());
+            license_mark_server_expired(reason.c_str());
+            break;
+        }
+    }
+    return 0;
+}
+
+static void license_on_login(const std::string &resp) {
+    InterlockedExchange(&g_license_server_expired, 0);
+    const LONGLONG remaining = license_apply_server_deadline(resp);
+    if (remaining < 0) {
+        loader_log_line("[LICENSE] login response already at/after expiry; closing");
+        license_mark_server_expired("expired");
+    } else if (remaining == 0) {
+        loader_log_line("[LICENSE] monitor armed plan=permanent (no expiry)");
+    } else {
+        loader_log_line("[LICENSE] monitor armed remaining_s=%llu expires_at_ms=%lld",
+            (unsigned long long)(remaining / 1000),
+            (long long)InterlockedCompareExchange64(&g_license_expires_at_ms, 0, 0));
+    }
+    InterlockedExchange(&g_license_active, 1);
+    InterlockedExchange(&g_license_stop, 0);
+    if (!g_license_thread) {
+        if (!g_license_wake)
+            g_license_wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        g_license_thread = CreateThread(nullptr, 0, license_watch_thread, nullptr, 0, nullptr);
+    } else if (g_license_wake) {
+        SetEvent(g_license_wake);
+    }
+}
+
+static bool license_deadline_reached() {
+    if (InterlockedCompareExchange(&g_license_server_expired, 0, 0) != 0) return true;
+    const LONGLONG tick_deadline = InterlockedCompareExchange64(&g_license_deadline_tick, 0, 0);
+    if (tick_deadline > 0 && (LONGLONG)now_ms() >= tick_deadline) return true;
+    const LONGLONG wall_deadline = InterlockedCompareExchange64(&g_license_deadline_wall, 0, 0);
+    if (wall_deadline > 0 && license_local_utc_ms() >= wall_deadline) return true;
+    return false;
+}
+
+static void license_shutdown() {
+    InterlockedExchange(&g_license_stop, 1);
+    if (g_license_wake) SetEvent(g_license_wake);
+    if (g_license_thread) {
+        WaitForSingleObject(g_license_thread, 6000);
+        CloseHandle(g_license_thread);
+        g_license_thread = nullptr;
+    }
+    if (g_license_wake) {
+        CloseHandle(g_license_wake);
+        g_license_wake = nullptr;
+    }
+}
+
+static void handle_license_expired() {
+    if (InterlockedExchange(&g_license_expired_handled, 1) != 0) return;
+    const char *reason = g_license_expired_reason[0] ? g_license_expired_reason : "expired";
+    loader_log_line("[LICENSE] expired reason=%s; terminating overlay and closing loader", reason);
+    log_driver_identity("[LICENSE] expired reason=%s; terminating overlay and closing loader", reason);
+    if (g_overlay_proc && WaitForSingleObject(g_overlay_proc, 0) == WAIT_TIMEOUT) {
+        TerminateProcess(g_overlay_proc, ERROR_PROCESS_ABORTED);
+        WaitForSingleObject(g_overlay_proc, 5000);
+    }
+    if (g_overlay_proc) {
+        CloseHandle(g_overlay_proc);
+        g_overlay_proc = nullptr;
+    }
+    InterlockedExchange(&g_tel_overlay_active, 0);
+    g_tel_overlay_pid = 0;
+    if (g_game_handle) {
+        CloseHandle(g_game_handle);
+        g_game_handle = nullptr;
+    }
+    telemetry_queue_event("license_expired");
+    if (g_hwnd) ShowWindow(g_hwnd, SW_HIDE);
+    MessageBoxW(nullptr, kLicenseExpiredMsgW, L"Brasa Cheats",
+        MB_OK | MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND);
+    PostQuitMessage(0);
+}
+
+// ---------------------------------------------------------------------------
 // WIC PNG ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â‚¬Å¾Ã‚Â¢ D3D11 SRV
 // ---------------------------------------------------------------------------
 static ID3D11ShaderResourceView *wic_to_srv(const std::vector<BYTE> &bytes,
@@ -3995,6 +4247,7 @@ static void parse_login_response(const std::string &resp) {
         loader_log_line("[LOGIN] ok user=%s plan=%s days=%d telemetry_token=%s",
             g_username, g_plan, g_days, tel_token.empty() ? "missing" : "received");
     }
+    license_on_login(resp);
     if (g_avatar_url[0]) {
         std::wstring wurl(g_avatar_url, g_avatar_url + strlen(g_avatar_url));
         auto png = http_get_bytes(wurl);
@@ -4009,7 +4262,7 @@ static const char *login_error_msg(const std::string &reason) {
     if (reason == "user_not_found")        return "Conta nao encontrada. Confira o ID do Discord e a senha, ou crie uma conta.";
     if (reason == "wrong_password")        return "Senha incorreta. Confira e tente novamente.";
     if (reason == "banned")                return "Sua conta esta banida. Abra um ticket no Discord para falar com o suporte.";
-    if (reason == "expired")               return "Seu acesso expirou. Renove sua chave no Discord para continuar.";
+    if (reason == "expired")               return kLicenseExpiredMsg;
     if (reason == "hwid_mismatch")         return "Esta conta esta vinculada a outro computador. Abra um ticket no Discord para solicitar a troca.";
     if (reason == "missing_fields")        return "Preencha o ID do Discord e a senha.";
     return "Nao foi possivel entrar. Confira os dados e tente novamente.";
@@ -4018,7 +4271,7 @@ static const char *login_error_msg(const std::string &reason) {
 static const char *register_error_msg(const std::string &reason) {
     if (reason == "key_not_found")         return "Chave nao encontrada. Confira se digitou corretamente.";
     if (reason == "banned")                return "Esta chave esta banida. Abra um ticket no Discord.";
-    if (reason == "expired")               return "Esta chave esta expirada. Adquira uma nova chave no Discord.";
+    if (reason == "expired")               return kLicenseExpiredMsg;
     if (reason == "key_already_registered")return "Esta chave ja esta vinculada a uma conta. Faca login com seu ID do Discord e senha.";
     if (reason == "username_taken")        return "Este nome de usuario ja esta em uso.";
     if (reason == "discord_id_mismatch")   return "Esta chave pertence a outro ID do Discord.";
@@ -4443,6 +4696,13 @@ static bool load_logo() {
 static void state_tick() {
     const uint64_t ms      = now_ms();
     const uint64_t elapsed = ms - g_state_enter_ms;
+
+    if (InterlockedCompareExchange(&g_license_active, 0, 0) != 0 &&
+        InterlockedCompareExchange(&g_license_expired_handled, 0, 0) == 0 &&
+        license_deadline_reached()) {
+        handle_license_expired();
+        return;
+    }
 
     if (g_discord_handle &&
         WaitForSingleObject(g_discord_handle, 0) == WAIT_OBJECT_0) {
@@ -5157,6 +5417,7 @@ cleanup:
             overlay_still_running ? 0 : 1, DRIVER_SERVICE, driver_state_after);
         InterlockedExchange(&g_tel_overlay_active, 0);
         g_tel_overlay_pid = 0;
+        license_shutdown();
         telemetry_shutdown();
 
         if (g_game_handle)   CloseHandle(g_game_handle);
