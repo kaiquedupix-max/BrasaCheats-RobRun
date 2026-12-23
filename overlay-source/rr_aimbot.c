@@ -727,6 +727,26 @@ static int aim_axis(float error, float gain, float limit, float* carry) {
 
 #define PIXEL_ASPECT 1.0f
 
+/* Loop-shaping constants. A queued packet reaches the camera two to three
+ * snapshots later, so a pure proportional controller with gain near 1.0 rings
+ * around the target: v1.0.209 telemetry showed a -136 px error answered with
+ * -158 counts overshooting to +65..+89 px and ringing for ~200 ms. Three
+ * protections keep the loop damped without sacrificing convergence:
+ *   1. per-tick gain never exceeds 0.60, even in direct (smooth=0) mode;
+ *   2. a bounded derivative term trims the command while the error is already
+ *      shrinking and pushes a little harder while it grows;
+ *   3. after a sign reversal of a large error, the reverse impulse is halved
+ *      for one tick.
+ * The previous tree also boosted vertical gain by 1.25x while LMB was held
+ * (response * 0.8); telemetry showed 5.1% firing-frame Y flips vs 1.1%
+ * outside firing with no verified recoil model, so both axes now share the
+ * same gain and `firing` no longer changes servo dynamics. */
+#define AIM_SERVO_MAX_GAIN 0.60f
+#define AIM_SERVO_DAMPING 0.50f
+#define AIM_SERVO_DERIV_FRAC 0.60f
+#define AIM_SERVO_SIGNFLIP_GAIN 0.50f
+#define AIM_SERVO_STEP_FRAC 0.70f
+
 static float aim_fov_average(RR_AIM_STEER* state, float fov) {
     const unsigned window = (unsigned)(sizeof(state->fov_samples) /
                                        sizeof(state->fov_samples[0]));
@@ -748,6 +768,7 @@ static float aim_fov_average(RR_AIM_STEER* state, float fov) {
 void rr_aimbot_step(RR_AIM_STEER* state, float dx, float dy, float fov,
                     int width, int height, int smooth, int cal,
                     unsigned elapsed_ms, int firing, int* mx, int* my) {
+    (void)firing;
     *mx = *my = 0;
     if (!state) return;
     if (!isfinite(dx) || !isfinite(dy)) {
@@ -776,16 +797,53 @@ void rr_aimbot_step(RR_AIM_STEER* state, float dx, float dy, float fov,
         isfinite(raw_calibrated_y) && raw_calibrated_y > 0.0f
             ? raw_calibrated_y : 0.0f;
 
-    float limit = fmaxf(8.0f, (smooth <= 0 ? 512.0f : 128.0f) * calib);
-    if (limit > 900.0f) limit = 900.0f;
+    float limit_cap = fmaxf(8.0f, (smooth <= 0 ? 512.0f : 128.0f) * calib);
+    if (limit_cap > 900.0f) limit_cap = 900.0f;
 
     float dt = (float)(elapsed_ms > 24 ? 24 : elapsed_ms);
     float response = aim_response_ms(smooth);
     float gain = response == 0.0f ? 1.0f : 1.0f - expf(-dt / response);
-    float vertical_gain = firing && response > 0.0f
-        ? 1.0f - expf(-dt / (response * 0.8f)) : gain;
-    *mx = aim_axis(dx * calibrated_x, gain, limit, &state->carry_x);
-    *my = aim_axis(dy * calibrated_y, vertical_gain, limit, &state->carry_y);
+    if (gain > AIM_SERVO_MAX_GAIN) gain = AIM_SERVO_MAX_GAIN;
+
+    float ux = dx, uy = dy;
+    if (state->have_prev) {
+        /* Derivative shaping in pixel space, clamped so a target jump cannot
+         * turn the damping term into a giant step. */
+        float ddx = dx - state->prev_dx;
+        float ddy = dy - state->prev_dy;
+        const float lim_x = fabsf(dx) * AIM_SERVO_DERIV_FRAC;
+        const float lim_y = fabsf(dy) * AIM_SERVO_DERIV_FRAC;
+        if (ddx > lim_x) ddx = lim_x;
+        if (ddx < -lim_x) ddx = -lim_x;
+        if (ddy > lim_y) ddy = lim_y;
+        if (ddy < -lim_y) ddy = -lim_y;
+        ux = dx + AIM_SERVO_DAMPING * ddx;
+        uy = dy + AIM_SERVO_DAMPING * ddy;
+        /* Sign-flip hysteresis: do not slam the other way on the tick after
+         * an overshoot; let the damped term settle first. */
+        if (dx * state->prev_dx < 0.0f && fabsf(state->prev_dx) > 6.0f)
+            gain *= AIM_SERVO_SIGNFLIP_GAIN;
+        if (dy * state->prev_dy < 0.0f && fabsf(state->prev_dy) > 6.0f)
+            gain *= AIM_SERVO_SIGNFLIP_GAIN;
+    }
+
+    /* Output cap derived from remaining calibrated error: never command more
+     * than 70% of the distance to the target in one snapshot. This bounds the
+     * first correction and close-range saturation without limiting normal
+     * tracking. */
+    const float err_counts_x = fabsf(dx * calibrated_x);
+    const float err_counts_y = fabsf(dy * calibrated_y);
+    const float limit_x =
+        fminf(limit_cap, fmaxf(8.0f, err_counts_x * AIM_SERVO_STEP_FRAC));
+    const float limit_y =
+        fminf(limit_cap, fmaxf(8.0f, err_counts_y * AIM_SERVO_STEP_FRAC));
+
+    *mx = aim_axis(ux * calibrated_x, gain, limit_x, &state->carry_x);
+    *my = aim_axis(uy * calibrated_y, gain, limit_y, &state->carry_y);
+
+    state->prev_dx = dx;
+    state->prev_dy = dy;
+    state->have_prev = 1;
 }
 
 /* --- Transport ----------------------------------------------------------- */
@@ -966,36 +1024,103 @@ static int aimbot_move_mouse(int dx, int dy, AIM_MOVE_COUNTS* counts) {
 #define CAL_WIN_FRAMES  24
 #define CAL_PIPE_LAG    2
 #define CAL_RING_SLOTS  32
+/* Hold off after LMB release and after a lock change/drop so a window never
+ * straddles recoil/aim-session boundaries or two different targets. */
+#define CAL_COOLDOWN_MS 180u
+/* The target's distance must stay within 25% across the window: a target
+ * closing from 43 m to 12 m (session 147) or strafing through 2-6 m is not a
+ * steady open-loop sensitivity measurement. */
+#define CAL_DIST_SPREAD 0.25f
 #define CAL_RING_AT(idx) \
     ring[(((idx) % CAL_RING_SLOTS) + CAL_RING_SLOTS) % CAL_RING_SLOTS]
 
 typedef struct {
     float yaw;
     float fov;
+    float dist;
     int mx;
     int path;
     unsigned attempted;
     unsigned consumed;
     DWORD at;
+    int firing;
+    int32_t target_id;
+    uint64_t target_addr;
 } AIM_CAL_FRAME;
 
+typedef struct {
+    AIM_CAL_FRAME ring[CAL_RING_SLOTS];
+    int head;
+    int count;
+    float cpr;
+    int logged_enter;
+    int logged_invalid_window;
+    float cpr_reject_buf[7];
+    int cpr_reject_count;
+    DWORD cpr_reseed_at;
+    DWORD last_log_ms;
+    DWORD last_fire_ms;
+    DWORD last_lock_change_ms;
+    int32_t target_id;
+    uint64_t target_addr;
+    /* Rejection counters for the periodic adapt-cal-reject summary. */
+    unsigned rej_dt, rej_fire, rej_target, rej_counts, rej_yaw;
+    unsigned rej_steady, rej_sample, rej_dist, rej_partial;
+    DWORD last_reject_log_ms;
+} AIM_CAL_STATE;
+
+static AIM_CAL_STATE g_cal;
+
+static void aimcal_clear_window(void) {
+    g_cal.head = -1;
+    g_cal.count = 0;
+    g_cal.cpr_reject_count = 0;
+}
+
+/* Called on release, lock drop and target switch. Clears the sample ring and
+ * both the out-of-band reseed cluster and starts the post-lock cooldown. */
+static void aimcal_note_lock_change(void) {
+    aimcal_clear_window();
+    DWORD now = timeGetTime();
+    g_cal.last_lock_change_ms = now ? now : 1u;
+    g_cal.target_id = 0;
+    g_cal.target_addr = 0;
+}
+
+static void aimcal_maybe_log_rejects(DWORD now) {
+    AIM_CAL_STATE* c = &g_cal;
+    const unsigned total = c->rej_dt + c->rej_fire + c->rej_target +
+        c->rej_counts + c->rej_yaw + c->rej_steady + c->rej_sample +
+        c->rej_dist + c->rej_partial;
+    if (!total) return;
+    if (c->last_reject_log_ms &&
+        (DWORD)(now - c->last_reject_log_ms) < 1000u)
+        return;
+    c->last_reject_log_ms = now;
+    aimlogf("adapt-cal-reject dt=%u firing=%u target=%u counts=%u yaw=%u "
+            "steady=%u sample=%u dist=%u partial=%u",
+            c->rej_dt, c->rej_fire, c->rej_target, c->rej_counts, c->rej_yaw,
+            c->rej_steady, c->rej_sample, c->rej_dist, c->rej_partial);
+    c->rej_dt = c->rej_fire = c->rej_target = c->rej_counts = 0;
+    c->rej_yaw = c->rej_steady = c->rej_sample = c->rej_dist = 0;
+    c->rej_partial = 0;
+}
+
+/* The counts drained over ticks [head-LAG-WIN+1 .. head-LAG] correspond,
+ * under yaw[t] - yaw[t-1] = sensitivity * counts[t-LAG], to the camera
+ * rotation between snapshots head-WIN and head. Both sides therefore cover
+ * the same 24-tick span; changing CAL_PIPE_LAG alone never unbalances them. */
 static void aimbot_adapt_cal(int consumed_mx, int consumed_path,
                              const RR_CAMERA* camera,
                              int vw, int vh, float fov_deg,
-                             unsigned frame_attempted, unsigned frame_consumed) {
-    static AIM_CAL_FRAME ring[CAL_RING_SLOTS];
-    static int head = -1;
-    static int count = 0;
-    static float cpr = 0.0f;
-    static int logged_enter;
-    static int logged_invalid_window;
-    static float cpr_reject_buf[7];
-    static int cpr_reject_count;
-    static DWORD cpr_reseed_at;
-    static DWORD last_log_ms;
+                             unsigned frame_attempted, unsigned frame_consumed,
+                             int firing, float target_dist,
+                             int32_t target_id, uint64_t target_addr) {
+    AIM_CAL_STATE* c = &g_cal;
+    AIM_CAL_FRAME* ring = c->ring;
 
-    if (!logged_enter) {
-        logged_enter = 1;
+    if (!c->logged_enter) {
+        c->logged_enter = 1;
         aimlogf("adapt-cal-enter");
     }
 
@@ -1004,82 +1129,148 @@ static void aimbot_adapt_cal(int consumed_mx, int consumed_path,
         : 0.0f;
     if (vw < 16 || vh < 16 || !(fov_deg > 10.0f && fov_deg < 170.0f) ||
         !camera || !(fwd_len > 0.05f)) {
-        head = -1;
-        count = 0;
+        aimcal_clear_window();
         InterlockedExchange(&g_aa_phys_pending, 0);
+        return;
+    }
+
+    DWORD now = timeGetTime();
+    aimcal_maybe_log_rejects(now);
+
+    /* Firing/recoil contaminates the yaw response: no steady window may
+     * contain a firing frame, and the ring restarts only after a short
+     * post-firing cooldown. This closes the poisoning seen in v1.0.209 where
+     * 4 of 6 seeds and 6 of 7 reseeds were taken while LMB was down. */
+    if (firing) {
+        ++c->rej_fire;
+        c->last_fire_ms = now ? now : 1u;
+        aimcal_clear_window();
+        return;
+    }
+    if (c->last_fire_ms &&
+        (DWORD)(now - c->last_fire_ms) < CAL_COOLDOWN_MS) {
+        aimcal_clear_window();
+        return;
+    }
+    if (c->last_lock_change_ms &&
+        (DWORD)(now - c->last_lock_change_ms) < CAL_COOLDOWN_MS) {
+        aimcal_clear_window();
+        return;
+    }
+    if (target_addr != c->target_addr || target_id != c->target_id) {
+        /* First frame of a new lock: restart the ring and cooldown. A window
+         * can no longer span two different targets. */
+        c->target_addr = target_addr;
+        c->target_id = target_id;
+        c->last_lock_change_ms = now ? now : 1u;
+        aimcal_clear_window();
         return;
     }
 
     /* A calibration window is valid only when every completed request in the
      * window was confirmed consumed by the driver. */
     if (frame_consumed < frame_attempted || frame_attempted > 1) {
-        if (!logged_invalid_window) {
+        ++c->rej_partial;
+        if (!c->logged_invalid_window) {
             aimlogf("adapt-cal-window-reset attempted=%u consumed=%u "
                     "reason=partial-or-ambiguous-consumption",
                     frame_attempted, frame_consumed);
-            logged_invalid_window = 1;
+            c->logged_invalid_window = 1;
         }
-        head = -1;
-        count = 0;
+        aimcal_clear_window();
         return;
     }
-    logged_invalid_window = 0;
+    c->logged_invalid_window = 0;
 
     /* Physical input since last frame? Flush and restart. */
     if (InterlockedCompareExchange(&g_aa_phys_pending, 0, 1)) {
-        head = -1;
-        count = 0;
+        aimcal_clear_window();
         return;
     }
 
-    DWORD now = timeGetTime();
-    head = (head + 1) % CAL_RING_SLOTS;
-    AIM_CAL_FRAME* f = &ring[head];
+    c->head = (c->head + 1) % CAL_RING_SLOTS;
+    AIM_CAL_FRAME* f = &c->ring[c->head];
     f->yaw = atan2f(camera->fwd.x, camera->fwd.z);
     f->fov = fov_deg;
+    f->dist = target_dist;
     f->mx = consumed_mx;
     f->path = consumed_path;
     f->attempted = frame_attempted;
     f->consumed = frame_consumed;
     f->at = now;
-    if (count < CAL_RING_SLOTS) ++count;
-    if (count < CAL_WIN_FRAMES + CAL_PIPE_LAG) return;
+    f->firing = 0; /* firing frames are flushed above and never recorded */
+    f->target_id = target_id;
+    f->target_addr = target_addr;
+    if (c->count < CAL_RING_SLOTS) ++c->count;
+    if (c->count < CAL_WIN_FRAMES + CAL_PIPE_LAG) return;
+    const int head = c->head;
 
     /* Reject windows that contain a frame-time outlier (hitch or pause). */
-    for (int k = 1; k <= CAL_WIN_FRAMES; ++k) {
+    for (int k = 1; k <= CAL_WIN_FRAMES + CAL_PIPE_LAG; ++k) {
         const AIM_CAL_FRAME* older = &CAL_RING_AT(head - k);
         const AIM_CAL_FRAME* newer = &CAL_RING_AT(head - k + 1);
         DWORD dt = newer->at - older->at;
-        if (dt < 4u || dt > 40u) return;
+        if (dt < 4u || dt > 40u) {
+            ++c->rej_dt;
+            return;
+        }
     }
 
-    /* Camera yaw rotation across the whole window, unwrapped step by step.
-     * A reversal while counts keep one sign means external camera motion
-     * (recoil, vehicle, cutscene): skip the window. */
+    /* Every recorded frame in the analysis span must belong to this firing
+     * session and this target, and the distance must stay steady. */
+    {
+        float dmin = 1e30f, dmax = 0.0f;
+        for (int k = 0; k < CAL_WIN_FRAMES + CAL_PIPE_LAG; ++k) {
+            const AIM_CAL_FRAME* fr = &CAL_RING_AT(head - k);
+            if (fr->firing || fr->target_addr != target_addr ||
+                fr->target_id != target_id) {
+                ++c->rej_target;
+                return;
+            }
+            if (fr->dist > 0.0f && isfinite(fr->dist)) {
+                if (fr->dist < dmin) dmin = fr->dist;
+                if (fr->dist > dmax) dmax = fr->dist;
+            }
+        }
+        if (dmax > 0.0f && dmin < 1e29f &&
+            (dmax - dmin) > dmax * CAL_DIST_SPREAD) {
+            ++c->rej_dist;
+            return;
+        }
+    }
+
+    /* Camera yaw rotation across the window, unwrapped step by step. A
+     * reversal or per-tick spike in the camera rotation while counts keep one
+     * sign means external camera motion (recoil, vehicle, cutscene) or a
+     * transient: skip the window. */
     float d_yaw = 0.0f;
-    int yaw_reversed = 0;
+    float yaw_steps[CAL_WIN_FRAMES];
     const AIM_CAL_FRAME* prev = &CAL_RING_AT(head - CAL_WIN_FRAMES);
-    for (int k = CAL_WIN_FRAMES - 1; k >= 0; --k) {
+    for (int k = CAL_WIN_FRAMES - 1, idx = 0; k >= 0; --k, ++idx) {
         const AIM_CAL_FRAME* cur = &CAL_RING_AT(head - k);
         float d = cur->yaw - prev->yaw;
         if (d > 3.14159265f) d -= 6.28318530f;
         if (d < -3.14159265f) d += 6.28318530f;
+        yaw_steps[idx] = d;
         d_yaw += d;
-        if (fabsf(d) > 0.002f)
-            yaw_reversed = 1;
         prev = cur;
     }
-    if (yaw_reversed && fabsf(d_yaw) >= 0.03f) {
-        /* Re-check direction consistency against the net rotation below. */
-        prev = &CAL_RING_AT(head - CAL_WIN_FRAMES);
-        for (int k = CAL_WIN_FRAMES - 1; k >= 0; --k) {
-            const AIM_CAL_FRAME* cur = &CAL_RING_AT(head - k);
-            float d = cur->yaw - prev->yaw;
-            if (d > 3.14159265f) d -= 6.28318530f;
-            if (d < -3.14159265f) d += 6.28318530f;
-            if (fabsf(d) > 0.002f && ((d > 0.0f) != (d_yaw > 0.0f)))
+    if (fabsf(d_yaw) < 0.05f) {
+        ++c->rej_yaw;
+        return;
+    }
+    {
+        const float mean_step = fabsf(d_yaw) / (float)CAL_WIN_FRAMES;
+        for (int i = 0; i < CAL_WIN_FRAMES; ++i) {
+            const float ad = fabsf(yaw_steps[i]);
+            if (ad > 0.002f && yaw_steps[i] * d_yaw < 0.0f) {
+                ++c->rej_yaw;
                 return;
-            prev = cur;
+            }
+            if (ad > 0.002f && ad > mean_step * 1.8f + 0.002f) {
+                ++c->rej_yaw;
+                return;
+            }
         }
     }
 
@@ -1090,59 +1281,92 @@ static void aimbot_adapt_cal(int consumed_mx, int consumed_path,
     const AIM_CAL_FRAME* fov_old =
         &CAL_RING_AT(head - (CAL_PIPE_LAG + CAL_WIN_FRAMES - 1));
     for (int k = CAL_PIPE_LAG; k < CAL_PIPE_LAG + CAL_WIN_FRAMES; ++k) {
-        const AIM_CAL_FRAME* c = &CAL_RING_AT(head - k);
-        const int amx = c->mx < 0 ? -c->mx : c->mx;
-        sum_mx += c->mx;
+        const AIM_CAL_FRAME* cfr = &CAL_RING_AT(head - k);
+        const int amx = cfr->mx < 0 ? -cfr->mx : cfr->mx;
+        sum_mx += cfr->mx;
         abs_mx += amx;
         if (amx > max_abs_mx) max_abs_mx = amx;
         if (k >= CAL_PIPE_LAG + CAL_WIN_FRAMES / 2)
             older_half += amx;
         else
             newer_half += amx;
-        if (c->mx != 0 && c->path != 2 /* INJECT_BUFFERED */)
+        if (cfr->mx != 0 && cfr->path != 2 /* INJECT_BUFFERED */)
             counts_ok = 0;
     }
-    if (!counts_ok) return;
-    if (fabsf(fov_deg - fov_old->fov) > 2.0f) return;
-    if (abs_mx < 160 || (sum_mx < 0 ? -sum_mx : sum_mx) < 160) return;
+    if (!counts_ok) {
+        ++c->rej_counts;
+        return;
+    }
+    if (fabsf(fov_deg - fov_old->fov) > 2.0f) {
+        ++c->rej_target;
+        return;
+    }
+    if (abs_mx < 160 || (sum_mx < 0 ? -sum_mx : sum_mx) < 160) {
+        ++c->rej_counts;
+        return;
+    }
 
     /* Unidirectional counts only: any cancellation would amplify noise. */
-    if ((sum_mx < 0 ? -sum_mx : sum_mx) != abs_mx) return;
-    if (fabsf(d_yaw) < 0.05f) return;
-    if ((sum_mx > 0) != (d_yaw > 0.0f)) return;
+    if ((sum_mx < 0 ? -sum_mx : sum_mx) != abs_mx) {
+        ++c->rej_counts;
+        return;
+    }
+    if ((sum_mx > 0) != (d_yaw > 0.0f)) {
+        ++c->rej_yaw;
+        return;
+    }
 
     /* Steady tracking only: counts must be consistent between the older and
      * newer halves of the window and have no spike much larger than the
      * window mean. Transients (initial convergence, target switch, lock
-     * loss, acceleration) fail these gates and are silently skipped. */
-    if (older_half <= 0 || newer_half <= 0) return;
+     * loss, acceleration) fail these gates and are silently counted. */
+    if (older_half <= 0 || newer_half <= 0) {
+        ++c->rej_steady;
+        return;
+    }
     if (older_half * 100 < newer_half * 70 ||
-        newer_half * 100 < older_half * 70) return;
+        newer_half * 100 < older_half * 70) {
+        ++c->rej_steady;
+        return;
+    }
     {
         const float mean_abs = (float)abs_mx / (float)CAL_WIN_FRAMES;
-        if ((float)max_abs_mx > mean_abs * 1.6f + 4.0f) return;
+        if ((float)max_abs_mx > mean_abs * 1.6f + 4.0f) {
+            ++c->rej_steady;
+            return;
+        }
     }
 
     const float sample = (float)(sum_mx < 0 ? -sum_mx : sum_mx) /
                          fabsf(d_yaw);
-    if (!(sample > 50.0f && sample < 500000.0f)) return;
+    if (!(sample > 50.0f && sample < 500000.0f)) {
+        ++c->rej_sample;
+        return;
+    }
 
     int reseeded = 0;
-    if (cpr <= 0.0f) {
-        cpr = sample;
+    if (c->cpr <= 0.0f) {
+        c->cpr = sample;
         reseeded = 1;
-    } else if (sample >= cpr * 0.75f && sample <= cpr * 1.33f) {
-        cpr = cpr * 0.85f + sample * 0.15f;
-        cpr_reject_count = 0;
+    } else if (sample >= c->cpr * 0.75f && sample <= c->cpr * 1.33f) {
+        c->cpr = c->cpr * 0.85f + sample * 0.15f;
+        c->cpr_reject_count = 0;
     } else {
         /* A sensitivity change can put cpr far out of band. Require seven
          * tightly clustered out-of-band samples before reseeding instead of
-         * chasing a single noisy window. */
-        if (cpr_reseed_at && (DWORD)(now - cpr_reseed_at) < 2000u) return;
-        cpr_reject_buf[cpr_reject_count++] = sample;
-        if (cpr_reject_count < 7) return;
+         * chasing a single noisy window. Never reseed during firing: those
+         * frames were already flushed above. */
+        if (c->cpr_reseed_at && (DWORD)(now - c->cpr_reseed_at) < 2000u) {
+            ++c->rej_sample;
+            return;
+        }
+        c->cpr_reject_buf[c->cpr_reject_count++] = sample;
+        if (c->cpr_reject_count < 7) {
+            ++c->rej_sample;
+            return;
+        }
         float sorted[7];
-        memcpy(sorted, cpr_reject_buf, sizeof(sorted));
+        memcpy(sorted, c->cpr_reject_buf, sizeof(sorted));
         for (int i = 1; i < 7; ++i) {
             float key = sorted[i];
             int j = i - 1;
@@ -1152,23 +1376,26 @@ static void aimbot_adapt_cal(int consumed_mx, int consumed_path,
             }
             sorted[j + 1] = key;
         }
-        cpr_reject_count = 0;
+        c->cpr_reject_count = 0;
         const float median = sorted[3];
-        if (sorted[1] < median * 0.80f || sorted[5] > median * 1.25f)
+        if (sorted[1] < median * 0.80f || sorted[5] > median * 1.25f) {
+            ++c->rej_sample;
             return;
-        cpr = median;
-        cpr_reseed_at = now;
+        }
+        c->cpr = median;
+        c->cpr_reseed_at = now;
         reseeded = 1;
-        aimlogf("adapt-cal-reseed sample=%.0f", median);
+        aimlogf("adapt-cal-reseed sample=%.0f id=%d dist=%.1f d_yaw=%.4f",
+                median, target_id, target_dist, d_yaw);
     }
-    g_aa_cpr = cpr;
+    g_aa_cpr = c->cpr;
 
     float fov_rad = fov_deg * 3.14159265f / 180.0f;
     float hfov_rad = 2.0f * atanf(tanf(fov_rad * 0.5f) *
                                   (float)vw / (float)vh);
     float base_scale = (1080.0f / (float)vh) *
                        (tanf(fov_rad * 0.5f) / 0.57735027f);
-    float cal_f = 500.0f * cpr * tanf(hfov_rad * 0.5f) * 2.0f /
+    float cal_f = 500.0f * c->cpr * tanf(hfov_rad * 0.5f) * 2.0f /
                   ((float)vw * base_scale);
     int new_cal = (int)(cal_f + 0.5f);
     if (new_cal < 10) new_cal = 10;
@@ -1192,12 +1419,16 @@ static void aimbot_adapt_cal(int consumed_mx, int consumed_path,
         if (blended != cur) {
             b->aa_aim_cal = blended;
             g_aa_last_cal_write_ms = now;
-            if (!last_log_ms || (DWORD)(now - last_log_ms) >= 500u) {
-                last_log_ms = now;
+            /* Reseeds bypass the 500 ms throttle: losing the calibration line
+             * for a reseed hid three of them in the v1.0.209 logs. */
+            if (reseeded || !c->last_log_ms ||
+                (DWORD)(now - c->last_log_ms) >= 500u) {
+                c->last_log_ms = now;
                 aimlogf("adapt-cal cpr=%.0f meas=%d cal=%d d_yaw=%.4f "
-                        "lag=%d win=%d%s",
-                        cpr, new_cal, blended, d_yaw,
+                        "lag=%d win=%d id=%d dist=%.1f%s",
+                        c->cpr, new_cal, blended, d_yaw,
                         CAL_PIPE_LAG, CAL_WIN_FRAMES,
+                        target_id, target_dist,
                         reseeded ? " reseed=1" : "");
             }
         }
@@ -1205,6 +1436,51 @@ static void aimbot_adapt_cal(int consumed_mx, int consumed_path,
 }
 
 /* --- Per-snapshot aim tick ----------------------------------------------- */
+
+/* Config fingerprint for the aim-config log. aa_aim_cal is deliberately left
+ * out: adaptive calibration rewrites it at most 4x/s and adapt-cal lines
+ * already carry the value. */
+static unsigned aim_config_sig(const BR_Config* b) {
+    unsigned h = 2166136261u;
+#define AIMSIG(v) do { h ^= (unsigned)(v); h *= 16777619u; } while (0)
+    AIMSIG(b->aa_fov_px);
+    AIMSIG(b->aa_smooth);
+    AIMSIG(b->aa_key);
+    AIMSIG(b->aa_bone);
+    AIMSIG(b->aa_joints);
+    AIMSIG(b->aa_dist);
+    AIMSIG(b->aa_lead);
+    AIMSIG(b->aa_lead_ms);
+    AIMSIG(b->aa_auto_calibrate);
+    AIMSIG(b->aa_hit_chance);
+    AIMSIG(b->aa_closest_bone);
+    AIMSIG(b->aa_bone_random);
+    AIMSIG(b->aa_ignore_party);
+    AIMSIG(b->aa_ignore_knocked);
+    AIMSIG(b->aa_ignore_civilian);
+    AIMSIG(b->aa_target_police);
+    AIMSIG(b->aa_target_clan);
+    AIMSIG(b->aa_closest_first);
+    AIMSIG(b->aa_los_on);
+    AIMSIG(b->aa_dpi);
+#undef AIMSIG
+    return h;
+}
+
+static void aim_log_config(const BR_Config* b) {
+    if (!b) return;
+    aimlogf("aim-config fov_px=%d smooth=%d cal=%d auto_cal=%d key=0x%02X "
+            "bone=%d joints=0x%X dist=%d lead=%d lead_ms=%d hit=%d "
+            "closest_first=%d closest_bone=%d bone_random=%d los=%d "
+            "party=%d knocked=%d civ=%d police=%d clan=%d dpi=%d",
+            b->aa_fov_px, b->aa_smooth, b->aa_aim_cal, b->aa_auto_calibrate,
+            b->aa_key, b->aa_bone, (unsigned)b->aa_joints, b->aa_dist,
+            b->aa_lead, b->aa_lead_ms, b->aa_hit_chance,
+            b->aa_closest_first, b->aa_closest_bone, b->aa_bone_random,
+            b->aa_los_on, b->aa_ignore_party, b->aa_ignore_knocked,
+            b->aa_ignore_civilian, b->aa_target_police, b->aa_target_clan,
+            b->aa_dpi);
+}
 
 void rr_aimbot_tick(unsigned snapshot_seq, DWORD snapshot_at,
                     const RR_PLAYER* players, int count,
@@ -1226,13 +1502,27 @@ void rr_aimbot_tick(unsigned snapshot_seq, DWORD snapshot_at,
     static int was_focused;
     static int prev_held;
     static DWORD locked_seen_at;
+    static DWORD lock_started_at;
     static uint64_t logged_target;
     static int runaway_frames;
+    static unsigned last_cfg_sig;
+    static int have_cfg_sig;
+    static unsigned last_gate_sig;
+    static int have_gate_sig;
+    static char last_gate_state[24];
 
     g_aim_hklog = hklog;
 
     BR_Config* b = br_get();
     DWORD now = timeGetTime();
+    if (b) {
+        const unsigned cfg = aim_config_sig(b);
+        if (!have_cfg_sig || cfg != last_cfg_sig) {
+            have_cfg_sig = 1;
+            last_cfg_sig = cfg;
+            aim_log_config(b);
+        }
+    }
     int held = b && b->aa_on && (GetAsyncKeyState(b->aa_key) & 0x8000);
     int held_rising = held && !prev_held;
     prev_held = held;
@@ -1240,8 +1530,10 @@ void rr_aimbot_tick(unsigned snapshot_seq, DWORD snapshot_at,
         locked_addr = 0;
         locked_id = 0;
         locked_seen_at = 0;
+        lock_started_at = 0;
         runaway_frames = 0;
         lock_miss_frames = 0;
+        aimcal_note_lock_change();
         /* The hit roll is per aim session: releasing the button lets the next
          * press roll again instead of staying silently suppressed forever. */
         hitroll_target = 0;
@@ -1268,6 +1560,7 @@ void rr_aimbot_tick(unsigned snapshot_seq, DWORD snapshot_at,
             /* A pause is not a mid-aim hitch: start the next session fresh
              * without logging a stale elapsed time. */
             last_update = 0;
+            aimcal_note_lock_change();
             aimlogf("inject-suspend reason=focus-loss state=%s",
                     rr_drv_inject_state_name());
         }
@@ -1317,22 +1610,42 @@ void rr_aimbot_tick(unsigned snapshot_seq, DWORD snapshot_at,
         }
     }
 
-    /* Gate diagnostic: log every 500 ms so the log always shows current state. */
-    if (b && b->aa_on && (DWORD)(now - last_diag) > 500) {
-        last_diag = now;
-        int cam_ok = camera && camera->valid;
-        AIM_HKLOG("aim: held=%d key=0x%02X menu=%d focused=%d cam=%d n=%d age=%lu "
-                  "path=%d state=%s",
-                  held, b->aa_key, b->menu_open, focused,
-                  cam_ok, count, (unsigned long)(now - snapshot_at),
-                  rr_drv_inject_path(), rr_drv_inject_state_name());
-        aimlogf("gate held=%d key=0x%02X menu=%d focused=%d cam=%d n=%d "
-                "age=%lu path=%d state=%s locked=%llu fov_px=%d cal=%d smooth=%d",
-                held, b->aa_key, b->menu_open, focused,
-                cam_ok, count, (unsigned long)(now - snapshot_at),
-                rr_drv_inject_path(), rr_drv_inject_state_name(),
-                (unsigned long long)locked_addr,
-                b->aa_fov_px, b->aa_aim_cal, b->aa_smooth);
+    /* Gate diagnostic: log state transitions immediately (so short idle/pause
+     * transitions between the old 500 ms samples are visible) and keep a
+     * ~500 ms heartbeat while the state is unchanged. */
+    {
+        const int cam_ok = camera && camera->valid;
+        const char* st = rr_drv_inject_state_name();
+        const unsigned gate_sig =
+            (unsigned)(held ? 1 : 0) |
+            (unsigned)(b && b->menu_open ? 2 : 0) |
+            (unsigned)(focused ? 4 : 0) |
+            (unsigned)(cam_ok ? 8 : 0) |
+            ((unsigned)(rr_drv_inject_path() & 7) << 4) |
+            (unsigned)(count > 0 ? 64 : 0);
+        const int state_changed = !have_gate_sig ||
+            gate_sig != last_gate_sig ||
+            strncmp(last_gate_state, st, sizeof(last_gate_state) - 1) != 0;
+        if (b && b->aa_on &&
+            (state_changed || (DWORD)(now - last_diag) > 500)) {
+            last_diag = now;
+            last_gate_sig = gate_sig;
+            have_gate_sig = 1;
+            strncpy_s(last_gate_state, sizeof(last_gate_state), st, _TRUNCATE);
+            AIM_HKLOG("aim: held=%d key=0x%02X menu=%d focused=%d cam=%d n=%d age=%lu "
+                      "path=%d state=%s",
+                      held, b->aa_key, b->menu_open, focused,
+                      cam_ok, count, (unsigned long)(now - snapshot_at),
+                      rr_drv_inject_path(), st);
+            aimlogf("gate held=%d key=0x%02X menu=%d focused=%d cam=%d n=%d "
+                    "age=%lu path=%d state=%s locked=%llu fov_px=%d cal=%d smooth=%d%s",
+                    held, b->aa_key, b->menu_open, focused,
+                    cam_ok, count, (unsigned long)(now - snapshot_at),
+                    rr_drv_inject_path(), st,
+                    (unsigned long long)locked_addr,
+                    b->aa_fov_px, b->aa_aim_cal, b->aa_smooth,
+                    state_changed ? " change=1" : "");
+        }
     }
 
     if (!held || !b || b->menu_open || !focused || !camera || !camera->valid ||
@@ -1368,10 +1681,14 @@ void rr_aimbot_tick(unsigned snapshot_seq, DWORD snapshot_at,
      * restart silently; only a real mid-aim hitch is logged. */
     if (elapsed > 80u) {
         if (last_update != 0)
-            aimlogf("aim-time-reset stale_elapsed=%lu use=8ms",
-                    (unsigned long)elapsed);
+            aimlogf("aim-time-reset stale_elapsed=%lu use=8ms id=%d held=%d "
+                    "locked=%llu age=%lu",
+                    (unsigned long)elapsed, locked_id, held,
+                    (unsigned long long)locked_addr,
+                    (unsigned long)(now - snapshot_at));
         elapsed = 8u;
         steer.carry_x = steer.carry_y = 0.0f;
+        steer.have_prev = 0;
     }
     last_snapshot = snapshot_seq;
     last_update = now;
@@ -1391,69 +1708,90 @@ void rr_aimbot_tick(unsigned snapshot_seq, DWORD snapshot_at,
     if (!pick.player && locked_addr) {
         /* The locked target produced no usable aim point this snapshot: it may
          * have been filtered out, died, left range/FOV, lost its pose or
-         * disappeared from the roster. Never freeze on the old lock. Preserve
-         * its identity only while no alternate candidate exists; otherwise
-         * switch to the best valid target immediately. */
+         * disappeared from the roster. The reason is reported as the specific
+         * first cause instead of a lumped "filtered" label, and the skip
+         * counts of that snapshot are logged with the stall/drop. */
         const char* reason = "missing";
-        if (g_aim_stats.range_skip > 0)
-            reason = "range";
-        else if (g_aim_stats.invalid_skip > 0 || g_aim_stats.dead_skip > 0 ||
-                 g_aim_stats.party_skip > 0 || g_aim_stats.knocked_skip > 0 ||
-                 g_aim_stats.civilian_skip > 0 ||
-                 g_aim_stats.friend_skip > 0 || g_aim_stats.relation_skip > 0)
-            reason = "filtered";
-        else if (g_aim_stats.outside_fov > 0)
-            reason = "fov";
-        else if (g_aim_stats.blocked_los > 0)
-            reason = "los";
-        else if (g_aim_stats.no_projection > 0)
-            reason = "projection";
+        if (g_aim_stats.dead_skip > 0) reason = "dead";
+        else if (g_aim_stats.knocked_skip > 0) reason = "knocked";
+        else if (g_aim_stats.party_skip > 0) reason = "party";
+        else if (g_aim_stats.civilian_skip > 0) reason = "civilian";
+        else if (g_aim_stats.friend_skip > 0) reason = "friend";
+        else if (g_aim_stats.relation_skip > 0) reason = "relation";
+        else if (g_aim_stats.invalid_skip > 0) reason = "invalid";
+        else if (g_aim_stats.range_skip > 0) reason = "range";
+        else if (g_aim_stats.outside_fov > 0) reason = "fov";
+        else if (g_aim_stats.blocked_los > 0) reason = "los";
+        else if (g_aim_stats.no_projection > 0) reason = "projection";
+#define AIM_SKIP_COUNTS \
+        "skips(dead=%d,knocked=%d,party=%d,civ=%d,friend=%d,rel=%d,inv=%d," \
+        "range=%d,fovskip=%d,los=%d,proj=%d)", \
+        g_aim_stats.dead_skip, g_aim_stats.knocked_skip, \
+        g_aim_stats.party_skip, g_aim_stats.civilian_skip, \
+        g_aim_stats.friend_skip, g_aim_stats.relation_skip, \
+        g_aim_stats.invalid_skip, g_aim_stats.range_skip, \
+        g_aim_stats.outside_fov, g_aim_stats.blocked_los, \
+        g_aim_stats.no_projection
 
         /* Preserve the locked target's remembered joint unless the probe
          * actually selects a replacement. */
-        uint64_t saved_rand_addr = g_pick_rand_addr;
-        int saved_rand_joint = g_pick_rand_joint;
+        const uint64_t saved_rand_addr = g_pick_rand_addr;
+        const int saved_rand_joint = g_pick_rand_joint;
         RR_AIM_PICK alt = rr_aimbot_pick(players, count, camera, vw, vh, b,
                                          0, 0,
                                          b->aa_los_on ? aim_clear_path : NULL);
-        if (alt.player) {
-            DWORD gap = locked_seen_at ? (DWORD)(now - locked_seen_at) : 0u;
-            aimlogf("aim-lock-drop id=%d reason=%s gap=%lums",
-                    locked_id, reason, (unsigned long)gap);
-            locked_addr = 0;
-            locked_id = 0;
-            locked_seen_at = 0;
-            last_position_at = 0;
-            steer = (RR_AIM_STEER){0};
-            lock_miss_frames = 0;
-            hitroll_target = 0;
-            hitroll_pass = 1;
-            pick = alt;
-        } else {
+        ++lock_miss_frames;
+        /* Switch hysteresis: a single missed snapshot with an alternate nearby
+         * is a stall, not a reason to ping-pong between two close targets.
+         * Release the lock and switch only when the old target is missing on
+         * two consecutive snapshots. */
+        const int switch_ready = alt.player && lock_miss_frames >= 2;
+        if (!switch_ready) {
             g_pick_rand_addr = saved_rand_addr;
             g_pick_rand_joint = saved_rand_joint;
+        }
+        if (!switch_ready) {
             steer = (RR_AIM_STEER){0};
-            ++lock_miss_frames;
             if (lock_miss_frames == 1 || (lock_miss_frames % 10) == 0) {
                 DWORD gap = locked_seen_at ? (DWORD)(now - locked_seen_at) : 0u;
-                aimlogf("aim-lock-stall id=%d reason=%s frames=%d gap=%lums",
+                aimlogf("aim-lock-stall id=%d reason=%s frames=%d gap=%lums "
+                        AIM_SKIP_COUNTS,
                         locked_id, reason, lock_miss_frames,
                         (unsigned long)gap);
             }
             /* Never hold an unusable lock indefinitely: after ~20 snapshots
              * drop it so the next snapshot starts clean and can re-acquire. */
             if (lock_miss_frames >= 20) {
-                aimlogf("aim-lock-drop id=%d reason=stall-%s frames=%d",
+                aimlogf("aim-lock-drop id=%d reason=stall-%s frames=%d "
+                        AIM_SKIP_COUNTS,
                         locked_id, reason, lock_miss_frames);
                 locked_addr = 0;
                 locked_id = 0;
                 locked_seen_at = 0;
+                lock_started_at = 0;
                 lock_miss_frames = 0;
                 hitroll_target = 0;
                 hitroll_pass = 1;
+                aimcal_note_lock_change();
             }
             return;
         }
+        DWORD gap = locked_seen_at ? (DWORD)(now - locked_seen_at) : 0u;
+        aimlogf("aim-lock-drop id=%d reason=%s gap=%lums frames=%d "
+                AIM_SKIP_COUNTS,
+                locked_id, reason, (unsigned long)gap, lock_miss_frames);
+#undef AIM_SKIP_COUNTS
+        locked_addr = 0;
+        locked_id = 0;
+        locked_seen_at = 0;
+        lock_started_at = 0;
+        last_position_at = 0;
+        steer = (RR_AIM_STEER){0};
+        lock_miss_frames = 0;
+        hitroll_target = 0;
+        hitroll_pass = 1;
+        aimcal_note_lock_change();
+        pick = alt;
     }
     if (!pick.player) {
         static DWORD last_none_log;
@@ -1485,6 +1823,15 @@ void rr_aimbot_tick(unsigned snapshot_seq, DWORD snapshot_at,
     }
 
     const RR_PLAYER* p = pick.player;
+    if (!locked_addr || locked_addr != p->addr || locked_id != p->id) {
+        if (locked_addr) {
+            aimlogf("aim-lock-switch from=%d to=%d dist=%.1f",
+                    locked_id, p->id, p->dist);
+            aimcal_note_lock_change();
+        }
+        lock_started_at = now ? now : 1u;
+        steer = (RR_AIM_STEER){0};
+    }
     if (hitroll_target != p->addr) {
         int chance = b->aa_hit_chance;
         if (chance < 0) chance = 0;
@@ -1496,9 +1843,11 @@ void rr_aimbot_tick(unsigned snapshot_seq, DWORD snapshot_at,
                     chance);
         }
     }
-    if (!locked_addr || last_group != group) {
+    const float raw_dx = pick.dx, raw_dy = pick.dy;
+    int lead_applied = 0;
+    if (last_group != group) {
         steer = (RR_AIM_STEER){0};
-    } else {
+    } else if (locked_addr) {
         /* Motion prediction: lead the target by the smoothing lag + snapshot
          * age. */
         RR_V3 predicted;
@@ -1520,6 +1869,7 @@ void rr_aimbot_tick(unsigned snapshot_seq, DWORD snapshot_at,
                     (float)b->aa_fov_px * (float)b->aa_fov_px) {
                 pick.dx = pdx;
                 pick.dy = pdy;
+                lead_applied = 1;
             }
         }
     }
@@ -1551,13 +1901,22 @@ void rr_aimbot_tick(unsigned snapshot_seq, DWORD snapshot_at,
                 p->dead, p->hidden_in_object, p->relationships);
     }
 
-    /* Runaway guard - if pixel error exceeds 400 px for 3 consecutive frames
-     * the target is almost certainly invalid. A single high-error frame only
-     * suspends injection so the lock is not dropped on a live player. */
-    if (fabsf(pick.dx) > 400.0f || fabsf(pick.dy) > 400.0f) {
+    /* Runaway guard - the threshold scales with the configured FOV and is
+     * clamped to [300, 600] px (default fov_px=55 -> 330 px, down from the
+     * fixed 400 px that let 304.8 px saturation in session 165 run to the
+     * 128-count cap for eight frames). A single high-error frame only
+     * suspends injection; three consecutive high-error frames abort the lock
+     * so the next snapshot starts clean. */
+    float runaway_threshold = (float)b->aa_fov_px * 6.0f;
+    if (runaway_threshold < 300.0f) runaway_threshold = 300.0f;
+    if (runaway_threshold > 600.0f) runaway_threshold = 600.0f;
+    if (fabsf(pick.dx) > runaway_threshold ||
+        fabsf(pick.dy) > runaway_threshold) {
         ++runaway_frames;
-        aimlogf("runaway-guard err=(%.0f,%.0f) dist=%.1f id=%d name=%.16s streak=%d",
-                pick.dx, pick.dy, p->dist, p->id, p->name, runaway_frames);
+        aimlogf("runaway-guard err=(%.0f,%.0f) dist=%.1f id=%d name=%.16s "
+                "streak=%d limit=%.0f",
+                pick.dx, pick.dy, p->dist, p->id, p->name, runaway_frames,
+                runaway_threshold);
         if (runaway_frames >= 3) {
             AIM_HKLOG("aim: runaway-abort err=(%.0f,%.0f) dist=%.1f streak=%d",
                       pick.dx, pick.dy, p->dist, runaway_frames);
@@ -1565,7 +1924,9 @@ void rr_aimbot_tick(unsigned snapshot_seq, DWORD snapshot_at,
             locked_addr = 0;
             locked_id = 0;
             locked_seen_at = 0;
+            lock_started_at = 0;
             runaway_frames = 0;
+            aimcal_note_lock_change();
         }
         return;
     }
@@ -1576,10 +1937,13 @@ void rr_aimbot_tick(unsigned snapshot_seq, DWORD snapshot_at,
     rr_aimbot_step(&steer, pick.dx, pick.dy, camera->fov, vw, vh,
                    b->aa_smooth, b->aa_aim_cal, elapsed, firing, &mx, &my);
 
-    /* At point-blank range a small world-space change can swing the projected
-     * joint by many pixels. Limit each report to avoid flooding the queue. */
-    if (p->dist < 1.0f) {
-        const int close_limit = 40;
+    /* At close range a small world-space change can swing the projected joint
+     * by many pixels. The cap was previously only applied below 1 m; the
+     * 165/182 failures happened at 2-6 m, so grade it up to 5 m. */
+    if (p->dist < 5.0f) {
+        int close_limit = 96;
+        if (p->dist < 1.0f) close_limit = 40;
+        else if (p->dist < 2.5f) close_limit = 64;
         if (mx > close_limit) mx = close_limit;
         if (mx < -close_limit) mx = -close_limit;
         if (my > close_limit) my = close_limit;
@@ -1587,14 +1951,20 @@ void rr_aimbot_tick(unsigned snapshot_seq, DWORD snapshot_at,
     }
 
     if (mx || my) {
+        const unsigned long lock_age = lock_started_at
+            ? (unsigned long)(now - lock_started_at) : 0ul;
         AIM_HKLOG("aim: move mx=%+4d my=%+4d dist=%.1f err=(%.1f,%.1f) path=%d",
                   mx, my, p->dist, pick.dx, pick.dy, rr_drv_inject_path());
         aimlogf("move id=%d name=%.16s mx=%+4d my=%+4d "
                 "err=(%.1f,%.1f) dist=%.1f fov=%.1f "
-                "cal=%d smooth=%d el=%lums path=%d firing=%d",
+                "cal=%d smooth=%d el=%lums path=%d firing=%d "
+                "seq=%u snap_age=%lu lock_ms=%lu x0=%.1f y0=%.1f pred=%d "
+                "cpr=%.0f",
                 p->id, p->name, mx, my, pick.dx, pick.dy,
                 p->dist, camera->fov, b->aa_aim_cal, b->aa_smooth,
-                (unsigned long)elapsed, rr_drv_inject_path(), firing);
+                (unsigned long)elapsed, rr_drv_inject_path(), firing,
+                snapshot_seq, (unsigned long)(now - snapshot_at),
+                lock_age, raw_dx, raw_dy, lead_applied, g_aa_cpr);
     }
 
     /* Suspend injection on physical mouse frames. N-frame limit prevents a
@@ -1619,5 +1989,6 @@ void rr_aimbot_tick(unsigned snapshot_seq, DWORD snapshot_at,
         aimbot_adapt_cal(consumed_mx, frame_move_counts.path, camera,
                          vw, vh, camera->fov,
                          frame_move_counts.attempted,
-                         frame_move_counts.consumed);
+                         frame_move_counts.consumed,
+                         firing, p->dist, p->id, p->addr);
 }

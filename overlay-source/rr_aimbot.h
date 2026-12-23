@@ -45,6 +45,11 @@ typedef struct RR_AIM_STEER {
     float fov_samples[4];
     float fov_sum;
     unsigned fov_next, fov_count;
+    /* Previous frame error for the damping term. have_prev is cleared on
+     * every lock switch, release, pause or stale-time reset so a new
+     * acquisition never inherits the old target's velocity. */
+    float prev_dx, prev_dy;
+    int have_prev;
 } RR_AIM_STEER;
 
 typedef struct RR_AIM_PICK {

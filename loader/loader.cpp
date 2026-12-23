@@ -3487,6 +3487,7 @@ static wchar_t          g_tel_aimbot_path[MAX_PATH] = {};
 static unsigned long long g_tel_aimbot_offset = 0;
 static std::string      g_tel_aimbot_partial;
 static std::vector<std::string> g_tel_aimbot_lines;
+static unsigned long long g_tel_aimbot_dropped = 0;
 
 static void json_escape_into(std::string &out, const char *data, size_t len) {
     static const char hex[] = "0123456789abcdef";
@@ -3615,6 +3616,7 @@ static bool tel_build_aimbot_path(wchar_t *out, size_t cap) {
 static void telemetry_init_aimbot_tail() {
     g_tel_aimbot_lines.clear();
     g_tel_aimbot_partial.clear();
+    g_tel_aimbot_dropped = 0;
     g_tel_aimbot_offset = 0;
     g_tel_aimbot_path[0] = 0;
     if (tel_build_aimbot_path(g_tel_aimbot_path, _countof(g_tel_aimbot_path)))
@@ -3630,9 +3632,18 @@ static void tel_process_aimbot_bytes(const char *data, size_t len) {
                 g_tel_aimbot_partial.pop_back();
             if (!g_tel_aimbot_partial.empty()) {
                 g_tel_aimbot_lines.push_back(g_tel_aimbot_partial);
-                if (g_tel_aimbot_lines.size() > 3000)
+                /* Keep a deeper backlog than the old 3000-line ring so a
+                 * slow upload burst does not silently lose the first seconds
+                 * of a session. Trims are counted and written to the loader
+                 * log instead of disappearing. */
+                if (g_tel_aimbot_lines.size() > 20000) {
                     g_tel_aimbot_lines.erase(g_tel_aimbot_lines.begin(),
-                        g_tel_aimbot_lines.begin() + 1000);
+                        g_tel_aimbot_lines.begin() + 2000);
+                    g_tel_aimbot_dropped += 2000;
+                    loader_log_line("[TELEMETRY] aimbot backlog trimmed: dropped=%llu buffered=%llu",
+                        g_tel_aimbot_dropped,
+                        (unsigned long long)g_tel_aimbot_lines.size());
+                }
             }
             g_tel_aimbot_partial.clear();
         } else if (c != '\0') {
@@ -3652,6 +3663,41 @@ static void tel_poll_aimbot_file() {
     if (!GetFileSizeEx(f, &size)) { CloseHandle(f); return; }
     const unsigned long long total = (unsigned long long)size.QuadPart;
     if (total < g_tel_aimbot_offset) {
+        /* The overlay rotated aimbot.log -> aimbot.log.1 at its 4 MB limit.
+         * Drain the unread tail of the previous generation before restarting
+         * on the fresh file so lines written between the last poll and the
+         * rotation are not lost. */
+        wchar_t previous[MAX_PATH] = {};
+        if (swprintf_s(previous, _countof(previous), L"%ls.1",
+                g_tel_aimbot_path) >= 0) {
+            HANDLE pf = CreateFileW(previous, GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (pf != INVALID_HANDLE_VALUE) {
+                LARGE_INTEGER ps = {};
+                if (GetFileSizeEx(pf, &ps) &&
+                    (unsigned long long)ps.QuadPart > g_tel_aimbot_offset) {
+                    LARGE_INTEGER ppos = {};
+                    ppos.QuadPart = (LONGLONG)g_tel_aimbot_offset;
+                    if (SetFilePointerEx(pf, ppos, nullptr, FILE_BEGIN)) {
+                        unsigned long long premain =
+                            (unsigned long long)ps.QuadPart - g_tel_aimbot_offset;
+                        if (premain > 262144) premain = 262144;
+                        char pbuf[8192];
+                        while (premain > 0) {
+                            const DWORD want = (DWORD)(premain > sizeof(pbuf)
+                                ? sizeof(pbuf) : premain);
+                            DWORD got = 0;
+                            if (!ReadFile(pf, pbuf, want, &got, nullptr) || got == 0)
+                                break;
+                            premain -= got;
+                            tel_process_aimbot_bytes(pbuf, got);
+                        }
+                    }
+                }
+                CloseHandle(pf);
+            }
+        }
         g_tel_aimbot_offset = 0;
         g_tel_aimbot_partial.clear();
     }
@@ -3828,7 +3874,13 @@ static int tel_send_aimbot_batch(size_t count) {
     json_add_cstr(out, "token", token, first);
     json_add_cstr(out, "type", "aimbot_log", first);
     if (!first) out.push_back(',');
-    out += "\"lines\":[";
+    out += "\"dropped\":";
+    {
+        char dropped_buf[32];
+        snprintf(dropped_buf, sizeof(dropped_buf), "%llu", g_tel_aimbot_dropped);
+        out += dropped_buf;
+    }
+    out += ",\"lines\":[";
     for (size_t i = 0; i < count && i < g_tel_aimbot_lines.size(); ++i) {
         if (i) out.push_back(',');
         out.push_back('"');
@@ -3908,7 +3960,16 @@ static DWORD WINAPI telemetry_worker(LPVOID) {
                 for (int batch = 0; batch < 4 && !g_tel_aimbot_lines.empty(); ++batch) {
                     const size_t count = tel_aimbot_batch_size();
                     const int st = tel_send_aimbot_batch(count);
-                    if (tel_status_ok(st) || !tel_status_retry(st)) {
+                    if (tel_status_ok(st)) {
+                        tel_drop_aimbot_batch(count);
+                        continue;
+                    }
+                    if (!tel_status_retry(st)) {
+                        /* The server refused this batch permanently; count the
+                         * lines so the next accepted batch reports them. */
+                        g_tel_aimbot_dropped += (unsigned long long)count;
+                        loader_log_line("[TELEMETRY] aimbot batch rejected status=%d dropped=%llu",
+                            st, g_tel_aimbot_dropped);
                         tel_drop_aimbot_batch(count);
                         continue;
                     }

@@ -1397,6 +1397,42 @@ static int run_selftest(void) {
     check(game_w2s(&cam, &p, W, H, &sx, &sy) == 0, "point behind the camera is rejected");
     (void)inside;
 
+    /* 3b. aim servo: damped response and symmetric firing axes */
+    {
+        RR_AIM_STEER s_fire = {0}, s_idle = {0};
+        int fx = 0, fy = 0, ix = 0, iy = 0;
+        rr_aimbot_step(&s_fire, -40.0f, -30.0f, 90.0f, W, H, 18, 500,
+                       8u, 1, &fx, &fy);
+        rr_aimbot_step(&s_idle, -40.0f, -30.0f, 90.0f, W, H, 18, 500,
+                       8u, 0, &ix, &iy);
+        check(fx == ix && fy == iy && fx != 0 && fy != 0,
+              "firing no longer changes vertical servo gain");
+
+        RR_AIM_STEER s = {0};
+        int mx1 = 0, my1 = 0, mx2 = 0, my2 = 0, mx3 = 0, my3 = 0;
+        rr_aimbot_step(&s, -136.0f, 0.0f, 90.0f, W, H, 0, 500,
+                       8u, 0, &mx1, &my1);
+        check(mx1 < 0 && -mx1 >= 100 && -mx1 <= 142,
+              "direct-mode first correction respects the 60% gain cap");
+        rr_aimbot_step(&s, -60.0f, 0.0f, 90.0f, W, H, 0, 500,
+                       8u, 0, &mx2, &my2);
+        check(mx2 < 0 && -mx2 <= 46,
+              "damping trims the command while the error is shrinking");
+        rr_aimbot_step(&s, 30.0f, 0.0f, 90.0f, W, H, 0, 500,
+                       8u, 0, &mx3, &my3);
+        check(mx3 > 0 && mx3 <= 22,
+              "sign-flip hysteresis halves the reverse impulse");
+
+        RR_AIM_STEER s_direct = {0}, s_smooth = {0};
+        int dbx = 0, dby = 0, sbx = 0, sby = 0;
+        rr_aimbot_step(&s_direct, 1000.0f, 0.0f, 90.0f, W, H, 0, 500,
+                       8u, 0, &dbx, &dby);
+        rr_aimbot_step(&s_smooth, 1000.0f, 0.0f, 90.0f, W, H, 18, 500,
+                       8u, 0, &sbx, &sby);
+        check(dbx > 0 && dbx <= 512 && sbx > 0 && sbx <= 128,
+              "servo output stays inside the direct and smoothed count caps");
+    }
+
 
     /* 4. chain file parser (no driver needed: parsing only) */
     {
